@@ -753,7 +753,23 @@ namespace SecretsManager
         // has no parent. That request downloads every record the application can access.
         public static async Task<KeeperFolder[]> GetFolders(SecretsManagerOptions options, bool includeNsf = false)
         {
-            var folders = await FetchAndDecryptFolders(options);
+            var (folders, justBound) = await FetchAndDecryptFolders(options);
+            if (justBound)
+            {
+                // The second request, now without the public key, finishes the binding on the server, as in
+                // GetSecrets2. Without it a write right after a first GetFolders call can fail. The first
+                // reply already holds the folders, so a failed follow-up must not fail the call. Only the
+                // exception type is logged: a server error body can echo request data.
+                try
+                {
+                    await FetchAndDecryptFolders(options);
+                }
+                catch (Exception e)
+                {
+                    Console.Error.WriteLine($"GetFolders follow-up request after binding failed: {e.GetType().Name}");
+                }
+            }
+
             if (!includeNsf)
             {
                 return folders;
@@ -1045,7 +1061,7 @@ namespace SecretsManager
                 return await PostDeleteFolder(options, folderUids, forceDeletion, log: true);
             }
 
-            var (listing, _) = await FetchFoldersResponse(options);
+            var (listing, _, _) = await FetchFoldersResponse(options);
             var parents = new Dictionary<string, string>();
             foreach (var f in listing.folders ?? Array.Empty<SecretsManagerResponseFolder>())
             {
@@ -1219,7 +1235,7 @@ namespace SecretsManager
             {
                 // A supplied folder without its data would make the rename drop every other field, so read
                 // the folders again and use the refreshed data, key and cipher.
-                sharedFolder = (await FetchAndDecryptFolders(options)).FirstOrDefault(x => x.FolderUid == folderUid);
+                sharedFolder = (await FetchAndDecryptFolders(options)).Folders.FirstOrDefault(x => x.FolderUid == folderUid);
             }
 
             if (sharedFolder?.FolderKey == null)
@@ -1469,21 +1485,23 @@ namespace SecretsManager
             return new KeeperRecord(recordKey, record.recordUid, folderUid, folderKey, record.innerFolderUid, recordData, record.revision, files.ToArray(), record.links);
         }
 
-        private static async Task<KeeperFolder[]> FetchAndDecryptFolders(SecretsManagerOptions options)
+        private static async Task<(KeeperFolder[] Folders, bool JustBound)> FetchAndDecryptFolders(SecretsManagerOptions options)
         {
-            var (response, appKey) = await FetchFoldersResponse(options);
-            return DecryptFolders(response, appKey);
+            var (response, appKey, justBound) = await FetchFoldersResponse(options);
+            return (DecryptFolders(response, appKey), justBound);
         }
 
-        private static async Task<(SecretsManagerResponse Response, byte[] AppKey)> FetchFoldersResponse(SecretsManagerOptions options)
+        private static async Task<(SecretsManagerResponse Response, byte[] AppKey, bool JustBound)> FetchFoldersResponse(SecretsManagerOptions options)
         {
             var storage = options.Storage;
             var payload = PrepareGetPayload(storage, null);
             var responseData = await PostQuery(options, "get_folders", payload);
             var response = JsonUtils.ParseJson<SecretsManagerResponse>(responseData);
+            var justBound = false;
             byte[] appKey;
             if (response.encryptedAppKey != null)
             {
+                justBound = true;
                 var clientKey = storage.GetBytes(KeyClientKey);
                 if (clientKey == null)
                 {
@@ -1506,7 +1524,7 @@ namespace SecretsManager
                 }
             }
 
-            return (response, appKey);
+            return (response, appKey, justBound);
         }
 
         private static KeeperFolder[] DecryptFolders(SecretsManagerResponse response, byte[] appKey)
