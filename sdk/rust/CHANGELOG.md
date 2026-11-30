@@ -12,6 +12,8 @@ All notable changes to this project will be documented in this file.
 ### Fixed
 
 - **KSM-1063**: `get_folders` now reads a subfolder whose key is wrapped with AES-GCM (60 bytes) as well as one wrapped with AES-CBC (64 bytes). `update_folder` writes the new name in the cipher that the folder already uses.
+- **KSM-1893**: `update_folder` now keeps every field of the folder data except the name. Before, a rename sent the name alone, which removed the folder color and any other field. If the folder data cannot be read, `update_folder` returns an error and sends nothing.
+  - **Note**: this is a breaking change. `KeeperFolder` has a new public field `data: Option<HashMap<String, Value>>`. Code that builds `KeeperFolder` with a struct literal must set the new field. A folder with `data: None` is refreshed from `get_folders` on the next `update_folder` call.
 - **KSM-1849**: `create_folder` in a classic shared folder writes AES-CBC for the folder key and the folder name, the same format as 17.4.0. Commander and earlier SDK versions can read a folder that this release creates.
 - **KSM-1074**: `PamSettingsConnection` now has a `db_connection_method` field. Before, `pamSettings.connection` on a `pamDatabase` record lost `dbConnectionMethod` when read through this type, with no error. `PamSettingsConnection::new` keeps its signature. Code that builds the struct with a struct literal must set the new field.
 - **KSM-1083**: `get_folders` now skips a folder that it cannot decrypt, logs the folder UID, and returns the other folders. Before, one such folder made the whole call return an error.

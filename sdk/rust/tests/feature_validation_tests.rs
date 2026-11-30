@@ -828,6 +828,7 @@ mod feature_validation_tests {
             parent_uid: String::new(),
             name: "Classic Shared".to_string(),
             use_gcm: false,
+            data: None,
         };
 
         let captured: Arc<Mutex<Option<serde_json::Value>>> = Arc::new(Mutex::new(None));
