@@ -324,6 +324,8 @@ export type KeeperFolder = {
     // Which cipher this folder's own key and data use. Not a folder-kind marker: a classic
     // subfolder written by another SDK's earlier 18.0.0 build is GCM too, so do not read this
     // as "Keeper Drive folder".
+    // On a top-level folder it names only the data cipher. The app key always wraps that folder
+    // key with GCM.
     useGcm?: boolean
     // The complete decrypted folder JSON, for example the name and the color. updateFolder copies
     // it and changes only the name, so the other fields stay.
@@ -1331,6 +1333,10 @@ const fetchAndDecryptFolders = async (options: SecretManagerOptions): Promise<{ 
                     // is bound to one algorithm. Node's raw-byte keys need no second copy, so
                     // dropping this argument would silently break browser-only folder decryption.
                     await runCrypto(() => platform.unwrap(platform.base64ToBytes(folder.folderKey), folder.folderUid, KEY_APP_KEY, storage, true, true), 'integrity', folder.folderUid)
+                    // The decrypt below reads top-level folder data only as CBC, so set useGcm to false.
+                    // A list from getFolders then gives the cipher of each folder, and updateFolder needs
+                    // no extra read to find the cipher of a top-level folder.
+                    decryptedFolder.useGcm = false
                 }
                 // Root folders (no parent) keep their data in CBC. A subfolder's data follows its
                 // key wrap above. A CBC decrypt that succeeds on tampered ciphertext without
@@ -1755,10 +1761,12 @@ export const createFolder = async (options: SecretManagerOptions, createOptions:
 // the data must be written in the cipher the folder already uses. A folder missing from the list
 // is refused, not guessed at: guessing CBC would corrupt a GCM folder's name.
 //
-// The rename changes only the name and keeps the other folder data, for example the color. If a
-// folder in a supplied list has no complete data, this call reads the folders one more time. If
-// the data is still not available, the call throws a KeeperError and sends no update. A supplied
-// list must be current: an older list can overwrite a later change by another client.
+// The rename changes only the name and keeps the other folder data, for example the color. A
+// supplied entry can have no complete data or no useGcm. Also, the key cache can lack the folder
+// key for the cipher of the entry. In each case, this call reads the folders one more time. It
+// reads the folders at most once (a new client also gets the bind read). If the data is still not
+// available, the call throws a KeeperError and sends no update. A supplied list must be current:
+// an older list can overwrite a later change by another client.
 export const updateFolder = async (options: SecretManagerOptions, folderUid: string, folderName: string, folders?: KeeperFolder[]): Promise<void> => {
     if (!platform.hasKeysCached()) {
         await getSecrets(options) // need to warm up keys cache before posting a record
@@ -1776,15 +1784,32 @@ export const updateFolder = async (options: SecretManagerOptions, folderUid: str
     }
     const listSupplied = !!folders && folders.length > 0
     let folder = findFolder(listSupplied ? folders! : await readFolders())
+    let foldersRead = !listSupplied
     // A list that this call read is already current. Only a supplied list can be incomplete.
-    // An entry without useGcm does not name the folder cipher, so read the folders again.
+    // getFolders sets useGcm on every classic folder. An entry without useGcm does not name the
+    // folder cipher, also when it has no parentUid, so read the folders again.
     if (listSupplied && (!isPlainJsonObject(folder.data) || folder.useGcm === undefined)) {
         folder = findFolder(await readFolders())
+        foldersRead = true
     }
-    if (!isPlainJsonObject(folder.data)) {
-        throw new KeeperError(`Unable to update folder - complete folder data for ${folderUid} not found`)
+    const preparePayload = async (entry: KeeperFolder): Promise<UpdateFolderPayload> => {
+        if (!isPlainJsonObject(entry.data)) {
+            throw new KeeperError(`Unable to update folder - complete folder data for ${folderUid} not found`)
+        }
+        return prepareUpdateFolderPayload(options.storage, folderUid, folderName, entry.useGcm, entry.data)
     }
-    const payload = await prepareUpdateFolderPayload(options.storage, folderUid, folderName, folder.useGcm, folder.data)
+    let payload: UpdateFolderPayload
+    try {
+        payload = await preparePayload(folder)
+    } catch (e) {
+        // A supplied list does not hold the folder key. getSecrets clears the key cache, and on the
+        // browser platform it keeps no CBC copy of a top-level folder key. So if the key is missing
+        // and this call did not read the folders yet, read them once and use that entry.
+        if (foldersRead || !(e instanceof KeeperCryptoError && e.failure === 'missing-key')) {
+            throw e
+        }
+        payload = await preparePayload(findFolder(await readFolders()))
+    }
     await postQuery(options, 'update_folder', payload)
 }
 

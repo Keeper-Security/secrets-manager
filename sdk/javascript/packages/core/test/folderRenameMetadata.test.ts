@@ -4,7 +4,7 @@
 // next get_folders reply. Each test decrypts the captured update payload with the folder key and
 // compares it with the old complete JSON. Every case runs on the node and browser platforms.
 
-import {getFolders, getSecrets, initialize, initializeStorage, KeeperError, KeeperFolder, SecretManagerOptions, updateFolder, updateSecret} from '../src/keeper'
+import {getFolders, getSecrets, initialize, initializeStorage, KeeperCryptoError, KeeperError, KeeperFolder, SecretManagerOptions, updateFolder, updateSecret} from '../src/keeper'
 import {connectPlatform, inMemoryStorage, KeeperHttpResponse, Platform, platform} from '../src/platform'
 import {nodePlatform} from '../src/node/nodePlatform'
 import {browserPlatform} from '../src/browser/browserPlatform'
@@ -289,6 +289,52 @@ describe.each(platforms)('updateFolder keeps the folder data (%s platform)', (_n
         expect(await tryDecryptJson(server.updates[0].data, gcmKey, false)).toEqual(renamed(FOLDER_JSON, 'New Name'))
     })
 
+    test('a root folder in a complete supplied list: one request, update_folder only, in CBC', async () => {
+        const server = buildServer()
+        server.folders.get(SHARED_UID)!.json = FOLDER_JSON
+        const options = await server.options()
+        const folders = await getFolders(options)
+        server.resetCalls()
+
+        await updateFolder(options, SHARED_UID, 'New Name', folders)
+
+        expect(server.calls).toEqual(['update_folder'])
+        const payload = await tryDecryptJson(server.updates[0].data, sharedKey, true)
+        expect(payload).toEqual(renamed(FOLDER_JSON, 'New Name'))
+        expect(ownProto(payload)).toEqual({polluted: true})
+        // The other cipher does not read the payload.
+        expect(await tryDecryptJson(server.updates[0].data, sharedKey, false)).not.toEqual(renamed(FOLDER_JSON, 'New Name'))
+
+        const after = (await getFolders(options)).find(f => f.folderUid === SHARED_UID)!
+        expect(after.name).toBe('New Name')
+        expect(after.useGcm).toBe(false)
+        expect(after.data).toEqual(renamed(FOLDER_JSON, 'New Name'))
+    })
+
+    // An entry without useGcm gets one more read, also when it has no parentUid. Only the server
+    // state can say which cipher the folder uses. The server data changes after the first read, so
+    // the payload shows that the call used the new read.
+    test.each([
+        ['a root entry without useGcm', SHARED_UID, sharedKey, false],
+        ['a direct GCM child without parentUid and useGcm', GCM_UID, gcmKey, true],
+        ['a nested GCM subfolder without parentUid and useGcm', NESTED_GCM_UID, nestedGcmKey, true],
+        ['a direct CBC child without parentUid and useGcm', CBC_UID, cbcKey, false]
+    ])('%s: one more get_folders, then the refreshed data in the cipher of the folder', async (_label, uid, key, gcm) => {
+        const server = buildServer()
+        server.folders.get(SHARED_UID)!.json = FOLDER_JSON
+        const options = await server.options()
+        const entry = (await getFolders(options)).find(f => f.folderUid === uid)!
+        const projection: KeeperFolder[] = [{folderUid: entry.folderUid, name: entry.name, data: entry.data}]
+        const refreshed = FOLDER_JSON.replace('"red"', '"green"')
+        server.folders.get(uid)!.json = refreshed
+        server.resetCalls()
+
+        await updateFolder(options, uid, 'New Name', projection)
+
+        expect(server.calls).toEqual(['get_folders', 'update_folder'])
+        expect(await tryDecryptJson(server.updates[0].data, key, !gcm)).toEqual(renamed(refreshed, 'New Name'))
+    })
+
     // The projection says the wrong cipher, and the server changes the key and the data after the
     // first read. The payload must use the refreshed data, cipher, and key.
     test.each([
@@ -410,10 +456,8 @@ describe.each(platforms)('updateFolder keeps the folder data (%s platform)', (_n
 
         const folders = await getFolders(options)
 
-        // The cipher flag of a top-level folder is not part of this change, so the root check
-        // leaves out useGcm.
-        const {useGcm: _rootUseGcm, ...root} = strip(folders[0])
-        expect(root).toEqual({folderUid: SHARED_UID, name: 'Shared Folder'})
+        // The data of a top-level folder is CBC, so its entry has useGcm false.
+        expect(strip(folders[0])).toEqual({folderUid: SHARED_UID, name: 'Shared Folder', useGcm: false})
         expect(folders.slice(1).map(strip)).toEqual([
             {folderUid: CBC_UID, parentUid: SHARED_UID, name: 'Old Name', useGcm: false},
             {folderUid: GCM_UID, parentUid: SHARED_UID, name: 'Old Name', useGcm: true},
@@ -439,7 +483,7 @@ describe.each(platforms)('updateFolder keeps the folder data (%s platform)', (_n
     })
 })
 
-describe.each(platforms)('updateFolder with an empty and a populated key cache (%s platform)', (_name, plat) => {
+describe.each(platforms)('updateFolder with an empty and a populated key cache (%s platform)', (platformName, plat) => {
     beforeEach(() => {
         connectPlatform(plat)
     })
@@ -520,19 +564,134 @@ describe.each(platforms)('updateFolder with an empty and a populated key cache (
         await expectRenamed(server)
     })
 
-    // A complete list does not cause a folder read, and the get_secret warm-up does not give the
-    // subfolder key. The call fails before it sends a request. getSecrets also clears the key cache,
-    // so getFolders, then getSecrets, then a rename with that list fails the same way.
-    test('empty cache, a supplied complete list: the call fails and sends no update', async () => {
+    // A complete list does not hold the folder key, and the get_secret warm-up does not give the
+    // subfolder key. The call reads the folders once to load the key, then renames the folder.
+    test('empty cache, a supplied complete list: one more read loads the key, then the rename', async () => {
         const server = buildServer()
         const options = await server.options()
         const folders = await getFolders(options)
         platform.cleanKeyCache()
         server.resetCalls()
 
-        await expect(updateFolder(options, NESTED_GCM_UID, 'New Name', folders)).rejects.toThrow(`Unable to load the key ${NESTED_GCM_UID}`)
+        await updateFolder(options, NESTED_GCM_UID, 'New Name', folders)
 
-        expect(server.calls).toEqual(['get_secret'])
+        expect(server.calls).toEqual(['get_secret', 'get_folders', 'update_folder'])
+        await expectRenamed(server)
+    })
+
+    // getSecrets clears the key cache and does not give a subfolder key. On the browser platform it
+    // also keeps no CBC copy of a top-level folder key. So a root rename needs the read only there.
+    test.each([
+        ['a nested GCM subfolder', NESTED_GCM_UID, nestedGcmKey, true, ['get_folders', 'update_folder'], ['get_folders', 'update_folder']],
+        ['a root folder', SHARED_UID, sharedKey, false, ['update_folder'], ['get_folders', 'update_folder']]
+    ])('getSecrets after getFolders, %s in a supplied complete list: a missing key costs one read', async (_label, uid, key, gcm, nodeCalls, browserCalls) => {
+        const server = buildServer()
+        server.folders.get(SHARED_UID)!.json = FOLDER_JSON
+        const options = await server.options()
+        const folders = await getFolders(options)
+        await getSecrets(options)
+        server.resetCalls()
+
+        await updateFolder(options, uid, 'New Name', folders)
+
+        expect(server.calls).toEqual(platformName === 'browser' ? browserCalls : nodeCalls)
+        expect(server.updates.length).toBe(1)
+        expect(await tryDecryptJson(server.updates[0].data, key, !gcm)).toEqual(renamed(FOLDER_JSON, 'New Name'))
+    })
+
+    test('getSecrets after getFolders, and the server changed the key and the data: the rename uses the new read', async () => {
+        const server = buildServer()
+        const options = await server.options()
+        const folders = await getFolders(options)
+        await getSecrets(options)
+        const newKey = keyOf(98)
+        const refreshed = FOLDER_JSON.replace('"red"', '"green"')
+        server.folders.get(NESTED_GCM_UID)!.key = newKey
+        server.folders.get(NESTED_GCM_UID)!.json = refreshed
+        server.resetCalls()
+
+        await updateFolder(options, NESTED_GCM_UID, 'New Name', folders)
+
+        expect(server.calls).toEqual(['get_folders', 'update_folder'])
+        const data = server.updates[0].data
+        expect(await tryDecryptJson(data, newKey, false)).toEqual(renamed(refreshed, 'New Name'))
+        expect(await tryDecryptJson(data, nestedGcmKey, false)).toBeUndefined()
+        expect(folders.find(f => f.folderUid === NESTED_GCM_UID)!.data).toEqual(JSON.parse(FOLDER_JSON))
+    })
+
+    // A saved list in a new process: the key cache is empty, so updateFolder runs the getSecrets warm-up.
+    test('empty cache, a root folder in a supplied complete list: the warm-up, and one read on the browser platform', async () => {
+        const server = buildServer()
+        server.folders.get(SHARED_UID)!.json = FOLDER_JSON
+        const options = await server.options()
+        const folders = await getFolders(options)
+        platform.cleanKeyCache()
+        server.resetCalls()
+
+        await updateFolder(options, SHARED_UID, 'New Name', folders)
+
+        expect(server.calls).toEqual(platformName === 'browser' ? ['get_secret', 'get_folders', 'update_folder'] : ['get_secret', 'update_folder'])
+        expect(await tryDecryptJson(server.updates[0].data, sharedKey, true)).toEqual(renamed(FOLDER_JSON, 'New Name'))
+    })
+
+    test('a missing key, and the new read does not list the folder: KeeperError, no update', async () => {
+        const server = buildServer()
+        const options = await server.options()
+        const folders = await getFolders(options)
+        await getSecrets(options)
+        server.folders.delete(NESTED_GCM_UID)
+        server.resetCalls()
+
+        const error = await updateFolder(options, NESTED_GCM_UID, 'x', folders).catch(e => e)
+
+        expect(error).toBeInstanceOf(KeeperError)
+        expect(error.message).toBe(`Unable to update folder - folder ${NESTED_GCM_UID} was not found in the folder list`)
+        expect(server.calls).toEqual(['get_folders'])
+        expect(server.updates).toEqual([])
+    })
+
+    // The call reads the folders at most once. A key that is still missing after that read is an error.
+    test.each([
+        ['no list', (_folders: KeeperFolder[]): KeeperFolder[] | undefined => undefined],
+        ['a supplied object without data', (_folders: KeeperFolder[]): KeeperFolder[] | undefined => [{folderUid: NESTED_GCM_UID, parentUid: GCM_UID, useGcm: true}]],
+        ['a supplied complete list', (folders: KeeperFolder[]): KeeperFolder[] | undefined => folders]
+    ])('%s, and the key is still missing after the read: the error, after one get_folders only', async (_label, listOf) => {
+        const server = buildServer()
+        const options = await server.options()
+        const list = listOf(await getFolders(options))
+        const target = platform
+        const original = target.encrypt
+        target.encrypt = async (_data, keyId) => {
+            throw new KeeperCryptoError(`Unable to load the key ${keyId}`, 'missing-key', keyId)
+        }
+        restores.push(() => { target.encrypt = original })
+        server.resetCalls()
+
+        const error = await updateFolder(options, NESTED_GCM_UID, 'x', list).catch(e => e)
+
+        expect(error).toBeInstanceOf(KeeperCryptoError)
+        expect(error.failure).toBe('missing-key')
+        expect(server.calls).toEqual(['get_folders'])
+        expect(server.updates).toEqual([])
+    })
+
+    // Only a missing key causes the read. Any other error stops the call at once.
+    test('a supplied complete list, and the encryption fails for another reason: the error, no read', async () => {
+        const server = buildServer()
+        const options = await server.options()
+        const folders = await getFolders(options)
+        const target = platform
+        const original = target.encrypt
+        target.encrypt = async () => {
+            throw new Error('encrypt failed')
+        }
+        restores.push(() => { target.encrypt = original })
+        server.resetCalls()
+
+        const error = await updateFolder(options, NESTED_GCM_UID, 'x', folders).catch(e => e)
+
+        expect(error.message).toBe('encrypt failed')
+        expect(server.calls).toEqual([])
         expect(server.updates).toEqual([])
     })
 })
