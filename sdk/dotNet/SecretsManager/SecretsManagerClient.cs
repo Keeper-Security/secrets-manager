@@ -253,6 +253,34 @@ namespace SecretsManager
         public DeleteFolderResponseRecord[] folders { get; set; }
     }
 
+    public class DeleteSecretResult
+    {
+        public string RecordUid { get; }
+        public string ResponseCode { get; }
+        public string ErrorMessage { get; }
+
+        public DeleteSecretResult(string recordUid, string responseCode, string errorMessage)
+        {
+            RecordUid = recordUid;
+            ResponseCode = responseCode;
+            ErrorMessage = errorMessage;
+        }
+    }
+
+    public class DeleteFolderResult
+    {
+        public string FolderUid { get; }
+        public string ResponseCode { get; }
+        public string ErrorMessage { get; }
+
+        public DeleteFolderResult(string folderUid, string responseCode, string errorMessage)
+        {
+            FolderUid = folderUid;
+            ResponseCode = responseCode;
+            ErrorMessage = errorMessage;
+        }
+    }
+
     internal class CreatePayload
     {
         public string clientVersion { get; }
@@ -926,28 +954,46 @@ namespace SecretsManager
             await PostQuery(options, route, payload);
         }
 
-        public static async Task DeleteSecret(SecretsManagerOptions options, string[] recordsUids)
+        // The server may answer in any order. Results follow the order of the requested UIDs, and only
+        // items the server reported are returned: an item it left out is not invented.
+        public static async Task<DeleteSecretResult[]> DeleteSecret(SecretsManagerOptions options, string[] recordsUids)
         {
             var payload = PrepareDeletePayload(options.Storage, recordsUids);
             var responseData = await PostQuery(options, "delete_secret", payload);
             var response = JsonUtils.ParseJson<DeleteSecretResponse>(responseData);
-            foreach (var r in response?.records ?? Array.Empty<DeleteSecretResponseRecord>())
+            var records = response?.records ?? Array.Empty<DeleteSecretResponseRecord>();
+            foreach (var r in records)
             {
                 if (r.responseCode != "ok")
                     Console.Error.WriteLine($"Failed to delete record {r.recordUid}: {r.responseCode} {r.errorMessage}");
             }
+            return records
+                .OrderBy(r => RequestIndex(recordsUids, r.recordUid))
+                .Select(r => new DeleteSecretResult(r.recordUid, r.responseCode, r.errorMessage))
+                .ToArray();
         }
 
-        public static async Task DeleteFolder(SecretsManagerOptions options, string[] folderUids, bool forceDeletion = false)
+        public static async Task<DeleteFolderResult[]> DeleteFolder(SecretsManagerOptions options, string[] folderUids, bool forceDeletion = false)
         {
             var payload = PrepareDeleteFolderPayload(options.Storage, folderUids, forceDeletion);
             var responseData = await PostQuery(options, "delete_folder", payload);
             var response = JsonUtils.ParseJson<DeleteFolderResponseBody>(responseData);
-            foreach (var f in response?.folders ?? Array.Empty<DeleteFolderResponseRecord>())
+            var folders = response?.folders ?? Array.Empty<DeleteFolderResponseRecord>();
+            foreach (var f in folders)
             {
                 if (f.responseCode != "ok")
                     Console.Error.WriteLine($"Failed to delete folder {f.folderUid}: {f.responseCode} {f.errorMessage}");
             }
+            return folders
+                .OrderBy(f => RequestIndex(folderUids, f.folderUid))
+                .Select(f => new DeleteFolderResult(f.folderUid, f.responseCode, f.errorMessage))
+                .ToArray();
+        }
+
+        private static int RequestIndex(string[] requested, string uid)
+        {
+            var index = Array.IndexOf(requested, uid);
+            return index < 0 ? int.MaxValue : index;
         }
 
         public static async Task<string> CreateSecret(SecretsManagerOptions options, string folderUid, KeeperRecordData recordData, KeeperSecrets secrets = null)
