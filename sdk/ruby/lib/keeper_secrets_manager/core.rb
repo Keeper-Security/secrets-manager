@@ -546,14 +546,15 @@ module KeeperSecretsManager
           'name' => folder_name
         }
 
-        # Drive (NSF) folders require AES-GCM for both the folder key wrap and folder data
-        # (KSM-1062); CBC produces "invalid sharedFolderKey" against NSF-enabled endpoints.
-        encrypted_data = Crypto.encrypt_aes_gcm(
+        # Classic subfolders stay AES-CBC (key wrap and data) until the CBC sunset. Do not switch
+        # this to AES-GCM: Ruby 17.x, Python and Commander cannot read a classic subfolder whose
+        # key is GCM-wrapped, so the folder disappears from their listings.
+        encrypted_data = Crypto.encrypt_aes_cbc(
           Utils.dict_to_json(folder_data),
           folder_key
         )
 
-        encrypted_folder_key = Crypto.encrypt_aes_gcm(folder_key, shared_folder_key)
+        encrypted_folder_key = Crypto.encrypt_aes_cbc(folder_key, shared_folder_key)
 
         # Prepare payload
         payload = prepare_create_folder_payload(
