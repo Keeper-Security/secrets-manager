@@ -8,7 +8,7 @@ import {tmpdir} from 'os'
 import {join} from 'path'
 import {
     createFolder, createSecret, createSecret2, deleteFolder, getFolders, getSecrets, initialize, initializeStorage,
-    KeeperFolder, SecretManagerOptions, updateFolder, updateSecret
+    KeeperError, KeeperFolder, SecretManagerOptions, updateFolder, updateSecret
 } from '../src/keeper'
 import {connectPlatform, inMemoryStorage, KeeperHttpResponse, KeyValueStorage, Platform, platform} from '../src/platform'
 import {nodePlatform} from '../src/node/nodePlatform'
@@ -30,6 +30,9 @@ const NSF_RECORD_UID = 'AgICAgICAgICAgICAgICAg'
 const SHARED_UID = 'AwMDAwMDAwMDAwMDAwMDAw'
 const SUBFOLDER_UID = 'BAQEBAQEBAQEBAQEBAQEBA'
 const CLASSIC_RECORD_UID = 'BQUFBQUFBQUFBQUFBQUFBQ'
+const UNREADABLE_UID = 'BgYGBgYGBgYGBgYGBgYGBg'
+// A folder the get_secret reply does not list, such as an NSF folder that holds no record.
+const UNLISTED_UID = 'BwcHBwcHBwcHBwcHBwcHBw'
 
 const transmissionKey = new Uint8Array(32).fill(1)
 const appKey = new Uint8Array(32).fill(2)
@@ -41,6 +44,7 @@ const classicRecordKey = new Uint8Array(32).fill(7)
 
 const CREATE_REFUSED = 'Unable to create folder - the SDK cannot create a folder in an NSF (Keeper Drive) folder.'
 const UPDATE_REFUSED = 'Unable to update folder - the SDK cannot update an NSF (Keeper Drive) folder.'
+const keyNotFound = (uid: string): string => `Unable to create record - folder key for ${uid} not found. An NSF (Keeper Drive) folder must be shared directly to the application and hold at least one record.`
 
 type PostedBody = { path: string, body: any }
 
@@ -71,7 +75,9 @@ const b64 = (data: Uint8Array): string => platform.bytesToBase64(data)
 // classic folders only. The app has no owner public key, so a classic-style create would fail:
 // an NSF create must not need one. A test that creates a classic record saves ownerPublicKey.
 // With bound false, the client has no app key yet, so its first get_secret request binds it.
-const buildFixture = async ({bound = true}: {bound?: boolean} = {}): Promise<{
+// With unreadableFolder true, get_folders also lists a folder with no key, which fails to decrypt.
+// With classicDataNull true, the classic shared folder entry in get_secret carries `data: null`.
+const buildFixture = async ({bound = true, unreadableFolder = false, classicDataNull = false}: {bound?: boolean, unreadableFolder?: boolean, classicDataNull?: boolean} = {}): Promise<{
     storage: ReturnType<typeof inMemoryStorage>
     queryFunction: SecretManagerOptions['queryFunction']
     posted: PostedBody[]
@@ -100,6 +106,7 @@ const buildFixture = async ({bound = true}: {bound?: boolean} = {}): Promise<{
         {
             folderUid: SHARED_UID,
             folderKey: b64(await platform.encryptWithKey(sharedFolderKey, appKey)),
+            ...(classicDataNull ? {data: null} : {}),
             records: [{
                 recordUid: CLASSIC_RECORD_UID,
                 recordKey: b64(await platform.encryptWithKey(classicRecordKey, sharedFolderKey)),
@@ -134,7 +141,8 @@ const buildFixture = async ({bound = true}: {bound?: boolean} = {}): Promise<{
                 folderKey: b64(await platform.encryptWithKey(subfolderKey, sharedFolderKey, true)),
                 data: b64(await platform.encryptWithKey(enc(JSON.stringify({name: 'Subfolder'})), subfolderKey, true)),
                 parent: SHARED_UID
-            }
+            },
+            ...(unreadableFolder ? [{folderUid: UNREADABLE_UID}] : [])
         ],
         records: [], expiresOn: 0, warnings: []
     })), transmissionKey)
@@ -297,8 +305,10 @@ describe.each(platforms)('NSF (%s platform)', (_name, plat) => {
         const folders: KeeperFolder[] = await getFolders(options, true)
         calls.length = 0
 
-        await expect(createFolder(options, {folderUid: NSF_UID}, 'Child', folders)).rejects.toThrow(CREATE_REFUSED)
+        const error = await createFolder(options, {folderUid: NSF_UID}, 'Child', folders).catch(e => e)
 
+        expect(error).toBeInstanceOf(KeeperError)
+        expect(error.message).toBe(CREATE_REFUSED)
         expect(calls).toEqual([])
     })
 
@@ -308,8 +318,10 @@ describe.each(platforms)('NSF (%s platform)', (_name, plat) => {
         const folders: KeeperFolder[] = await getFolders(options, true)
         calls.length = 0
 
-        await expect(updateFolder(options, NSF_UID, 'Renamed', folders)).rejects.toThrow(UPDATE_REFUSED)
+        const error = await updateFolder(options, NSF_UID, 'Renamed', folders).catch(e => e)
 
+        expect(error).toBeInstanceOf(KeeperError)
+        expect(error.message).toBe(UPDATE_REFUSED)
         expect(calls).toEqual([])
     })
 
@@ -361,6 +373,79 @@ describe.each(platforms)('NSF (%s platform)', (_name, plat) => {
         const response = await deleteFolder({storage, queryFunction: emptyDeleteResponse}, [SUBFOLDER_UID])
 
         expect(response.folders).toEqual([])
+    })
+
+    test('deleteFolder still sends the subfolder delete when onDecryptionError throws for an unrelated folder', async () => {
+        const {storage, queryFunction, posted, calls} = await buildFixture({unreadableFolder: true})
+        const onDecryptionError = jest.fn(() => { throw new Error('strict callback') })
+
+        const response = await deleteFolder({storage, queryFunction, onDecryptionError}, [SUBFOLDER_UID])
+
+        expect(onDecryptionError).not.toHaveBeenCalled()
+        expect(calls).toEqual(['get_folders', 'delete_folder'])
+        expect(posted.find(p => p.path === 'delete_folder')!.body.folderUids).toEqual([SUBFOLDER_UID])
+        expect(response.folders.map(f => [f.folderUid, f.responseCode])).toEqual([[SUBFOLDER_UID, 'ok']])
+    })
+
+    test('deleteFolder with an empty list sends the delete request and reads no folders', async () => {
+        const {storage, queryFunction, posted, calls} = await buildFixture()
+
+        const response = await deleteFolder({storage, queryFunction}, [])
+
+        expect(calls).toEqual(['delete_folder'])
+        expect(posted[0].body.folderUids).toEqual([])
+        expect(response.folders).toEqual([])
+    })
+
+    test.each([
+        ['createSecret in a folder the reply does not list', UNLISTED_UID, (options: SecretManagerOptions) => createSecret(options, UNLISTED_UID, newRecord)],
+        ['createSecret in a classic subfolder, which the reply never lists', SUBFOLDER_UID, (options: SecretManagerOptions) => createSecret(options, SUBFOLDER_UID, newRecord)],
+        ['createSecret2 with a shared folder the reply does not list', UNLISTED_UID, (options: SecretManagerOptions) => createSecret2(options, {folderUid: UNLISTED_UID}, newRecord)]
+    ])('%s throws before it builds a payload and sends no create_secret', async (_name, uid, create) => {
+        const {storage, queryFunction, calls} = await buildFixture()
+
+        const error = await create({storage, queryFunction}).catch(e => e)
+
+        expect(error).toBeInstanceOf(KeeperError)
+        expect(error.message).toBe(keyNotFound(uid))
+        expect(calls).toEqual(['get_secret'])
+    })
+
+    test('createSecret2 in an NSF folder sends the Drive body, with the record key wrapped by the folder key', async () => {
+        const {storage, queryFunction, posted} = await buildFixture()
+
+        await createSecret2({storage, queryFunction}, {folderUid: NSF_UID}, newRecord)
+
+        const create = posted.find(p => p.path === 'create_secret')!.body
+        expect(create.folderUid).toBe(NSF_UID)
+        expect(create.subFolderUid).toBeUndefined()
+        expect(create.folderKey).toBeUndefined()
+        const unwrapped = await platform.decryptWithKey(platform.base64ToBytes(create.recordKey), nsfFolderKey)
+        expect(unwrapped.length).toBe(32)
+    })
+
+    test('createSecret2 with an NSF folderUid and a classic subFolderUid throws and sends no create_secret', async () => {
+        const {storage, queryFunction, calls} = await buildFixture()
+
+        const error = await createSecret2({storage, queryFunction}, {folderUid: NSF_UID, subFolderUid: SUBFOLDER_UID}, newRecord).catch(e => e)
+
+        expect(error).toBeInstanceOf(KeeperError)
+        expect(error.message).toBe(keyNotFound(SUBFOLDER_UID))
+        expect(calls).toEqual(['get_secret'])
+    })
+
+    test('a classic folder entry with data null is not NSF: its records are unmarked and createSecret2 sends the classic body', async () => {
+        const {storage, queryFunction, posted, ownerPublicKey} = await buildFixture({classicDataNull: true})
+        await storage.saveBytes('appOwnerPublicKey', ownerPublicKey)
+        const options = {storage, queryFunction}
+
+        const secrets = await getSecrets(options)
+        await createSecret2(options, {folderUid: SHARED_UID, subFolderUid: SUBFOLDER_UID}, newRecord)
+
+        expect(secrets.records.find(r => r.recordUid === CLASSIC_RECORD_UID)!.isDrive).toBeFalsy()
+        const create = posted.find(p => p.path === 'create_secret')!.body
+        expect(create.folderKey).toBeDefined()
+        expect(create.subFolderUid).toBe(SUBFOLDER_UID)
     })
 
     test('the folder lookup through a custom queryFunction has no folder filter, also when the first request binds the client', async () => {
