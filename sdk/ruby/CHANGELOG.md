@@ -2,6 +2,9 @@
 
 ## [18.0.0]
 
+### Fixed
+- **KSM-1848**: `create_folder` writes classic subfolders with AES-CBC for both the folder key and the folder data. Earlier SDK versions, Commander, and the Web Vault can read the new folder.
+
 ## [17.2.1]
 
 ### Security
