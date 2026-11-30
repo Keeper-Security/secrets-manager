@@ -401,6 +401,8 @@ pub struct CreatePayload {
     pub record_uid: String,
     pub record_key: String,
     pub folder_uid: String,
+    /// Empty for an NSF (Keeper Drive) create, which sends no `folderKey`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub folder_key: String,
     pub data: String,
     #[serde(skip_serializing_if = "Option::is_none")]

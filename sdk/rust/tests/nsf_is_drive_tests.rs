@@ -5,7 +5,7 @@ use keeper_secrets_manager_core::config_keys::ConfigKeys;
 use keeper_secrets_manager_core::core::{ClientOptions, SecretsManager};
 use keeper_secrets_manager_core::crypto::CryptoUtils;
 use keeper_secrets_manager_core::custom_error::KSMRError;
-use keeper_secrets_manager_core::dto::dtos::KeeperFolder;
+use keeper_secrets_manager_core::dto::dtos::{KeeperFolder, RecordCreate};
 use keeper_secrets_manager_core::dto::payload::{CreateOptions, FolderOptions};
 use keeper_secrets_manager_core::dto::{EncryptedPayload, KsmHttpResponse, TransmissionKey};
 use keeper_secrets_manager_core::enums::KvStoreType;
@@ -28,7 +28,10 @@ fn test_storage(app_key: &[u8]) -> KvStoreType {
             "fake.keepersecurity.com".to_string(),
         ),
         (ConfigKeys::KeyPrivateKey, bytes_to_base64(&private_key_der)),
-        (ConfigKeys::KeyOwnerPublicKey, bytes_to_base64(&public_key)),
+        (
+            ConfigKeys::KeyOwnerPublicKey,
+            CryptoUtils::bytes_to_url_safe_str(&public_key),
+        ),
     ] {
         kv_store.set(key, value).unwrap();
     }
@@ -712,4 +715,120 @@ fn pad_aes_gcm_pads_to_the_server_minimum() {
             "length {len}"
         );
     }
+}
+
+fn create_request(requests: &Requests) -> Value {
+    requests
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(endpoint, _)| endpoint == "create_secret")
+        .expect("no create_secret request")
+        .1
+        .clone()
+}
+
+/// `create_secret` in an NSF folder sends the Drive body.
+///
+/// An NSF folder is not in `get_folders`, so the SDK finds it in a `get_secret` response and
+/// wraps the new record key with that folder key in AES-GCM. A pass proves, on the request
+/// bytes: no `folderKey` and no sub-folder, a 60-byte `recordKey` that unwraps with the folder
+/// key, record data that is padded to at least 384 bytes and decrypts with that record key,
+/// and no copy of the raw record key anywhere in the request. A failure means the SDK sends the
+/// legacy body, which the server refuses for an NSF folder, or it leaks the record key.
+#[test]
+fn create_secret_in_an_nsf_folder_sends_the_drive_body() {
+    let app_key = CryptoUtils::generate_encryption_key_bytes();
+    let (nsf_entry, nsf_key) = folder_entry("nsf-folder", &app_key, true, vec![]);
+    let (mut sm, requests) = routing_client(&app_key, listing(vec![]), listing(vec![nsf_entry]));
+
+    let record_uid = sm
+        .create_secret(
+            "nsf-folder",
+            RecordCreate::new("login", "Drive Record", None),
+        )
+        .expect("create_secret");
+
+    assert_eq!(
+        endpoints(&requests),
+        vec!["get_folders", "get_secret", "create_secret"]
+    );
+    let request = create_request(&requests);
+    assert_eq!(request["folderUid"], "nsf-folder");
+    assert_eq!(request["recordUid"], record_uid);
+    assert!(
+        request.get("folderKey").is_none(),
+        "Drive body has no folderKey"
+    );
+    assert!(request.get("subFolderUid").is_none());
+
+    let wrapped_key =
+        keeper_secrets_manager_core::utils::base64_to_bytes(request["recordKey"].as_str().unwrap())
+            .unwrap();
+    assert_eq!(wrapped_key.len(), 60);
+    let record_key = CryptoUtils::decrypt_aes(&wrapped_key, &nsf_key).expect("unwrap record key");
+    assert_eq!(record_key.len(), 32);
+
+    let data =
+        keeper_secrets_manager_core::utils::base64_to_bytes(request["data"].as_str().unwrap())
+            .unwrap();
+    let plain = CryptoUtils::decrypt_aes(&data, &record_key).expect("decrypt record data");
+    assert!(plain.len() >= 384 && plain.len() % 16 == 0);
+    let record: Value = serde_json::from_slice(&plain).expect("padded record JSON");
+    assert_eq!(record["title"], "Drive Record");
+
+    let body = request.to_string();
+    assert!(!body.contains(&bytes_to_base64(&record_key)));
+    assert!(!body.contains(&CryptoUtils::bytes_to_url_safe_str(&record_key)));
+}
+
+/// A folder that is not a usable NSF folder is refused with a hint.
+///
+/// Two cases: a UID that neither `get_folders` nor `get_secret` lists, and a classic folder
+/// that only `get_secret` lists (no `data`), which is not an NSF folder and so does not get
+/// the Drive body. A pass proves each error names the UID and says what an NSF folder needs,
+/// and that the SDK sends no `create_secret`. A failure means a create request goes out with
+/// the wrong body or without a folder key.
+#[test]
+fn create_secret_in_an_unusable_folder_returns_the_nsf_hint() {
+    let app_key = CryptoUtils::generate_encryption_key_bytes();
+    let (classic_entry, _) = folder_entry("classic-listed", &app_key, false, vec![]);
+    let (mut sm, requests) =
+        routing_client(&app_key, listing(vec![]), listing(vec![classic_entry]));
+
+    for uid in ["missing-uid", "classic-listed"] {
+        let result = sm.create_secret(uid, RecordCreate::new("login", "R", None));
+
+        let message = result
+            .expect_err("an unusable folder must fail")
+            .to_string();
+        assert!(message.contains(&format!("'{uid}'")), "{message}");
+        assert!(message.contains("shared directly to the application and hold at least one record"));
+    }
+    assert_eq!(count(&requests, "create_secret"), 0);
+}
+
+/// A classic shared folder keeps the legacy body and needs no `get_secret` lookup.
+///
+/// A pass proves `folderKey` is present, `recordKey` is not the 60-byte NSF wrap, and no
+/// `get_secret` request is sent. A failure means the Drive path catches classic folders.
+#[test]
+fn create_secret_in_a_classic_folder_is_unchanged() {
+    let app_key = CryptoUtils::generate_encryption_key_bytes();
+    let (mut sm, requests) = routing_client(
+        &app_key,
+        listing(vec![classic_root("classic-folder", &app_key)]),
+        listing(vec![]),
+    );
+
+    sm.create_secret(
+        "classic-folder",
+        RecordCreate::new("login", "Classic Record", None),
+    )
+    .expect("create_secret");
+
+    assert_eq!(endpoints(&requests), vec!["get_folders", "create_secret"]);
+    let request = create_request(&requests);
+    assert!(request["folderKey"].as_str().is_some_and(|k| !k.is_empty()));
+    assert_eq!(request["folderUid"], "classic-folder");
 }

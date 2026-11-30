@@ -3402,6 +3402,75 @@ impl SecretsManager {
         Ok(result)
     }
 
+    /// Returns the `get_secret` options for a lookup of the folders `folder_uids` before a write.
+    ///
+    /// A custom post function such as the caching one stores each `get_secret` response, so a
+    /// filtered response would replace the full one in its offline fallback. With a custom post
+    /// function the lookup stays unfiltered. The server cannot take an empty UID in the filter.
+    pub(crate) fn write_lookup_options(&self, folder_uids: &[String]) -> QueryOptions {
+        let mut folders_filter: Vec<String> = Vec::new();
+        if self.custom_post_function.is_none() {
+            for uid in folder_uids {
+                if !uid.is_empty() && !folders_filter.contains(uid) {
+                    folders_filter.push(uid.clone());
+                }
+            }
+        }
+        QueryOptions::new(Vec::new(), folders_filter)
+    }
+
+    /// Creates a record in an NSF (Keeper Drive) folder, which `get_folders` does not list.
+    ///
+    /// The folder key comes from a `get_secret` response that lists the folder with data.
+    fn create_secret_in_drive_folder(
+        &mut self,
+        folder_uid: &str,
+        record_data_json_str: String,
+    ) -> Result<String, KSMRError> {
+        let options = self.write_lookup_options(&[folder_uid.to_string()]);
+        let response = self.get_secrets_full_response_with_options(options)?;
+        let folder_key = response
+            .folders
+            .iter()
+            .find(|folder| folder.is_drive && folder.uid == folder_uid)
+            .map(|folder| folder.get_folder_key())
+            .filter(|key| !key.is_empty())
+            .ok_or_else(|| {
+                KSMRError::SecretManagerCreationError(format!(
+                    "Could not find a shared folder in the ancestry of folder uid '{}'. An NSF (Keeper Drive) folder must be shared directly to the application and hold at least one record.",
+                    folder_uid
+                ))
+            })?;
+
+        let client_id = self.config.get(ConfigKeys::KeyClientId)?.ok_or_else(|| {
+            KSMRError::CustomError("Unable to create secret - client id is missing.".to_string())
+        })?;
+        // The server keeps the record key wrapped with the folder key, and it rejects record
+        // data under 412 encrypted bytes. No owner public key and no folderKey field.
+        let record_key = utils::generate_random_bytes(32);
+        let record_data = utils::pad_aes_gcm(&utils::string_to_bytes(&record_data_json_str));
+        let payload = CreatePayload::new(
+            KEEPER_SECRETS_MANAGER_SDK_CLIENT_ID.to_string(),
+            client_id,
+            CryptoUtils::bytes_to_url_safe_str(&generate_uid_bytes()),
+            bytes_to_base64(&CryptoUtils::encrypt_aes_gcm(
+                &record_key,
+                &folder_key,
+                None,
+            )?),
+            folder_uid.to_string(),
+            String::new(),
+            bytes_to_base64(&CryptoUtils::encrypt_aes_gcm(
+                &record_data,
+                &record_key,
+                None,
+            )?),
+            None,
+        );
+        self.post_query("create_secret".to_string(), &payload)?;
+        Ok(payload.record_uid)
+    }
+
     /// Creates a new secret record in the Keeper vault.
     ///
     /// # Arguments
@@ -3450,10 +3519,8 @@ impl SecretsManager {
         let shared_folder = match shared_folder {
             Some(folder) => folder,
             None => {
-                return Err(KSMRError::SecretManagerCreationError(format!(
-                    "Could not find a shared folder in the ancestry of folder uid '{}'.",
-                    parent_folder_uid.as_ref()
-                )))
+                return self
+                    .create_secret_in_drive_folder(parent_folder_uid.as_ref(), record_json_str)
             }
         };
 

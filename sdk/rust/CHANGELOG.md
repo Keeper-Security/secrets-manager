@@ -22,6 +22,7 @@ All notable changes to this project will be documented in this file.
 ### Added
 
 - **KSM-1055**: `get_folders_with_options(FolderOptions)` adds an `include_nsf` option. With `FolderOptions::default().include_nsf(true)`, the call also sends one `get_secret` request with no filter and adds each NSF (Keeper Drive) folder that the response lists, with `is_drive` set. This request downloads every record that the application can access, and it fails when the application has more records than the server limit. `get_folders()` is unchanged.
+- **KSM-1055**: `create_secret` creates a record in an NSF (Keeper Drive) folder that is shared directly to the application. `get_folders` does not list an NSF folder, so when the folder is not a classic shared folder, the SDK sends one `get_secret` request filtered to that folder and reads the folder key from the response. The new record key is wrapped with the folder key in AES-GCM, and the record data is padded to at least 384 bytes before encryption, which the server requires. The request has no `folderKey` field. An NSF folder with no record is not in the response, so a create into it returns the "could not find a shared folder" error with a hint.
 
 ### Changed
 
