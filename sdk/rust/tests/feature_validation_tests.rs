@@ -801,6 +801,112 @@ mod feature_validation_tests {
         assert_eq!(folders[0].name, "Good Folder");
     }
 
+    /// KSM-1784: a root folder whose data fails the CBC padding check must not panic
+    /// get_folders(). The folder comes back with an empty name and the other folders
+    /// are unaffected.
+    ///
+    /// Three root folders, each with its own folder key wrapped by the app key:
+    ///   - "good-uid": valid AES-CBC data, name "Good Folder".
+    ///   - "pad-uid": AES-CBC data that decrypts to one block whose last byte is
+    ///     0x20, larger than the data length (AC1 and AC3).
+    ///   - "gcm-uid": AES-GCM data on the root CBC path (AC4). The test searches for a
+    ///     value whose CBC read ends in an invalid pad byte, because GCM output read as
+    ///     CBC gives pseudo-random bytes.
+    ///
+    /// A pass proves a padding failure is contained to the one folder. A failure with a
+    /// panic means `unpad_data` or the folder name read still unwraps an invalid pad.
+    #[test]
+    fn test_get_folders_root_folder_with_invalid_padding_does_not_panic() {
+        use keeper_secrets_manager_core::utils::bytes_to_base64;
+
+        // CBC data that decrypts under `key` to exactly `plain`. Single block: the
+        // plaintext is D(c) xor iv, so the IV is chosen to give the wanted bytes.
+        fn cbc_data_decrypting_to(key: &[u8], plain: &[u8; 16]) -> Vec<u8> {
+            let c = [7u8; 16];
+            let probe = [vec![0u8; 16], c.to_vec()].concat();
+            let d = CryptoUtils::decrypt_aes_cbc(&probe, key).expect("probe decrypt");
+            let iv: Vec<u8> = d.iter().zip(plain).map(|(a, b)| a ^ b).collect();
+            [iv, c.to_vec()].concat()
+        }
+
+        let app_key = CryptoUtils::generate_encryption_key_bytes();
+        let wrap = |folder_key: &[u8]| {
+            let enc = CryptoUtils::encrypt_aes_gcm(folder_key, &app_key, None)
+                .expect("Failed to wrap folder key");
+            bytes_to_base64(&enc)
+        };
+
+        let good_key = CryptoUtils::generate_encryption_key_bytes();
+        let good_data = CryptoUtils::encrypt_aes_cbc(
+            &json!({ "name": "Good Folder" }).to_string().into_bytes(),
+            &good_key,
+            None,
+        )
+        .expect("Failed to encrypt good folder data");
+
+        let pad_key = CryptoUtils::generate_encryption_key_bytes();
+        let mut bad_plain = [b'a'; 16];
+        bad_plain[15] = 0x20;
+        let pad_data = cbc_data_decrypting_to(&pad_key, &bad_plain);
+
+        let gcm_key = CryptoUtils::generate_encryption_key_bytes();
+        let gcm_data = (0..500)
+            .map(|_| CryptoUtils::encrypt_aes_gcm(&[1u8; 20], &gcm_key, None).unwrap())
+            .find(|blob| {
+                let read = CryptoUtils::decrypt_aes_cbc(blob, &gcm_key).unwrap();
+                let last = *read.last().unwrap();
+                last == 0 || last > 16
+            })
+            .expect("no GCM value with an invalid CBC pad byte in 500 tries");
+
+        let response = json!({
+            "folders": [
+                { "folderUid": "good-uid", "folderKey": wrap(&good_key), "data": bytes_to_base64(&good_data) },
+                { "folderUid": "pad-uid", "folderKey": wrap(&pad_key), "data": bytes_to_base64(&pad_data) },
+                { "folderUid": "gcm-uid", "folderKey": wrap(&gcm_key), "data": bytes_to_base64(&gcm_data) }
+            ],
+            "records": [],
+            "expiresOn": 0,
+            "warnings": []
+        });
+        let response_bytes = response.to_string().into_bytes();
+
+        let mut storage = create_test_storage().expect("Failed to create storage");
+        storage
+            .set(ConfigKeys::KeyAppKey, bytes_to_base64(&app_key))
+            .expect("Failed to set app key");
+
+        let mut client_options = ClientOptions::new_client_options(storage);
+        client_options.set_custom_post_function(
+            move |_url: String, transmission_key: TransmissionKey, _payload: EncryptedPayload| {
+                let encrypted =
+                    CryptoUtils::encrypt_aes_gcm(&response_bytes, &transmission_key.key, None)?;
+                Ok(KsmHttpResponse {
+                    status_code: 200,
+                    data: encrypted,
+                    http_response: None,
+                })
+            },
+        );
+        let mut sm = SecretsManager::new(client_options).expect("Failed to create SecretsManager");
+
+        let folders = sm
+            .get_folders()
+            .expect("get_folders() must not fail on a bad folder name");
+        let name_of = |uid: &str| {
+            folders
+                .iter()
+                .find(|f| f.folder_uid == uid)
+                .unwrap_or_else(|| panic!("folder {} missing from result", uid))
+                .name
+                .clone()
+        };
+        assert_eq!(folders.len(), 3);
+        assert_eq!(name_of("good-uid"), "Good Folder");
+        assert_eq!(name_of("pad-uid"), "");
+        assert_eq!(name_of("gcm-uid"), "");
+    }
+
     /// create_folder() under a classic shared folder must wrap the new folder key and
     /// encrypt the folder name with AES-CBC, not AES-GCM.
     ///

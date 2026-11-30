@@ -1843,15 +1843,23 @@ impl KeeperFolder {
                 struct FolderName {
                     name: String,
                 }
-                let name_bytes: Vec<u8> = if folder.use_gcm {
-                    decrypted_data
+                let name_bytes: Option<Vec<u8>> = if folder.use_gcm {
+                    Some(decrypted_data)
                 } else {
-                    unpad_data(decrypted_data.as_slice()).unwrap()
+                    match unpad_data(decrypted_data.as_slice()) {
+                        Ok(bytes) => Some(bytes),
+                        Err(_) => {
+                            error!("Folder {}: cannot read the folder name", folder.folder_uid);
+                            None
+                        }
+                    }
                 };
-                if let Ok(folder_name) = serde_json::from_slice::<FolderName>(&name_bytes) {
-                    folder.name = folder_name.name;
-                } else {
-                    error!("Error parsing folder name from decrypted data");
+                if let Some(name_bytes) = name_bytes {
+                    if let Ok(folder_name) = serde_json::from_slice::<FolderName>(&name_bytes) {
+                        folder.name = folder_name.name;
+                    } else {
+                        error!("Folder {}: cannot parse the folder name", folder.folder_uid);
+                    }
                 }
             }
         }

@@ -204,6 +204,24 @@ mod unpad_data_tests {
         let result = unpad_data(data);
         assert!(!result.is_err());
     }
+
+    #[test]
+    fn test_unpad_data_pad_length_larger_than_data_returns_error() {
+        let data = b"abc\x08"; // 4 bytes, pad 8 is within the block size but exceeds the data
+        assert!(matches!(unpad_data(data), Err(KSMRError::CryptoError(_))));
+    }
+
+    #[test]
+    fn test_unpad_data_pad_length_zero_returns_error() {
+        let data = b"abcdefghijklmno\x00";
+        assert!(matches!(unpad_data(data), Err(KSMRError::CryptoError(_))));
+    }
+
+    #[test]
+    fn test_unpad_data_pad_length_larger_than_block_size_returns_error() {
+        let data = [0x11u8; 32]; // pad 17 fits in the data but exceeds the 16-byte block
+        assert!(matches!(unpad_data(&data), Err(KSMRError::CryptoError(_))));
+    }
 }
 
 #[cfg(test)]

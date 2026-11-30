@@ -125,6 +125,8 @@ pub fn pad_data(data: &[u8], block_size_var: usize) -> Vec<u8> {
 /// - `Ok(Vec<u8>)` contains the unpadded data if the padding is valid.
 /// - `Err(KSMRError)` provides an error message if the padding is invalid or if the data is empty.
 ///
+/// The padding length must be between 1 and the 16-byte block size and not larger than the data.
+///
 /// # Examples
 ///
 /// ```
@@ -155,6 +157,15 @@ pub fn unpad_data(data: &[u8]) -> Result<Vec<u8>, KSMRError> {
     }
 
     let pad_len = data[data_len - 1] as usize;
+
+    // The pad length comes from decrypted bytes, so a wrong key or a cipher mismatch
+    // can make it anything. Check it before slicing; do not slice first.
+    if pad_len == 0 || pad_len > BLOCK_SIZE || pad_len > data_len {
+        return Err(KSMRError::CryptoError(format!(
+            "Invalid padding length: {}",
+            pad_len
+        )));
+    }
 
     if !data[data_len - pad_len..]
         .iter()
