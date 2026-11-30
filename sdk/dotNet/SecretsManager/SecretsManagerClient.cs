@@ -232,6 +232,7 @@ namespace SecretsManager
     internal class DeleteSecretResponseRecord
     {
         public string recordUid { get; set; }
+        public string folderUid { get; set; }
         public string responseCode { get; set; }
         public string errorMessage { get; set; }
     }
@@ -251,6 +252,38 @@ namespace SecretsManager
     internal class DeleteFolderResponseBody
     {
         public DeleteFolderResponseRecord[] folders { get; set; }
+    }
+
+    public class DeleteSecretResult
+    {
+        public string RecordUid { get; }
+        public string ResponseCode { get; }
+        public string ErrorMessage { get; }
+        // The server answers once for each folder that holds the record, so this tells the results apart.
+        // It is null when the server sends no folder.
+        public string FolderUid { get; }
+
+        public DeleteSecretResult(string recordUid, string responseCode, string errorMessage, string folderUid = null)
+        {
+            RecordUid = recordUid;
+            ResponseCode = responseCode;
+            ErrorMessage = errorMessage;
+            FolderUid = folderUid;
+        }
+    }
+
+    public class DeleteFolderResult
+    {
+        public string FolderUid { get; }
+        public string ResponseCode { get; }
+        public string ErrorMessage { get; }
+
+        public DeleteFolderResult(string folderUid, string responseCode, string errorMessage)
+        {
+            FolderUid = folderUid;
+            ResponseCode = responseCode;
+            ErrorMessage = errorMessage;
+        }
     }
 
     internal class CreatePayload
@@ -921,28 +954,54 @@ namespace SecretsManager
             await PostQuery(options, route, payload);
         }
 
-        public static async Task DeleteSecret(SecretsManagerOptions options, string[] recordsUids)
+        // The server may answer in any order. Results follow the order of the requested UIDs, and only
+        // items the server reported are returned: an item it left out is not invented. The array can
+        // therefore be shorter than recordsUids, and an empty array does not mean every record was deleted.
+        // Compare the count with the request before you treat the call as a success. If the server resolves
+        // none of the UIDs, it answers with an error and this method throws instead of returning an array.
+        public static async Task<DeleteSecretResult[]> DeleteSecret(SecretsManagerOptions options, string[] recordsUids)
         {
             var payload = PrepareDeletePayload(options.Storage, recordsUids);
             var responseData = await PostQuery(options, "delete_secret", payload);
             var response = JsonUtils.ParseJson<DeleteSecretResponse>(responseData);
-            foreach (var r in response?.records ?? Array.Empty<DeleteSecretResponseRecord>())
+            var records = response?.records ?? Array.Empty<DeleteSecretResponseRecord>();
+            foreach (var r in records)
             {
                 if (r.responseCode != "ok")
-                    Console.Error.WriteLine($"Failed to delete record {r.recordUid}: {r.responseCode} {r.errorMessage}");
+                {
+                    var where = string.IsNullOrEmpty(r.folderUid) ? "" : $" in folder {r.folderUid}";
+                    Console.Error.WriteLine($"Failed to delete record {r.recordUid}{where}: {r.responseCode} {r.errorMessage}");
+                }
             }
+            return records
+                .OrderBy(r => RequestIndex(recordsUids, r.recordUid))
+                .Select(r => new DeleteSecretResult(r.recordUid, r.responseCode, r.errorMessage, r.folderUid))
+                .ToArray();
         }
 
-        public static async Task DeleteFolder(SecretsManagerOptions options, string[] folderUids, bool forceDeletion = false)
+        // Same contract as DeleteSecret: results follow the order of folderUids, a folder the server left
+        // out is not returned, and the array can be shorter than the request. Compare the count.
+        public static async Task<DeleteFolderResult[]> DeleteFolder(SecretsManagerOptions options, string[] folderUids, bool forceDeletion = false)
         {
             var payload = PrepareDeleteFolderPayload(options.Storage, folderUids, forceDeletion);
             var responseData = await PostQuery(options, "delete_folder", payload);
             var response = JsonUtils.ParseJson<DeleteFolderResponseBody>(responseData);
-            foreach (var f in response?.folders ?? Array.Empty<DeleteFolderResponseRecord>())
+            var folders = response?.folders ?? Array.Empty<DeleteFolderResponseRecord>();
+            foreach (var f in folders)
             {
                 if (f.responseCode != "ok")
                     Console.Error.WriteLine($"Failed to delete folder {f.folderUid}: {f.responseCode} {f.errorMessage}");
             }
+            return folders
+                .OrderBy(f => RequestIndex(folderUids, f.folderUid))
+                .Select(f => new DeleteFolderResult(f.folderUid, f.responseCode, f.errorMessage))
+                .ToArray();
+        }
+
+        private static int RequestIndex(string[] requested, string uid)
+        {
+            var index = Array.IndexOf(requested, uid);
+            return index < 0 ? int.MaxValue : index;
         }
 
         public static async Task<string> CreateSecret(SecretsManagerOptions options, string folderUid, KeeperRecordData recordData, KeeperSecrets secrets = null)
