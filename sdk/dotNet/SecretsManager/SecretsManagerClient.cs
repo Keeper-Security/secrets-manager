@@ -453,6 +453,8 @@ namespace SecretsManager
         public long Revision { get; }
         public KeeperFile[] Files { get; }
         public KeeperRecordLink[] Links { get; }
+        // True when an NSF (Keeper Drive) folder holds the record. It is not a cipher signal.
+        public bool IsDrive { get; internal set; }
 
         public object FieldValue(string fieldType)
         {
@@ -523,13 +525,14 @@ namespace SecretsManager
 
     public class KeeperFolder
     {
-        public KeeperFolder(byte[] folderKey, string folderUid, string parentUid, string name, bool useGcm = false)
+        public KeeperFolder(byte[] folderKey, string folderUid, string parentUid, string name, bool useGcm = false, bool isDrive = false)
         {
             FolderKey = folderKey;
             FolderUid = folderUid;
             ParentUid = parentUid;
             Name = name;
             UseGcm = useGcm;
+            IsDrive = isDrive;
         }
 
         public byte[] FolderKey { get; }
@@ -537,6 +540,8 @@ namespace SecretsManager
         public string ParentUid { get; }
         public string Name { get; }
         public bool UseGcm { get; }
+        // True for an NSF (Keeper Drive) folder. UseGcm is a cipher flag and says nothing about NSF.
+        public bool IsDrive { get; }
     }
 
     public class KeeperFolderName
@@ -1167,6 +1172,18 @@ namespace SecretsManager
                         Console.Error.WriteLine($"Folder {folder.folderUid} skipped due to error: {ex.GetType().Name}, {ex.Message}");
                     }
                 }
+            }
+
+            // In get_secret only an NSF folder entry has "data". Read it from the raw response so a folder
+            // the SDK cannot decrypt still marks its records.
+            var driveRecordUids = new HashSet<string>(
+                (response.folders ?? Array.Empty<SecretsManagerResponseFolder>())
+                .Where(f => !string.IsNullOrEmpty(f.data))
+                .SelectMany(f => f.records ?? Array.Empty<SecretsManagerResponseRecord>())
+                .Select(r => r.recordUid));
+            foreach (var record in records)
+            {
+                record.IsDrive = driveRecordUids.Contains(record.RecordUid);
             }
 
             var appData = response.appData == null
