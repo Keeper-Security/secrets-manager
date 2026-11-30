@@ -2301,14 +2301,53 @@ impl SecretsManager {
             ]));
         }
 
-        let mut results = if allowed.is_empty() {
+        let server_items = if allowed.is_empty() {
             Vec::new()
         } else {
             self.post_delete_folder(allowed, force_delete)?
         };
-        results.extend(local_items);
+        let results = Self::merge_folder_results(&folder_uids, server_items, local_items);
         Self::log_refused_folder_deletes(&results);
         Ok(results)
+    }
+
+    /// Returns one item per UID in the order of `folder_uids`.
+    ///
+    /// A UID with a local item gets it. Any other UID gets the first server item for it. A
+    /// server item that gets no position, such as a second item for one UID, stays at the end.
+    fn merge_folder_results(
+        folder_uids: &[String],
+        server_items: Vec<HashMap<String, Value>>,
+        local_items: Vec<HashMap<String, Value>>,
+    ) -> Vec<HashMap<String, Value>> {
+        let uid_of = |item: &HashMap<String, Value>| {
+            item.get("folderUid")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        };
+        let mut server: Vec<Option<HashMap<String, Value>>> =
+            server_items.into_iter().map(Some).collect();
+        let mut seen = std::collections::HashSet::new();
+        let mut results = Vec::new();
+        for uid in folder_uids {
+            if !seen.insert(uid.as_str()) {
+                continue;
+            }
+            if let Some(item) = local_items
+                .iter()
+                .find(|item| uid_of(item).as_deref() == Some(uid.as_str()))
+            {
+                results.push(item.clone());
+            } else if let Some(slot) = server.iter_mut().find(|slot| {
+                slot.as_ref()
+                    .and_then(uid_of)
+                    .is_some_and(|server_uid| server_uid == *uid)
+            }) {
+                results.extend(slot.take());
+            }
+        }
+        results.extend(server.into_iter().flatten());
+        results
     }
 
     fn post_delete_folder(

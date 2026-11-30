@@ -635,3 +635,54 @@ fn delete_folder_handles_empty_input_and_a_failed_get_folders() {
     assert!(result.is_err());
     assert_eq!(endpoints(&requests), vec!["get_folders"]);
 }
+
+/// A mixed `delete_folder` call returns one result per UID, in the order of the input.
+///
+/// The server answers only for the subfolders that the SDK sends, so the SDK puts each
+/// local item at the position of its UID. A UID that the call repeats gets one local item.
+/// A second server item for a repeated subfolder has no position of its own and stays at
+/// the end. A pass proves the order for a mixed call and for a repeated subfolder. A failure
+/// means a caller that pairs results with its input by position reads the wrong item.
+#[test]
+fn delete_folder_returns_results_in_input_order() {
+    let (mut sm, _) = delete_client(vec![delete_item("sub-uid", "ok")]);
+    let results = sm
+        .delete_folder(
+            vec![
+                "nsf-uid".to_string(),
+                "sub-uid".to_string(),
+                "shared-uid".to_string(),
+                "nsf-uid".to_string(),
+            ],
+            false,
+        )
+        .expect("mixed delete");
+    let order: Vec<String> = results.iter().map(|r| text(r, "folderUid")).collect();
+    assert_eq!(order, vec!["nsf-uid", "sub-uid", "shared-uid"]);
+
+    let first = json!({"folderUid": "sub-uid", "responseCode": "ok", "errorMessage": "first"});
+    let second = json!({"folderUid": "sub-uid", "responseCode": "ok", "errorMessage": "second"});
+    let (mut sm, requests) = delete_client(vec![first, second]);
+    let results = sm
+        .delete_folder(
+            vec![
+                "sub-uid".to_string(),
+                "nsf-uid".to_string(),
+                "sub-uid".to_string(),
+            ],
+            false,
+        )
+        .expect("repeated subfolder");
+    assert_eq!(
+        delete_requests(&requests)[0]["folderUids"],
+        json!(["sub-uid", "sub-uid"])
+    );
+    let order: Vec<(String, String)> = results
+        .iter()
+        .map(|r| (text(r, "folderUid"), text(r, "errorMessage")))
+        .collect();
+    assert_eq!(order[0], ("sub-uid".to_string(), "first".to_string()));
+    assert_eq!(order[1].0, "nsf-uid");
+    assert_eq!(order[2], ("sub-uid".to_string(), "second".to_string()));
+    assert_eq!(order.len(), 3);
+}

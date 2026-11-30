@@ -27,6 +27,7 @@ All notable changes to this project will be documented in this file.
 
 - **KSM-1055 (breaking)**: `Record`, `KeeperFolder`, and `Folder` have a new public field, `is_drive: bool`. `get_secrets_full_response` sets it to true on a `Folder` whose server entry is an NSF (Keeper Drive) folder, and on each record that such a folder holds. Code that builds `Record` or `KeeperFolder` with a struct literal must set the new field.
 - **KSM-1055**: `create_folder` and `update_folder` return an error and send no request when the folder list marks the target as an NSF (Keeper Drive) folder. The server would create a folder that is not shared to the application, and a rename request would erase the other folder data. The SDK recognizes an NSF folder only in the list from `get_folders_with_options` with `include_nsf` set.
+- **KSM-1055**: `delete_folder` sends a `get_folders` request first and sends `delete_folder` only for the UIDs that the response lists as a subfolder of a shared folder. A KSM delete of an NSF (Keeper Drive) folder moves the folder and its subtree to the trash for every member, and KSM has no restore. For any other UID the SDK sends nothing and returns an item: `access_denied` for a shared folder, and `doesnt_exist` for a UID that `get_folders` does not list, which includes an NSF folder. The result has one item per UID in the order of the input. If the `get_folders` request fails, the call returns the error and deletes nothing. The call sends one extra request, so pass all UIDs in one call.
 
 ## [17.4.0]
 
