@@ -686,3 +686,30 @@ fn delete_folder_returns_results_in_input_order() {
     assert_eq!(order[2], ("sub-uid".to_string(), "second".to_string()));
     assert_eq!(order.len(), 3);
 }
+
+/// `pad_aes_gcm` pads NSF record data to at least 384 bytes and a multiple of 16.
+///
+/// AES-GCM does not hide the plaintext length, and the server rejects NSF record data under
+/// 412 encrypted bytes (384 bytes plus the 12-byte nonce and the 16-byte tag). The padding is
+/// trailing spaces, so the JSON still parses. A pass proves the minimum, the multiple of 16
+/// at the boundary and above it, the untouched prefix, and that only spaces follow it. A
+/// failure means the server rejects the record, or the padding changes the data.
+#[test]
+fn pad_aes_gcm_pads_to_the_server_minimum() {
+    use keeper_secrets_manager_core::utils::pad_aes_gcm;
+
+    let short = br#"{"title":"T"}"#;
+    let padded = pad_aes_gcm(short);
+    assert_eq!(padded.len(), 384);
+    assert_eq!(&padded[..short.len()], short);
+    assert!(padded[short.len()..].iter().all(|b| *b == b' '));
+    serde_json::from_slice::<Value>(&padded).expect("padded JSON must still parse");
+
+    for (len, expected) in [(384, 384), (385, 400), (400, 400), (401, 416)] {
+        assert_eq!(
+            pad_aes_gcm(&vec![b'a'; len]).len(),
+            expected,
+            "length {len}"
+        );
+    }
+}
