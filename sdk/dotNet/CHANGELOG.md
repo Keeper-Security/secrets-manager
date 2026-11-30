@@ -13,7 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - KSM-1060 - `GetFolders()` now picks the decryption mode for each subfolder key from its length (60 bytes for AES-GCM, 64 bytes for AES-CBC), so subfolders with AES-GCM keys can be read. `KeeperFolder` gains a `UseGcm` property, and `UpdateFolder()` encrypts with the same cipher the folder uses.
 - KSM-1082 - Fixed `GetFolders()` throwing when one folder cannot be decrypted. The folder is now skipped, an error line goes to standard error, and the remaining folders are returned.
 - KSM-1087 - `DeleteSecret()` and `DeleteFolder()` now write a line to standard error for each item the server did not delete, with the response code and error message. Both methods still return without throwing.
+- KSM-1890 - `UpdateFolder()` now changes only the name of a folder and keeps its other fields, for example the folder color. `KeeperFolder` gains a `Data` property with the decrypted folder JSON and an optional `data` constructor argument. A supplied folder without `Data` makes `UpdateFolder()` read the folders again, and the call fails without sending an update if the data stays unavailable. A folder list that you pass in must hold current data, because `UpdateFolder()` writes back the other fields it holds. A change that another client makes between your read and the rename is not detected.
 - KSM-1044 - Fixed `GetFolders()` failing with "App key is missing from the storage" when called as the first method on a freshly bound application. `GetFolders()` now processes `encryptedAppKey` from the server binding response the same way `GetSecrets()` does.
+
+### Breaking Changes
+
+- KSM-1890 - The public `KeeperFolder` constructor has a new optional `data` argument at the end. This changes its binary signature, so code compiled against 17.x must be recompiled. Source code that calls the constructor still compiles.
 
 ### Added
 

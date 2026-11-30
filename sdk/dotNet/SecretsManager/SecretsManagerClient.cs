@@ -6,6 +6,7 @@ using System.Net;
 using System.Reflection;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 
@@ -523,13 +524,14 @@ namespace SecretsManager
 
     public class KeeperFolder
     {
-        public KeeperFolder(byte[] folderKey, string folderUid, string parentUid, string name, bool useGcm = false)
+        public KeeperFolder(byte[] folderKey, string folderUid, string parentUid, string name, bool useGcm = false, byte[] data = null)
         {
             FolderKey = folderKey;
             FolderUid = folderUid;
             ParentUid = parentUid;
             Name = name;
             UseGcm = useGcm;
+            Data = data;
         }
 
         public byte[] FolderKey { get; }
@@ -537,6 +539,9 @@ namespace SecretsManager
         public string ParentUid { get; }
         public string Name { get; }
         public bool UseGcm { get; }
+        // The complete decrypted folder JSON. UpdateFolder edits only its name, so the other fields (for
+        // example the color) survive a rename. Null when the object was built without it.
+        public byte[] Data { get; }
     }
 
     public class KeeperFolderName
@@ -995,12 +1000,19 @@ namespace SecretsManager
             folders ??= await GetFolders(options);
 
             var sharedFolder = folders.FirstOrDefault(x => x.FolderUid == folderUid);
+            if (sharedFolder?.Data == null)
+            {
+                // A supplied folder without its data would make the rename drop every other field, so read
+                // the folders again and use the refreshed data, key and cipher.
+                sharedFolder = (await FetchAndDecryptFolders(options)).FirstOrDefault(x => x.FolderUid == folderUid);
+            }
+
             if (sharedFolder?.FolderKey == null)
             {
                 throw new Exception($"Unable to update folder - folder key for {folderUid} not found");
             }
 
-            var payload = PrepareUpdateFolderPayload(options.Storage, folderUid, folderName, sharedFolder.FolderKey, sharedFolder.UseGcm);
+            var payload = PrepareUpdateFolderPayload(options.Storage, folderUid, folderName, sharedFolder.FolderKey, sharedFolder.UseGcm, sharedFolder.Data);
             await PostQuery(options, "update_folder", payload);
         }
 
@@ -1275,7 +1287,7 @@ namespace SecretsManager
                     // all current NSF roots have CBC-encrypted data, so useGcm stays false here.
                     var folderNameJson = CryptoUtils.Decrypt(folder.data, folderKey, !useGcm);
                     var folderName = JsonUtils.ParseJson<KeeperFolderName>(folderNameJson);
-                    folders.Add(new KeeperFolder(folderKey, folder.folderUid, folder.parent, folderName.name, useGcm));
+                    folders.Add(new KeeperFolder(folderKey, folder.folderUid, folder.parent, folderName.name, useGcm, folderNameJson));
                 }
                 catch (Exception ex)
                 {
@@ -1458,7 +1470,12 @@ namespace SecretsManager
                 createOptions.SubFolderUid);
         }
 
-        private static UpdateFolderPayload PrepareUpdateFolderPayload(IKeyValueStorage storage, string folderUid, string folderName, byte[] folderKey, bool useGcm = false)
+        private static readonly JsonSerializerOptions FolderDataJsonOptions = new JsonSerializerOptions
+        {
+            Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+        };
+
+        private static UpdateFolderPayload PrepareUpdateFolderPayload(IKeyValueStorage storage, string folderUid, string folderName, byte[] folderKey, bool useGcm, byte[] folderData)
         {
             var clientId = storage.GetString(KeyClientId);
             if (clientId == null)
@@ -1466,7 +1483,15 @@ namespace SecretsManager
                 throw new Exception("Client Id is missing from the configuration");
             }
 
-            var folderDataBytes = JsonUtils.SerializeJson(new KeeperFolderName { name = folderName });
+            // Replace only "name" in the folder's own JSON. Rebuilding the JSON from the name alone drops fields
+            // the SDK does not model, such as the folder color. The message does not echo the data.
+            if (!(JsonNode.Parse(folderData) is JsonObject folderJson))
+            {
+                throw new Exception($"Unable to update folder - data for {folderUid} is not a JSON object");
+            }
+
+            folderJson["name"] = folderName;
+            var folderDataBytes = Encoding.UTF8.GetBytes(folderJson.ToJsonString(FolderDataJsonOptions));
             var encryptedFolderData = CryptoUtils.Encrypt(folderDataBytes, folderKey, !useGcm);
 
             return new UpdateFolderPayload(GetClientVersion(), clientId, folderUid, CryptoUtils.WebSafe64FromBytes(encryptedFolderData));
