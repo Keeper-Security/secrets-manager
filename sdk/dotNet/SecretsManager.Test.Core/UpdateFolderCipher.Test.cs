@@ -27,7 +27,8 @@ namespace SecretsManager.Test
             };
             var options = new SecretsManagerOptions(storage, query);
             var folderKey = CryptoUtils.GetRandomBytes(32);
-            var gcmFolder = new KeeperFolder(folderKey, "gcmSubUid000000000000", "rootUidRootUid00000000", "old", useGcm: true);
+            var gcmFolder = new KeeperFolder(folderKey, "gcmSubUid000000000000", "rootUidRootUid00000000", "old", useGcm: true,
+                data: CryptoUtils.StringToBytes("{\"name\":\"old\"}"));
 
             SecretsManagerClient.UpdateFolder(options, gcmFolder.FolderUid, "renamed", new[] { gcmFolder }).GetAwaiter().GetResult();
 
