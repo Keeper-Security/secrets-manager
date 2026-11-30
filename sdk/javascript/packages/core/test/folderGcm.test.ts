@@ -1,5 +1,5 @@
 // Folder cipher selection for GCM-wrapped subfolders: read dispatch by wrapped-key length,
-// create/update writing GCM, and failure classification for tampered GCM folders.
+// update writing the folder's own cipher (create keeps CBC), and failure classification for tampered GCM folders.
 //
 // Every read and update scenario runs once per platform. The browser platform binds a CryptoKey
 // to one algorithm, so a GCM subfolder needs its parent key cached in GCM form and the
@@ -9,7 +9,7 @@ import {createFolder, getFolders, getSecrets, initialize, initializeStorage, Kee
 import {connectPlatform, inMemoryStorage, KeeperHttpResponse, Platform, platform} from '../src/platform'
 import {nodePlatform} from '../src/node/nodePlatform'
 import {browserPlatform} from '../src/browser/browserPlatform'
-import {KeeperDecryptionErrorInfo} from '../src/errors'
+import {KeeperDecryptionErrorInfo, KeeperError} from '../src/errors'
 import {webSafe64ToBytes} from '../src/utils'
 
 // Client-key segment decodes to 32 bytes; WebCrypto validates raw AES key length at import time.
@@ -130,7 +130,9 @@ const buildFixture = async (tamper?: Tamper, gcmFolderKeyOverride?: string): Pro
                 storedData[body.folderUid] = platform.bytesToBase64(webSafe64ToBytes(body.data))
             }
         }
-        return {data: await buildResponse(), statusCode: 200, headers: []}
+        // The real server answers create_folder and update_folder with an empty body.
+        const data = path === 'create_folder' || path === 'update_folder' ? new Uint8Array(0) : await buildResponse()
+        return {data, statusCode: 200, headers: []}
     }
 
     return {storage: await newStorage(), queryFunction, posted, calls}
@@ -244,9 +246,9 @@ describe.each(platforms)('GCM-wrapped subfolders (%s platform)', (_name, plat) =
     })
 })
 
-describe('createFolder (node platform)', () => {
+describe.each(platforms)('createFolder (%s platform)', (_name, plat) => {
     beforeEach(() => {
-        connectPlatform(nodePlatform)
+        connectPlatform(plat)
     })
 
     test('createFolder in a classic shared folder keeps AES-CBC for the key wrap and the data', async () => {
@@ -309,8 +311,33 @@ describe.each(platforms)('updateFolder (%s platform)', (_name, plat) => {
         await getFolders(options) // the folder key is now cached, so only the list can make this call fail
         const otherFolders: KeeperFolder[] = [{folderUid: NESTED_CBC_UID, name: 'Nested CBC', useGcm: false}]
 
-        await expect(updateFolder(options, NESTED_GCM_UID, 'x', otherFolders)).rejects.toThrow(new RegExp(NESTED_GCM_UID))
+        const failure = updateFolder(options, NESTED_GCM_UID, 'x', otherFolders)
+        // Both checks matter: on the browser platform a missing-key error also names the UID.
+        await expect(failure).rejects.toBeInstanceOf(KeeperError)
+        await expect(failure).rejects.toThrow(/not found in the folder list/)
 
+        expect(posted.filter(p => p.path === 'update_folder')).toEqual([])
+    })
+
+    // The lookup updateFolder makes when no list is given is not the caller's getFolders() call. A
+    // callback that throws for an unrelated folder must not stop a rename of a healthy one.
+    test('a throwing onDecryptionError does not stop a rename when another folder fails to decrypt', async () => {
+        const {storage, queryFunction, posted} = await buildFixture('gcm-data') // tampers the GCM child
+        const options: SecretManagerOptions = {storage, queryFunction, onDecryptionError: info => { throw new Error(`callback threw for ${info.uid}`) }}
+
+        await updateFolder(options, NESTED_CBC_UID, 'Renamed')
+
+        expect(posted.filter(p => p.path === 'update_folder')).toHaveLength(1)
+    })
+
+    test('a target folder that does not decrypt is refused as not found, even when the callback throws', async () => {
+        const {storage, queryFunction, posted} = await buildFixture('gcm-data')
+        const options: SecretManagerOptions = {storage, queryFunction, onDecryptionError: info => { throw new Error(`callback threw for ${info.uid}`) }}
+
+        const failure = updateFolder(options, NESTED_GCM_UID, 'x')
+
+        await expect(failure).rejects.toBeInstanceOf(KeeperError)
+        await expect(failure).rejects.toThrow(/not found in the folder list/)
         expect(posted.filter(p => p.path === 'update_folder')).toEqual([])
     })
 

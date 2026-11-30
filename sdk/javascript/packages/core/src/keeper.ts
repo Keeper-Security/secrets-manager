@@ -1728,7 +1728,10 @@ export const updateFolder = async (options: SecretManagerOptions, folderUid: str
     // fetchAndDecryptFolders, not getFolders: getFolders clears the key cache first, which would
     // drop the record and file keys the caller cached with getSecrets and break later updates and
     // downloads, whether or not the rename succeeds.
-    const knownFolders = folders && folders.length > 0 ? folders : await fetchAndDecryptFolders(options)
+    // The caller's onDecryptionError is dropped for this lookup: updateFolder made no folder read before
+    // this change, so a callback that throws for an unrelated folder must not stop the rename. A
+    // target that does not decrypt is still absent from the result and gets the "not found" error.
+    const knownFolders = folders && folders.length > 0 ? folders : await fetchAndDecryptFolders({...options, onDecryptionError: undefined})
     const folder = knownFolders.find(f => f.folderUid === folderUid)
     if (!folder) {
         throw new KeeperError(`Unable to update folder - folder ${folderUid} was not found in the folder list`)
