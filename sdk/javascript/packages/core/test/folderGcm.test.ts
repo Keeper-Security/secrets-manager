@@ -5,7 +5,8 @@
 // to one algorithm, so a GCM subfolder needs its parent key cached in GCM form and the
 // subfolder's own key cached in GCM form; node's raw-byte keys would not catch a missing cache slot.
 
-import {createFolder, getFolders, getSecrets, initialize, initializeStorage, KeeperFolder, SecretManagerOptions, updateFolder, updateSecret} from '../src/keeper'
+import {createECDH} from 'crypto'
+import {createFolder, createSecret2, getFolders, getSecrets, initialize, initializeStorage, KeeperFolder, SecretManagerOptions, updateFolder, updateSecret} from '../src/keeper'
 import {connectPlatform, inMemoryStorage, KeeperHttpResponse, Platform, platform} from '../src/platform'
 import {nodePlatform} from '../src/node/nodePlatform'
 import {browserPlatform} from '../src/browser/browserPlatform'
@@ -38,7 +39,10 @@ const sharedFolderKey = new Uint8Array(32).fill(3)
 const nestedGcmKey = new Uint8Array(32).fill(4)
 const nestedCbcKey = new Uint8Array(32).fill(5)
 const recordKey = new Uint8Array(32).fill(6)
-const OWNER_PUBLIC_KEY = 'T3duZXJQdWJsaWNLZXk'
+// A real P-256 point: createSecret2 encrypts the record key to it, so a made-up string fails.
+const ownerEcdh = createECDH('prime256v1')
+ownerEcdh.generateKeys()
+const OWNER_PUBLIC_KEY = ownerEcdh.getPublicKey().toString('base64')
 
 type Tamper = 'gcm-key' | 'gcm-data' | undefined
 
@@ -80,8 +84,10 @@ const pathOf = (url: string): string => url.substring(url.lastIndexOf('/') + 1)
 //
 // With freshBind the client holds only its one-time-token client key, as a new app does. The
 // first get_folders reply then carries the app key wrapped with the client key, as the server
-// sends it. failSecondGetFolders refuses every later get_folders request.
-type FreshBind = { failSecondGetFolders?: boolean }
+// sends it. failSecondGetFolders refuses every later get_folders request. refuseWritesUntilBound
+// makes create_secret fail until a get_folders request without the public key has arrived, as the
+// server does for a binding that is not finished.
+type FreshBind = { failSecondGetFolders?: boolean, refuseWritesUntilBound?: boolean }
 
 const buildFixture = async (tamper?: Tamper, gcmFolderKeyOverride?: string, freshBind?: FreshBind): Promise<{
     storage: ReturnType<typeof inMemoryStorage>
@@ -133,14 +139,21 @@ const buildFixture = async (tamper?: Tamper, gcmFolderKeyOverride?: string, fres
     const posted: PostedBody[] = []
     const calls: string[] = []
     const getFoldersBodies: any[] = []
+    let bindFinished = false
     const queryFunction: SecretManagerOptions['queryFunction'] = async (url, tk, encryptedPayload): Promise<KeeperHttpResponse> => {
         const path = pathOf(url)
         calls.push(path)
         if (path === 'get_folders') {
             getFoldersBodies.push(JSON.parse(platform.bytesToString(await platform.decryptWithKey(encryptedPayload.payload, tk.key))))
+            if (getFoldersBodies[getFoldersBodies.length - 1].publicKey === undefined) {
+                bindFinished = true
+            }
             if (freshBind?.failSecondGetFolders && getFoldersBodies.length > 1) {
                 return {data: enc('{"error":"access_denied"}'), statusCode: 400, headers: []}
             }
+        }
+        if (path === 'create_secret' && freshBind?.refuseWritesUntilBound && !bindFinished) {
+            return {data: enc('{"error":"access_denied"}'), statusCode: 403, headers: []}
         }
         if (path === 'create_folder' || path === 'update_folder') {
             const body = JSON.parse(platform.bytesToString(await platform.decryptWithKey(encryptedPayload.payload, tk.key)))
@@ -150,7 +163,7 @@ const buildFixture = async (tamper?: Tamper, gcmFolderKeyOverride?: string, fres
             }
         }
         // The real server answers create_folder and update_folder with an empty body.
-        const data = path === 'create_folder' || path === 'update_folder' ? new Uint8Array(0) : await buildResponse(!!freshBind && getFoldersBodies.length === 1)
+        const data = path === 'create_folder' || path === 'update_folder' || path === 'create_secret' ? new Uint8Array(0) : await buildResponse(!!freshBind && getFoldersBodies.length === 1)
         return {data, statusCode: 200, headers: []}
     }
 
@@ -290,6 +303,25 @@ describe.each(platforms)('getFolders as the first call on a freshly bound client
         expect(getFoldersBodies.length).toBe(2)
         expect(getFoldersBodies[0].publicKey).toEqual(expect.any(String))
         expect(getFoldersBodies[1].publicKey).toBeUndefined()
+    })
+
+    test('a record created right after the first getFolders call is accepted', async () => {
+        const {storage, queryFunction, calls} = await buildFixture(undefined, undefined, {refuseWritesUntilBound: true})
+
+        await getFolders({storage, queryFunction})
+        await createSecret2({storage, queryFunction}, {folderUid: SHARED_UID}, {title: 'new record', type: 'login', fields: []})
+
+        expect(calls).toEqual(['get_folders', 'get_folders', 'create_secret'])
+    })
+
+    test('calls onDecryptionError once per folder that fails to decrypt, not once per read', async () => {
+        const {storage, queryFunction, getFoldersBodies} = await buildFixture('gcm-key', undefined, {})
+        const errors: KeeperDecryptionErrorInfo[] = []
+
+        await getFolders({storage, queryFunction, onDecryptionError: info => errors.push(info)})
+
+        expect(getFoldersBodies.length).toBe(2)
+        expect(errors.map(e => e.uid)).toEqual([NESTED_GCM_UID])
     })
 
     test('still returns the folders when the finishing request is refused', async () => {

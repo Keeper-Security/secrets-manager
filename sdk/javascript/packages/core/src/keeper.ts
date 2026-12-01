@@ -1495,13 +1495,14 @@ export const getSecrets2 = async (options: SecretManagerOptions, queryOptions?: 
 
 // The server finishes a new binding on the first request that carries no public key. Without the
 // second request, a write right after the first folder read is refused. Its result is not used, and
-// a failure there must not fail the read that succeeded. Unlike getFolders, this leaves the key
+// a failure there must not fail the read that succeeded. It runs without onDecryptionError, so the
+// callback fires once per failed folder, not once per read. Unlike getFolders, this leaves the key
 // cache alone, so a caller that still needs cached record keys can use it.
 const fetchFoldersCompletingBind = async (options: SecretManagerOptions): Promise<KeeperFolder[]> => {
     const {folders, justBound} = await fetchAndDecryptFolders(options)
     if (justBound) {
         try {
-            await fetchAndDecryptFolders(options)
+            await fetchAndDecryptFolders({...options, onDecryptionError: undefined})
         } catch (e) {
             console.error(e)
         }
