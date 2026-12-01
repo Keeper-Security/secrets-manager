@@ -69,15 +69,27 @@ const pathOf = (url: string): string => url.substring(url.lastIndexOf('/') + 1)
 
 const b64 = (data: Uint8Array): string => platform.bytesToBase64(data)
 
+type FixtureOptions = {
+    bound?: boolean
+    unreadableFolder?: boolean
+    classicDataNull?: boolean
+    padNsfName?: boolean
+    firstFolderReadOmitsSubfolder?: boolean
+    failBindCompletion?: boolean
+}
+
 // The application owns one NSF folder (GCM key and GCM name, with one record), one classic shared
 // folder with a record and a CBC subfolder. get_secret lists the NSF folder and the shared folder;
 // only the NSF entry carries folder `data`, which is the server's NSF signal. get_folders lists the
 // classic folders only. The app has no owner public key, so a classic-style create would fail:
 // an NSF create must not need one. A test that creates a classic record saves ownerPublicKey.
-// With bound false, the client has no app key yet, so its first get_secret request binds it.
+// With bound false, the client has no app key. The first read returns the app key.
 // With unreadableFolder true, get_folders also lists a folder with no key, which fails to decrypt.
 // With classicDataNull true, the classic shared folder entry in get_secret carries `data: null`.
-const buildFixture = async ({bound = true, unreadableFolder = false, classicDataNull = false}: {bound?: boolean, unreadableFolder?: boolean, classicDataNull?: boolean} = {}): Promise<{
+const buildFixture = async ({
+    bound = true, unreadableFolder = false, classicDataNull = false,
+    padNsfName = false, firstFolderReadOmitsSubfolder = false, failBindCompletion = false
+}: FixtureOptions = {}): Promise<{
     storage: ReturnType<typeof inMemoryStorage>
     queryFunction: SecretManagerOptions['queryFunction']
     posted: PostedBody[]
@@ -91,11 +103,17 @@ const buildFixture = async ({bound = true, unreadableFolder = false, classicData
     await platform.generatePrivateKey('owner', ownerStorage)
     const ownerPublicKey = await platform.exportPublicKey('owner', ownerStorage)
 
+    let nsfNameData = await platform.encryptWithKey(enc(JSON.stringify({name: 'Drive'})), nsfFolderKey)
+    if (padNsfName) {
+        const padded = new Uint8Array(255)
+        padded.set(nsfNameData)
+        nsfNameData = padded
+    }
     const secretFolders = [
         {
             folderUid: NSF_UID,
             folderKey: b64(await platform.encryptWithKey(nsfFolderKey, appKey)),
-            data: b64(await platform.encryptWithKey(enc(JSON.stringify({name: 'Drive'})), nsfFolderKey)),
+            data: b64(nsfNameData),
             records: [{
                 recordUid: NSF_RECORD_UID,
                 recordKey: b64(await platform.encryptWithKey(nsfRecordKey, nsfFolderKey)),
@@ -116,20 +134,22 @@ const buildFixture = async ({bound = true, unreadableFolder = false, classicData
         }
     ]
 
+    // A request with a public key comes from a client with no app key. The reply then holds the app key.
+    const bindingData = async (publicKey?: string) => publicKey ? {
+        encryptedAppKey: b64(await platform.encryptWithKey(appKey, webSafe64ToBytes(FAKE_ONE_TIME_TOKEN))),
+        appOwnerPublicKey: b64(ownerPublicKey)
+    } : {}
+
     // As on the server, requestedFolders limits the records. Every classic shared folder keeps its entry
     // and its key. The fixture leaves out an NSF folder outside the filter. An empty filter is no filter.
-    // A request with a public key comes from a client with no app key yet. The reply then holds the app key.
     const secretReply = async (body: any): Promise<Uint8Array> => {
         const requested: string[] | undefined = body.requestedFolders?.length ? body.requestedFolders : undefined
         const folders = secretFolders.flatMap(f => !requested || requested.includes(f.folderUid) ? [f] : f.data ? [] : [{...f, records: []}])
-        const binding = body.publicKey ? {
-            encryptedAppKey: b64(await platform.encryptWithKey(appKey, webSafe64ToBytes(FAKE_ONE_TIME_TOKEN))),
-            appOwnerPublicKey: b64(ownerPublicKey)
-        } : {}
+        const binding = await bindingData(body.publicKey)
         return platform.encryptWithKey(enc(JSON.stringify({folders, records: [], expiresOn: 0, warnings: [], ...binding})), transmissionKey)
     }
 
-    const foldersResponse = await platform.encryptWithKey(enc(JSON.stringify({
+    const folderReply = {
         folders: [
             {
                 folderUid: SHARED_UID,
@@ -145,7 +165,7 @@ const buildFixture = async ({bound = true, unreadableFolder = false, classicData
             ...(unreadableFolder ? [{folderUid: UNREADABLE_UID}] : [])
         ],
         records: [], expiresOn: 0, warnings: []
-    })), transmissionKey)
+    }
 
     stubRandomBytes()
 
@@ -167,9 +187,17 @@ const buildFixture = async ({bound = true, unreadableFolder = false, classicData
             case 'get_secret':
                 responseBytes = await secretReply(body)
                 break
-            case 'get_folders':
-                responseBytes = foldersResponse
+            case 'get_folders': {
+                if (!bound && !body.publicKey && failBindCompletion) {
+                    return {data: enc('{"error":"bind_completion_refused"}'), statusCode: 400, headers: []}
+                }
+                const folders = body.publicKey && firstFolderReadOmitsSubfolder
+                    ? folderReply.folders.filter(f => f.folderUid !== SUBFOLDER_UID)
+                    : folderReply.folders
+                const binding = await bindingData(body.publicKey)
+                responseBytes = await platform.encryptWithKey(enc(JSON.stringify({...folderReply, folders, ...binding})), transmissionKey)
                 break
+            }
             case 'delete_folder':
                 responseBytes = await platform.encryptWithKey(enc(JSON.stringify({
                     folders: body.folderUids.map((folderUid: string) => ({folderUid, responseCode: 'ok', errorMessage: ''}))
@@ -276,6 +304,14 @@ describe.each(platforms)('NSF (%s platform)', (_name, plat) => {
         expect(withNsf.filter(f => f.folderUid !== NSF_UID).some(f => f.isDrive)).toBe(false)
     })
 
+    test('getFolders reads an NSF name with zero padding to 255 bytes', async () => {
+        const {storage, queryFunction} = await buildFixture({padNsfName: true})
+
+        const folders = await getFolders({storage, queryFunction}, true)
+
+        expect(folders.find(f => f.folderUid === NSF_UID)).toMatchObject({name: 'Drive', isDrive: true, useGcm: true})
+    })
+
     test('createSecret in an NSF folder wraps the record key with the folder key and needs no owner key', async () => {
         const {storage, queryFunction, posted} = await buildFixture()
         const recordData = {title: 'New record', type: 'login', fields: []}
@@ -340,6 +376,43 @@ describe.each(platforms)('NSF (%s platform)', (_name, plat) => {
             [NSF_UID, 'doesnt_exist'],
             [SUBFOLDER_UID, 'ok']
         ])
+    })
+
+    test('deleteFolder uses the folder list from the read that completes the bind', async () => {
+        const {storage, queryFunction, posted} = await buildFixture({
+            bound: false, firstFolderReadOmitsSubfolder: true, unreadableFolder: true
+        })
+        const server = stubServer(plat, queryFunction!)
+        const customQuery = jest.fn().mockRejectedValue(new Error('Unexpected custom query function'))
+        const onDecryptionError = jest.fn(() => { throw new Error('Unexpected decryption callback') })
+        class DeleteOptions implements SecretManagerOptions {
+            get storage() { return storage }
+            get queryFunction() { return customQuery }
+            get onDecryptionError() { return onDecryptionError }
+        }
+
+        const response = await deleteFolder(new DeleteOptions(), [SUBFOLDER_UID])
+
+        expect(server.attemptedPaths).toEqual(['get_folders', 'get_folders', 'delete_folder'])
+        expect(posted[0].body.publicKey).toEqual(expect.any(String))
+        expect(posted[1].body.publicKey).toBeUndefined()
+        expect(posted[2].body.folderUids).toEqual([SUBFOLDER_UID])
+        expect(customQuery).not.toHaveBeenCalled()
+        expect(onDecryptionError).not.toHaveBeenCalled()
+        expect(response.folders.map(f => [f.folderUid, f.responseCode])).toEqual([[SUBFOLDER_UID, 'ok']])
+    })
+
+    test('deleteFolder sends no delete request if the read that completes the bind fails', async () => {
+        const {storage, queryFunction, posted} = await buildFixture({bound: false, failBindCompletion: true})
+        const server = stubServer(plat, queryFunction!)
+        const customQuery = jest.fn().mockRejectedValue(new Error('Unexpected custom query function'))
+
+        await expect(deleteFolder({storage, queryFunction: customQuery}, [SUBFOLDER_UID])).rejects.toThrow('bind_completion_refused')
+
+        expect(server.attemptedPaths).toEqual(['get_folders', 'get_folders'])
+        expect(posted[0].body.publicKey).toEqual(expect.any(String))
+        expect(posted[1].body.publicKey).toBeUndefined()
+        expect(customQuery).not.toHaveBeenCalled()
     })
 
     test('deleteFolder sends no delete request when every folder is refused', async () => {

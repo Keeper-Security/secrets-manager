@@ -1257,7 +1257,12 @@ const fetchAndDecryptSecrets = async (options: SecretManagerOptions, queryOption
                 await platform.unwrap(platform.base64ToBytes(folder.folderKey), folder.folderUid, KEY_APP_KEY, storage, true)
                 const isDrive = !!folder.data
                 if (isDrive) {
-                    driveFolders.push({folderUid: folder.folderUid, name: await decryptDriveFolderName(folder, storage), isDrive: true})
+                    driveFolders.push({
+                        folderUid: folder.folderUid,
+                        name: await decryptDriveFolderName(folder, storage),
+                        useGcm: true,
+                        isDrive: true
+                    })
                 }
                 for (const record of folder.records) {
                     try {
@@ -1302,12 +1307,15 @@ const fetchAndDecryptSecrets = async (options: SecretManagerOptions, queryOption
     return {secrets, justBound, driveFolders, folderKeyIds}
 }
 
-// An NSF folder name is AES-GCM under the folder key. An unreadable name yields '' so the folder
-// and its records stay usable. A name that the server zero-pads is not handled here and reads as ''.
+// NSF folder names use AES-GCM. Return an empty name if the SDK cannot read the name.
 const decryptDriveFolderName = async (folder: SecretsManagerResponseFolder, storage: KeyValueStorage): Promise<string> => {
     try {
-        const nameJson = await platform.decrypt(platform.base64ToBytes(folder.data), folder.folderUid, storage)
-        return JSON.parse(platform.bytesToString(nameJson)).name || ''
+        const decrypted = await tryDecryptGcmFolderData(platform.base64ToBytes(folder.data), folder.folderUid, storage)
+        if (decrypted === undefined) {
+            return ''
+        }
+        const data: unknown = JSON.parse(platform.bytesToString(decrypted))
+        return isPlainJsonObject(data) && typeof data.name === 'string' ? data.name : ''
     } catch {
         return ''
     }
@@ -1361,13 +1369,9 @@ const GCM_MIN_LENGTH = 28
 // Bounds the decrypts spent on a long run of trailing zero bytes.
 const MAX_GCM_TRIM_RETRIES = 255
 
-// A folder with no parent has no wrapped-key size to name its data cipher, and the server sends an NSF
-// root as AES-GCM zero-padded to 255 bytes. So the GCM tag check decides, never the length of the data.
-// Try the whole value, then each length from the zero-trimmed value upward: a tag can end in 0x00, so
-// the trimmed value can be too short, and the first length whose tag passes is the real one.
-// If no length authenticates, the whole value is a classic AES-CBC root. CBC gets the untrimmed bytes
-// because a CBC ciphertext that ends in 0x00 would be damaged by trimming.
-const decryptRootFolderData = async (data: Uint8Array, folderUid: string, storage: KeyValueStorage): Promise<{decrypted: Uint8Array, useGcm: boolean}> => {
+// The server can pad AES-GCM data with zeros. Try the full value first.
+// Then try each length from the end of the nonzero data. The tag can end in one or more zero bytes.
+const tryDecryptGcmFolderData = async (data: Uint8Array, folderUid: string, storage: KeyValueStorage): Promise<Uint8Array | undefined> => {
     let trimmed = data.length
     while (trimmed > 0 && data[trimmed - 1] === 0) {
         trimmed--
@@ -1381,10 +1385,19 @@ const decryptRootFolderData = async (data: Uint8Array, folderUid: string, storag
             continue
         }
         try {
-            return {decrypted: await platform.decrypt(data.subarray(0, length), folderUid, storage, false), useGcm: true}
+            return await platform.decrypt(data.subarray(0, length), folderUid, storage, false)
         } catch {
             // A failed tag check only means this length is not the real one.
         }
+    }
+    return undefined
+}
+
+// A top-level folder can use AES-GCM or AES-CBC. Use all the original bytes for AES-CBC.
+const decryptRootFolderData = async (data: Uint8Array, folderUid: string, storage: KeyValueStorage): Promise<{decrypted: Uint8Array, useGcm: boolean}> => {
+    const decrypted = await tryDecryptGcmFolderData(data, folderUid, storage)
+    if (decrypted !== undefined) {
+        return {decrypted, useGcm: true}
     }
     return {decrypted: await runCrypto(() => platform.decrypt(data, folderUid, storage, true), 'format', folderUid), useGcm: false}
 }
