@@ -81,6 +81,20 @@ const newStorage = async (bound: boolean = true) => {
 
 const pathOf = (url: string): string => url.substring(url.lastIndexOf('/') + 1)
 
+class FolderOptions implements SecretManagerOptions {
+    constructor(private readonly options: SecretManagerOptions) {}
+
+    get storage() { return this.options.storage }
+    get queryFunction() { return this.options.queryFunction }
+    get onDecryptionError() { return this.options.onDecryptionError }
+}
+
+const classOptions = (options: SecretManagerOptions): FolderOptions => {
+    const post = jest.spyOn(platform, 'post').mockRejectedValue(new Error('Expected the custom query function'))
+    restores.push(() => post.mockRestore())
+    return new FolderOptions(options)
+}
+
 // One shared (root) folder wrapped by the app key, plus two subfolders of it: one wrapped and
 // encrypted with AES-GCM (60-byte key), one with the legacy AES-CBC (64-byte key). The fake server
 // keeps each folder's stored data, so an update_folder request changes what the next get_folders
@@ -325,6 +339,20 @@ describe.each(platforms)('getFolders as the first call on a freshly bound client
         expect(calls).toEqual(['get_folders', 'get_folders', 'create_secret'])
     })
 
+    test('finishes the bind when the options have prototype getters', async () => {
+        const {storage, queryFunction, calls} = await buildFixture(undefined, '', {refuseWritesUntilBound: true})
+        const onDecryptionError = jest.fn()
+        const options = classOptions({storage, queryFunction, onDecryptionError})
+
+        await getFolders(options)
+        await createSecret2(options, {folderUid: SHARED_UID}, {title: 'new record', type: 'login', fields: []})
+
+        expect(calls).toEqual(['get_folders', 'get_folders', 'create_secret'])
+        expect(onDecryptionError).toHaveBeenCalledTimes(1)
+        expect(onDecryptionError).toHaveBeenCalledWith(expect.objectContaining({uid: NESTED_GCM_UID}))
+        expect(onDecryptionError.mock.contexts[0]).toBe(options)
+    })
+
     test('calls onDecryptionError once per folder that fails to decrypt, not once per read', async () => {
         const {storage, queryFunction, getFoldersBodies} = await buildFixture('gcm-key', undefined, {})
         const errors: KeeperDecryptionErrorInfo[] = []
@@ -418,6 +446,17 @@ describe.each(platforms)('updateFolder (%s platform)', (_name, plat) => {
         expect(getFoldersBodies[0].publicKey).toEqual(expect.any(String))
         expect(getFoldersBodies[1].publicKey).toBeUndefined()
         expect(await storage.getBytes('clientKey')).toBeUndefined()
+    })
+
+    test('uses prototype getters for a rename without calling onDecryptionError', async () => {
+        const {storage, queryFunction, calls} = await buildFixture(undefined, '', {})
+        const onDecryptionError = jest.fn(() => { throw new Error('Unexpected decryption callback') })
+        const options = classOptions({storage, queryFunction, onDecryptionError})
+
+        await updateFolder(options, NESTED_CBC_UID, 'Renamed')
+
+        expect(calls).toEqual(['get_folders', 'get_folders', 'update_folder'])
+        expect(onDecryptionError).not.toHaveBeenCalled()
     })
 
     test('fails and sends nothing when the given folder list does not contain the folder', async () => {

@@ -1336,7 +1336,7 @@ const decryptRootFolderData = async (data: Uint8Array, folderUid: string, storag
     return {decrypted: await runCrypto(() => platform.decrypt(data, folderUid, storage, true), 'format', folderUid), useGcm: false}
 }
 
-const fetchAndDecryptFolders = async (options: SecretManagerOptions): Promise<{ folders: KeeperFolder[], justBound: boolean }> => {
+const fetchAndDecryptFolders = async (options: SecretManagerOptions, callOnDecryptionError: boolean): Promise<{ folders: KeeperFolder[], justBound: boolean }> => {
     const storage = options.storage
     const payload = await prepareGetPayload(storage)
     const responseData = await postQuery(options, 'get_folders', payload)
@@ -1430,7 +1430,7 @@ const fetchAndDecryptFolders = async (options: SecretManagerOptions): Promise<{ 
                 const failure: KeeperCryptoFailureReason = e instanceof KeeperCryptoError ? e.failure : 'unknown'
                 console.error(`Folder ${folder.folderUid} skipped due to error (${failure}): ${e.constructor.name}, ${e.message}`)
                 skippedUids.push(folder.folderUid)
-                if (options.onDecryptionError) {
+                if (callOnDecryptionError && options.onDecryptionError) {
                     // Not caught: throwing from the caller's callback aborts getFolders() instead
                     // of returning a partial result, letting a caller that needs strict integrity
                     // guarantees fail closed rather than silently continue on partial data.
@@ -1541,11 +1541,11 @@ export const getSecrets2 = async (options: SecretManagerOptions, queryOptions?: 
 // a failure there must not fail the read that succeeded. It runs without onDecryptionError, so the
 // callback fires once per failed folder, not once per read. Unlike getFolders, this leaves the key
 // cache alone, so a caller that still needs cached record keys can use it.
-const fetchFoldersCompletingBind = async (options: SecretManagerOptions): Promise<KeeperFolder[]> => {
-    const {folders, justBound} = await fetchAndDecryptFolders(options)
+const fetchFoldersCompletingBind = async (options: SecretManagerOptions, callOnDecryptionError = true): Promise<KeeperFolder[]> => {
+    const {folders, justBound} = await fetchAndDecryptFolders(options, callOnDecryptionError)
     if (justBound) {
         try {
-            await fetchAndDecryptFolders({...options, onDecryptionError: undefined})
+            await fetchAndDecryptFolders(options, false)
         } catch (e) {
             console.error(e)
         }
@@ -1845,10 +1845,9 @@ export const updateFolder = async (options: SecretManagerOptions, folderUid: str
     // fetchFoldersCompletingBind, not getFolders: getFolders clears the key cache first, which would
     // drop the record and file keys the caller cached with getSecrets and break later updates and
     // downloads, whether or not the rename succeeds.
-    // The caller's onDecryptionError is dropped for this lookup: updateFolder made no folder read before
-    // this change, so a callback that throws for an unrelated folder must not stop the rename. A
-    // target that does not decrypt is still absent from the result and gets the "not found" error.
-    const readFolders = () => fetchFoldersCompletingBind({...options, onDecryptionError: undefined})
+    // Do not call onDecryptionError for this lookup. An error in a different folder must not stop
+    // the rename. If the SDK cannot decrypt the target folder, the list does not include it.
+    const readFolders = () => fetchFoldersCompletingBind(options, false)
     const findFolder = (list: KeeperFolder[]): KeeperFolder => {
         const found = list.find(f => f.folderUid === folderUid)
         if (!found) {
