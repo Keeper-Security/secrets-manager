@@ -969,13 +969,34 @@ namespace SecretsManager
         {
             folders ??= await GetFolders(options);
 
-            var sharedFolder = folders.FirstOrDefault(x => x.FolderUid == createOptions.FolderUid);
-            if (sharedFolder?.FolderKey == null)
+            // The server wraps the record key of an NSF record with the key of the target folder: the
+            // subfolder when one is given, else the folder. A classic record uses the shared folder key.
+            var targetUid = string.IsNullOrEmpty(createOptions.SubFolderUid) ? createOptions.FolderUid : createOptions.SubFolderUid;
+            var target = folders.FirstOrDefault(x => x.FolderUid == targetUid);
+            CreatePayload payload;
+            if (target is { IsDrive: true })
             {
-                throw new Exception($"Unable to create record - folder key for {createOptions.FolderUid} not found");
+                if (target.FolderKey == null)
+                {
+                    throw new Exception($"Unable to create record - folder key for {targetUid} not found");
+                }
+                payload = PrepareCreateDrivePayload(options.Storage, createOptions, recordData, target.FolderKey);
             }
-
-            var payload = PrepareCreatePayload(options.Storage, createOptions, recordData, sharedFolder.FolderKey);
+            else
+            {
+                var sharedFolder = folders.FirstOrDefault(x => x.FolderUid == createOptions.FolderUid);
+                if (sharedFolder?.FolderKey == null)
+                {
+                    throw new Exception($"Unable to create record - folder key for {createOptions.FolderUid} not found");
+                }
+                // An NSF folder holds only NSF folders, so the target is one that the list does not have.
+                // Wrapping with the root key would make a record that nobody can read.
+                if (sharedFolder.IsDrive)
+                {
+                    throw new Exception($"Unable to create record - folder key for {targetUid} not found");
+                }
+                payload = PrepareCreatePayload(options.Storage, createOptions, recordData, sharedFolder.FolderKey);
+            }
             await PostQuery(options, "create_secret", payload);
             return payload.recordUid;
         }
@@ -1450,6 +1471,35 @@ namespace SecretsManager
             return new CreatePayload(GetClientVersion(), clientId,
                 CryptoUtils.WebSafe64FromBytes(recordUid), CryptoUtils.BytesToBase64(encryptedRecordKey),
                 createOptions.FolderUid, CryptoUtils.BytesToBase64(encryptedFolderKey),
+                CryptoUtils.WebSafe64FromBytes(encryptedRecord), createOptions.SubFolderUid);
+        }
+
+        // The server rejects NSF record data under 412 encrypted bytes. Pad the JSON with trailing spaces to
+        // 384 bytes (then to a multiple of 16), which a JSON parser ignores. Nothing but ciphertext leaves
+        // the client: the record key goes out wrapped with the folder key, and there is no owner-key copy.
+        private static CreatePayload PrepareCreateDrivePayload(IKeyValueStorage storage, CreateOptions createOptions, KeeperRecordData recordData, byte[] folderKey)
+        {
+            var clientId = storage.GetString(KeyClientId);
+            if (clientId == null)
+            {
+                throw new Exception("Client Id is missing from the configuration");
+            }
+
+            var recordBytes = JsonUtils.SerializeJson(recordData);
+            var paddedLength = Math.Max(384, recordBytes.Length);
+            paddedLength += (16 - paddedLength % 16) % 16;
+            var padded = new byte[paddedLength];
+            Array.Fill(padded, (byte)' ');
+            Array.Copy(recordBytes, padded, recordBytes.Length);
+
+            var recordKey = CryptoUtils.GetRandomBytes(32);
+            var recordUid = CryptoUtils.GetUidBytes();
+            var encryptedRecord = CryptoUtils.Encrypt(padded, recordKey);
+            var wrappedRecordKey = CryptoUtils.Encrypt(recordKey, folderKey);
+
+            return new CreatePayload(GetClientVersion(), clientId,
+                CryptoUtils.WebSafe64FromBytes(recordUid), CryptoUtils.BytesToBase64(wrappedRecordKey),
+                createOptions.FolderUid, null,
                 CryptoUtils.WebSafe64FromBytes(encryptedRecord), createOptions.SubFolderUid);
         }
 
