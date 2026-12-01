@@ -177,6 +177,16 @@ const buildFixture = async (tamper?: Tamper, gcmFolderKeyOverride?: string, fres
                 return {data: enc('{"error":"access_denied"}'), statusCode: 400, headers: []}
             }
         }
+        if (path === 'get_secret') {
+            // The classic shared folder entry has a key but no folder data or subfolders.
+            const data = await platform.encryptWithKey(enc(JSON.stringify({
+                folders: [{folderUid: SHARED_UID, folderKey: folderKeys[SHARED_UID], records: []}],
+                records: [],
+                expiresOn: 0,
+                warnings: []
+            })), transmissionKey)
+            return {data, statusCode: 200, headers: []}
+        }
         if (path === 'create_secret' && freshBind?.refuseWritesUntilBound && !bindFinished) {
             return {data: enc('{"error":"access_denied"}'), statusCode: 403, headers: []}
         }
@@ -336,7 +346,7 @@ describe.each(platforms)('getFolders as the first call on a freshly bound client
         await getFolders({storage, queryFunction})
         await createSecret2({storage, queryFunction}, {folderUid: SHARED_UID}, {title: 'new record', type: 'login', fields: []})
 
-        expect(calls).toEqual(['get_folders', 'get_folders', 'create_secret'])
+        expect(calls).toEqual(['get_folders', 'get_folders', 'get_secret', 'create_secret'])
     })
 
     test('finishes the bind when the options have prototype getters', async () => {
@@ -347,7 +357,7 @@ describe.each(platforms)('getFolders as the first call on a freshly bound client
         await getFolders(options)
         await createSecret2(options, {folderUid: SHARED_UID}, {title: 'new record', type: 'login', fields: []})
 
-        expect(calls).toEqual(['get_folders', 'get_folders', 'create_secret'])
+        expect(calls).toEqual(['get_folders', 'get_folders', 'get_secret', 'create_secret'])
         expect(onDecryptionError).toHaveBeenCalledTimes(1)
         expect(onDecryptionError).toHaveBeenCalledWith(expect.objectContaining({uid: NESTED_GCM_UID}))
         expect(onDecryptionError.mock.contexts[0]).toBe(options)
