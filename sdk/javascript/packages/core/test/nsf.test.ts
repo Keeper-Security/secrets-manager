@@ -327,8 +327,9 @@ describe.each(platforms)('NSF (%s platform)', (_name, plat) => {
 
     test('deleteFolder sends only classic subfolders, refuses roots and NSF folders, and keeps caller order', async () => {
         const {storage, queryFunction, posted, calls} = await buildFixture()
+        stubServer(plat, queryFunction!)
 
-        const response = await deleteFolder({storage, queryFunction}, [SHARED_UID, NSF_UID, SUBFOLDER_UID])
+        const response = await deleteFolder({storage}, [SHARED_UID, NSF_UID, SUBFOLDER_UID])
 
         expect(calls).toEqual(['get_folders', 'delete_folder'])
         expect(posted.find(p => p.path === 'delete_folder')!.body.folderUids).toEqual([SUBFOLDER_UID])
@@ -341,8 +342,9 @@ describe.each(platforms)('NSF (%s platform)', (_name, plat) => {
 
     test('deleteFolder sends no delete request when every folder is refused', async () => {
         const {storage, queryFunction, calls} = await buildFixture()
+        stubServer(plat, queryFunction!)
 
-        const response = await deleteFolder({storage, queryFunction}, [NSF_UID])
+        const response = await deleteFolder({storage}, [NSF_UID])
 
         expect(calls).toEqual(['get_folders'])
         expect(response.folders.map(f => [f.folderUid, f.responseCode])).toEqual([[NSF_UID, 'doesnt_exist']])
@@ -350,6 +352,7 @@ describe.each(platforms)('NSF (%s platform)', (_name, plat) => {
 
     test('deleteFolder leaves the cached record keys in place', async () => {
         const {storage, queryFunction, calls} = await buildFixture()
+        stubServer(plat, queryFunction!)
         const options = {storage, queryFunction}
         const record = (await getSecrets(options)).records.find(r => r.recordUid === CLASSIC_RECORD_UID)!
 
@@ -360,7 +363,7 @@ describe.each(platforms)('NSF (%s platform)', (_name, plat) => {
         expect(calls).toEqual(['update_secret'])
     })
 
-    test('deleteFolder returns without throwing when the server gives no result for a sent folder', async () => {
+    test('deleteFolder returns an error result when the server gives no result for a sent folder', async () => {
         const {storage, queryFunction} = await buildFixture()
         const emptyDeleteResponse: SecretManagerOptions['queryFunction'] = async (url, tk, encryptedPayload) => {
             const response = await queryFunction!(url, tk, encryptedPayload)
@@ -370,16 +373,19 @@ describe.each(platforms)('NSF (%s platform)', (_name, plat) => {
             return {...response, data: await platform.encryptWithKey(enc(JSON.stringify({folders: []})), transmissionKey)}
         }
 
-        const response = await deleteFolder({storage, queryFunction: emptyDeleteResponse}, [SUBFOLDER_UID])
+        stubServer(plat, emptyDeleteResponse!)
 
-        expect(response.folders).toEqual([])
+        const response = await deleteFolder({storage}, [SUBFOLDER_UID])
+
+        expect(response.folders.map(f => [f.folderUid, f.responseCode])).toEqual([[SUBFOLDER_UID, 'error']])
     })
 
     test('deleteFolder still sends the subfolder delete when onDecryptionError throws for an unrelated folder', async () => {
         const {storage, queryFunction, posted, calls} = await buildFixture({unreadableFolder: true})
+        stubServer(plat, queryFunction!)
         const onDecryptionError = jest.fn(() => { throw new Error('strict callback') })
 
-        const response = await deleteFolder({storage, queryFunction, onDecryptionError}, [SUBFOLDER_UID])
+        const response = await deleteFolder({storage, onDecryptionError}, [SUBFOLDER_UID])
 
         expect(onDecryptionError).not.toHaveBeenCalled()
         expect(calls).toEqual(['get_folders', 'delete_folder'])
@@ -389,12 +395,69 @@ describe.each(platforms)('NSF (%s platform)', (_name, plat) => {
 
     test('deleteFolder with an empty list sends the delete request and reads no folders', async () => {
         const {storage, queryFunction, posted, calls} = await buildFixture()
+        stubServer(plat, queryFunction!)
 
-        const response = await deleteFolder({storage, queryFunction}, [])
+        const response = await deleteFolder({storage}, [])
 
         expect(calls).toEqual(['delete_folder'])
         expect(posted[0].body.folderUids).toEqual([])
         expect(response.folders).toEqual([])
+    })
+
+    // A reply for delete_folder that the test chooses, wrapped around the fixture server.
+    const withDeleteReply = (queryFunction: NonNullable<SecretManagerOptions['queryFunction']>, folders: object[]): NonNullable<SecretManagerOptions['queryFunction']> =>
+        async (url, tk, encryptedPayload) => {
+            const response = await queryFunction(url, tk, encryptedPayload)
+            return pathOf(url) !== 'delete_folder' ? response : {...response, data: await platform.encryptWithKey(enc(JSON.stringify({folders})), transmissionKey)}
+        }
+
+    test('deleteFolder returns one result per input position, repeated UIDs included', async () => {
+        const {storage, queryFunction} = await buildFixture()
+        stubServer(plat, queryFunction!)
+
+        const response = await deleteFolder({storage}, [SUBFOLDER_UID, NSF_UID, SUBFOLDER_UID])
+
+        expect(response.folders.map(f => [f.folderUid, f.responseCode])).toEqual([
+            [SUBFOLDER_UID, 'ok'],
+            [NSF_UID, 'doesnt_exist'],
+            [SUBFOLDER_UID, 'ok']
+        ])
+    })
+
+    test('deleteFolder uses the first server result when the reply repeats a UID', async () => {
+        const {storage, queryFunction} = await buildFixture()
+        stubServer(plat, withDeleteReply(queryFunction!, [
+            {folderUid: SUBFOLDER_UID, responseCode: 'ok', errorMessage: ''},
+            {folderUid: SUBFOLDER_UID, responseCode: 'access_denied', errorMessage: 'later'}
+        ])!)
+
+        const response = await deleteFolder({storage}, [SUBFOLDER_UID])
+
+        expect(response.folders.map(f => [f.folderUid, f.responseCode])).toEqual([[SUBFOLDER_UID, 'ok']])
+    })
+
+    test('deleteFolder neither reads nor replaces the offline get_secret cache', async () => {
+        const {storage, queryFunction} = await buildFixture()
+        const server = stubServer(plat, queryFunction!)
+        const options = {storage, queryFunction: cachingFunction(plat, storage)}
+        expect(recordUids((await getSecrets(options)).records)).toEqual(ALL_RECORD_UIDS)
+
+        await deleteFolder(options, [SUBFOLDER_UID])
+        server.offline = true
+
+        expect(recordUids((await getSecrets(options)).records)).toEqual(ALL_RECORD_UIDS)
+    })
+
+    test('deleteFolder rejects and sends no delete_folder when the get_folders check gets no live reply', async () => {
+        const {storage, queryFunction, calls} = await buildFixture()
+        const server = stubServer(plat, queryFunction!)
+        const options = {storage, queryFunction: cachingFunction(plat, storage)}
+        await getFolders(options)
+        server.offline = true
+        calls.length = 0
+
+        await expect(deleteFolder(options, [SUBFOLDER_UID])).rejects.toThrow('ECONNREFUSED')
+        expect(calls).toEqual([])
     })
 
     test.each([

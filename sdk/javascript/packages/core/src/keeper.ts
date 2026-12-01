@@ -1048,7 +1048,7 @@ const persistServerPublicKeyOptions = async (
     })
 }
 
-const postQuery = async (options: SecretManagerOptions, path: string, payload: AnyPayload): Promise<Uint8Array> => {
+const postQuery = async (options: SecretManagerOptions, path: string, payload: AnyPayload, transport?: typeof postFunction): Promise<Uint8Array> => {
     // Validated before any storage write or payload encryption below, so a bad requestTimeoutMs
     // fails fast instead of mutating on-disk config first. Resolved once and reused across
     // retries rather than re-validating the same options.requestTimeoutMs on every iteration.
@@ -1065,7 +1065,7 @@ const postQuery = async (options: SecretManagerOptions, path: string, payload: A
     while (true) {
         const transmissionKey = await generateTransmissionKey(options.storage)
         const encryptedPayload = await encryptAndSignPayload(options.storage, transmissionKey, payload)
-        const response = await (options.queryFunction || postFunction)(url, transmissionKey, encryptedPayload, options.allowUnverifiedCertificate, requestTimeoutMs)
+        const response = await (transport || options.queryFunction || postFunction)(url, transmissionKey, encryptedPayload, options.allowUnverifiedCertificate, requestTimeoutMs)
         if (response.statusCode !== 200) {
             // .length, not truthiness: browser's empty-body Uint8Array is still truthy, unlike Node's null.
             if (response.data && response.data.length > 0) {
@@ -1389,10 +1389,10 @@ const decryptRootFolderData = async (data: Uint8Array, folderUid: string, storag
     return {decrypted: await runCrypto(() => platform.decrypt(data, folderUid, storage, true), 'format', folderUid), useGcm: false}
 }
 
-const fetchAndDecryptFolders = async (options: SecretManagerOptions, callOnDecryptionError: boolean): Promise<{ folders: KeeperFolder[], justBound: boolean }> => {
+const fetchAndDecryptFolders = async (options: SecretManagerOptions, callOnDecryptionError: boolean, transport?: typeof postFunction): Promise<{ folders: KeeperFolder[], justBound: boolean }> => {
     const storage = options.storage
     const payload = await prepareGetPayload(storage)
-    const responseData = await postQuery(options, 'get_folders', payload)
+    const responseData = await postQuery(options, 'get_folders', payload, transport)
     const response = JSON.parse(platform.bytesToString(responseData)) as SecretsManagerResponse
     const justBound = !!response.encryptedAppKey
     if (response.encryptedAppKey) {
@@ -1851,24 +1851,30 @@ export const deleteSecret = async (options: SecretManagerOptions, recordUids: st
     return response
 }
 
-// get_folders lists only classic folders. A UID it does not list (an NSF folder, or one this client
-// cannot see) is refused here with doesnt_exist and never sent: a delete moves an NSF folder and its
-// whole subtree to the trash for every member, and KSM has no restore. A listed shared (root)
-// folder is refused too. The server stays the authorization control and still checks what is sent.
+const fetchFoldersForDelete = async (options: SecretManagerOptions): Promise<KeeperFolder[]> => {
+    const {folders, justBound} = await fetchAndDecryptFolders(options, false, postFunction)
+    if (justBound) {
+        // Use the list from the request that completes the bind. Stop if that request fails.
+        return (await fetchAndDecryptFolders(options, false, postFunction)).folders
+    }
+    return folders
+}
+
+// Send only subfolder UIDs from the live folder list. Use the default transport for all requests.
+// This keeps the offline get_secret cache unchanged.
 export const deleteFolder = async (options: SecretManagerOptions, folderUids: string[], forceDeletion?: boolean): Promise<SecretsManagerDeleteResponse> => {
     const requested = [...new Set(folderUids)]
-    // Not getFolders(): that clears the key cache, which a caller may still need for record updates.
-    // The read drops onDecryptionError: a callback that throws for an unrelated folder must not stop
-    // this delete, and delete_folder made no folder read before. An empty list has nothing to check.
+    // Do not call getFolders() here. It clears the record and file key cache.
+    // Do not call onDecryptionError for this read. Skip the read if the input list is empty.
     const listed = new Map<string, string | undefined>(requested.length === 0 ? [] :
-        (await fetchFoldersCompletingBind(options, false)).map(f => [f.folderUid, f.parentUid]))
-    const results = new Map<string, SecretsManagerDeleteResponseFolder>()
+        (await fetchFoldersForDelete(options)).map(f => [f.folderUid, f.parentUid]))
+    const refused = new Map<string, SecretsManagerDeleteResponseFolder>()
     const sendable: string[] = []
     for (const folderUid of requested) {
         if (!listed.has(folderUid)) {
-            results.set(folderUid, {folderUid, responseCode: 'doesnt_exist', errorMessage: `Folder [${folderUid}] is either not associated with this device, has already been deleted, could not be read, or is an NSF (Keeper Drive) folder.`})
+            refused.set(folderUid, {folderUid, responseCode: 'doesnt_exist', errorMessage: `Folder [${folderUid}] is either not associated with this device, has already been deleted, could not be read, or is an NSF (Keeper Drive) folder.`})
         } else if (!listed.get(folderUid)) {
-            results.set(folderUid, {folderUid, responseCode: 'access_denied', errorMessage: `Folder [${folderUid}] is a shared folder and cannot be deleted`})
+            refused.set(folderUid, {folderUid, responseCode: 'access_denied', errorMessage: `Folder [${folderUid}] is a shared folder and cannot be deleted`})
         } else {
             sendable.push(folderUid)
         }
@@ -1877,18 +1883,26 @@ export const deleteFolder = async (options: SecretManagerOptions, folderUids: st
     // An empty list is still sent, so the server answers it as it always did.
     if (sendable.length > 0 || folderUids.length === 0) {
         const payload = await prepareDeleteFolderPayload(options.storage, sendable, forceDeletion)
-        const responseData = await postQuery(options, 'delete_folder', payload)
+        const responseData = await postQuery(options, 'delete_folder', payload, postFunction)
         response = JSON.parse(platform.bytesToString(responseData)) as SecretsManagerDeleteResponse
-        for (const f of (response.folders || [])) {
-            results.set(f.folderUid, f)
+    }
+    // One result per input position, repeats included. The first server result for a UID wins.
+    const served = new Map<string, SecretsManagerDeleteResponseFolder>()
+    for (const f of (response.folders || [])) {
+        if (!served.has(f.folderUid)) {
+            served.set(f.folderUid, f)
         }
     }
-    const extras = (response.folders || []).filter(f => !requested.includes(f.folderUid))
-    for (const folderUid of sendable.filter(uid => !results.has(uid))) {
+    const resultFor = (folderUid: string): SecretsManagerDeleteResponseFolder => {
+        const result = refused.get(folderUid) ?? served.get(folderUid)
+        if (result) {
+            return result
+        }
         console.error(`No delete result returned for folder ${folderUid}`)
+        return {folderUid, responseCode: 'error', errorMessage: `Folder [${folderUid}] was sent, but the server returned no result for it.`}
     }
-    const folders = [...requested.map(uid => results.get(uid)), ...extras]
-        .filter((f): f is SecretsManagerDeleteResponseFolder => !!f)
+    const extras = (response.folders || []).filter(f => !requested.includes(f.folderUid))
+    const folders = [...folderUids.map(resultFor), ...extras]
     for (const f of folders) {
         if (f.responseCode !== 'ok') {
             console.error(`Failed to delete folder ${f.folderUid}: ${f.responseCode} ${f.errorMessage}`)
