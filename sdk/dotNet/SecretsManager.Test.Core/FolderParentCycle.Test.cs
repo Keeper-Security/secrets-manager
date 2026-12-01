@@ -72,7 +72,7 @@ namespace SecretsManager.Test
             {
                 Assert.That(log, Does.Contain(uid), "the log names the folder where the cycle closes");
             }
-            Assert.That(log, Does.Contain("cycle"));
+            Assert.That(log, Does.Contain("FolderParentCycleException"), "the skip line tells a cycle from a missing parent by the exception type");
             Assert.That(log, Does.Not.Contain(KeyMarker), "the log holds no folder key or data");
         }
 
@@ -85,7 +85,7 @@ namespace SecretsManager.Test
 
             Assert.That(folders.Select(f => f.Name), Is.EqualTo(new[] { "Good Root" }));
             Assert.That(log, Does.Contain("ORPHANFOLDERUID00001"));
-            Assert.That(log, Does.Not.Contain("cycle"));
+            Assert.That(log, Does.Not.Contain("FolderParentCycleException"));
         }
 
         [Test]

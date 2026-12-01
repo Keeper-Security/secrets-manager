@@ -108,6 +108,14 @@ namespace SecretsManager
         public KeeperThrottleException(string message) : base(message) { }
     }
 
+    internal class FolderParentCycleException : Exception
+    {
+        public FolderParentCycleException(string folderUid)
+            : base($"Folder parent chain has a cycle that closes at {folderUid}")
+        {
+        }
+    }
+
     public class EncryptedPayload
     {
         public byte[] Payload { get; }
@@ -1287,7 +1295,8 @@ namespace SecretsManager
 
         // The server data is not trusted to be a tree. A visited set ends the walk on a cycle of any length,
         // including a folder that names itself as its parent. The error names only the UID where the cycle
-        // closes, so the skip line can tell a cycle from a missing parent without holding a name or key.
+        // closes. A skip line must not depend on the exception message, so the type is what tells a cycle from
+        // a missing parent. Do not replace it with a plain Exception.
         private static byte[] GetSharedFolderKey(List<KeeperFolder> folders, SecretsManagerResponseFolder[] responseFolders, string folderUid, string parent)
         {
             var visited = new HashSet<string> { folderUid };
@@ -1295,7 +1304,7 @@ namespace SecretsManager
             {
                 if (!visited.Add(parent))
                 {
-                    throw new Exception($"Folder parent chain has a cycle that closes at {parent}");
+                    throw new FolderParentCycleException(parent);
                 }
 
                 var parentFolder = responseFolders.FirstOrDefault(x => x.folderUid == parent);
