@@ -27,7 +27,7 @@ module KeeperSecretsManager
 
       def initialize(options = {})
         # Check Ruby version
-        raise Error, 'KSM SDK requires Ruby 3.1 or greater' if RUBY_VERSION < '3.1'
+        raise Error, 'KSM SDK requires Ruby 3.3 or greater' if Gem::Version.new(RUBY_VERSION) < Gem::Version.new('3.3')
 
         # Check AES-GCM support
         begin
