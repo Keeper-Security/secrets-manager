@@ -1759,14 +1759,13 @@ impl SecretsManager {
                 .clone()
                 .into_iter()
                 .filter(|folder_value| {
-                    let folder = match folder_value.as_object() {
-                        Some(folder) => folder,
-                        None => return false,
-                    };
-
-                    let folder_uid = folder.get("folderUid").unwrap();
-                    let folder_uid_str = folder_uid.as_str().unwrap();
-                    folder_uid_str == parent_copy
+                    // Entries come from the server, so an entry without a string folderUid
+                    // is not a match. It must not panic the walk for every other folder.
+                    folder_value
+                        .as_object()
+                        .and_then(|folder| folder.get("folderUid"))
+                        .and_then(|uid| uid.as_str())
+                        == Some(parent_copy.as_str())
                 })
                 .collect::<Vec<serde_json::Value>>();
             if parent_folder.is_empty() {
