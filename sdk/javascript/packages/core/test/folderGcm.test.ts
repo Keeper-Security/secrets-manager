@@ -5,7 +5,8 @@
 // to one algorithm, so a GCM subfolder needs its parent key cached in GCM form and the
 // subfolder's own key cached in GCM form; node's raw-byte keys would not catch a missing cache slot.
 
-import {createFolder, getFolders, getSecrets, initialize, initializeStorage, KeeperFolder, SecretManagerOptions, updateFolder, updateSecret} from '../src/keeper'
+import {createECDH} from 'crypto'
+import {createFolder, createSecret2, getFolders, getSecrets, initialize, initializeStorage, KeeperFolder, SecretManagerOptions, updateFolder, updateSecret} from '../src/keeper'
 import {connectPlatform, inMemoryStorage, KeeperHttpResponse, Platform, platform} from '../src/platform'
 import {nodePlatform} from '../src/node/nodePlatform'
 import {browserPlatform} from '../src/browser/browserPlatform'
@@ -40,6 +41,10 @@ const nestedGcmKey = new Uint8Array(32).fill(4)
 const nestedCbcKey = new Uint8Array(32).fill(5)
 const recordKey = new Uint8Array(32).fill(6)
 const rootKey = new Uint8Array(32).fill(7)
+// A real P-256 point: createSecret2 encrypts the record key to it, so a made-up string fails.
+const ownerEcdh = createECDH('prime256v1')
+ownerEcdh.generateKeys()
+const OWNER_PUBLIC_KEY = ownerEcdh.getPublicKey().toString('base64')
 
 type Tamper = 'gcm-key' | 'gcm-data' | undefined
 
@@ -65,25 +70,50 @@ afterEach(() => {
     }
 })
 
-const newStorage = async () => {
+const newStorage = async (bound: boolean = true) => {
     const storage = inMemoryStorage({})
     await initializeStorage(storage, FAKE_ONE_TIME_TOKEN, 'fake.keepersecurity.com')
-    await storage.saveBytes('appKey', appKey)
+    if (bound) {
+        await storage.saveBytes('appKey', appKey)
+    }
     return storage
 }
 
 const pathOf = (url: string): string => url.substring(url.lastIndexOf('/') + 1)
+
+class FolderOptions implements SecretManagerOptions {
+    constructor(private readonly options: SecretManagerOptions) {}
+
+    get storage() { return this.options.storage }
+    get queryFunction() { return this.options.queryFunction }
+    get onDecryptionError() { return this.options.onDecryptionError }
+}
+
+const classOptions = (options: SecretManagerOptions): FolderOptions => {
+    const post = jest.spyOn(platform, 'post').mockRejectedValue(new Error('Expected the custom query function'))
+    restores.push(() => post.mockRestore())
+    return new FolderOptions(options)
+}
 
 // One shared (root) folder wrapped by the app key, plus two subfolders of it: one wrapped and
 // encrypted with AES-GCM (60-byte key), one with the legacy AES-CBC (64-byte key). The fake server
 // keeps each folder's stored data, so an update_folder request changes what the next get_folders
 // returns, and a test can read the stored name back. Create and update requests are captured and
 // decrypted so tests can also inspect the exact bytes sent.
-const buildFixture = async (tamper?: Tamper, gcmFolderKeyOverride?: string, extraRoots: RootFolder[] = []): Promise<{
+//
+// With freshBind the client holds only its one-time-token client key, as a new app does. The
+// first get_folders reply then carries the app key wrapped with the client key, as the server
+// sends it. failSecondGetFolders refuses every later get_folders request. refuseWritesUntilBound
+// makes create_secret fail until a get_folders request without the public key has arrived, as the
+// server does for a binding that is not finished.
+type FreshBind = { failSecondGetFolders?: boolean, refuseWritesUntilBound?: boolean }
+
+const buildFixture = async (tamper?: Tamper, gcmFolderKeyOverride?: string, freshBind?: FreshBind, extraRoots: RootFolder[] = []): Promise<{
     storage: ReturnType<typeof inMemoryStorage>
     queryFunction: SecretManagerOptions['queryFunction']
     posted: PostedBody[]
     calls: string[]
+    getFoldersBodies: any[]
 }> => {
     const wrappedSharedKey = await platform.encryptWithKey(sharedFolderKey, appKey)
     const sharedData = await platform.encryptWithKey(enc(JSON.stringify({name: 'Shared Folder'})), sharedFolderKey, true)
@@ -115,13 +145,15 @@ const buildFixture = async (tamper?: Tamper, gcmFolderKeyOverride?: string, extr
         storedData[root.uid] = platform.bytesToBase64(root.data)
         folderKeys[root.uid] = wrappedRootKey
     }
-    const buildResponse = () => platform.encryptWithKey(enc(JSON.stringify({
+    const wrappedAppKey = platform.bytesToBase64(await platform.encryptWithKey(appKey, webSafe64ToBytes(FAKE_ONE_TIME_TOKEN)))
+    const buildResponse = (withAppKey: boolean) => platform.encryptWithKey(enc(JSON.stringify({
         folders: [
             {folderUid: SHARED_UID, folderKey: folderKeys[SHARED_UID], data: storedData[SHARED_UID]},
             ...extraRoots.map(root => ({folderUid: root.uid, folderKey: folderKeys[root.uid], data: storedData[root.uid]})),
             {folderUid: NESTED_GCM_UID, folderKey: folderKeys[NESTED_GCM_UID], data: storedData[NESTED_GCM_UID], parent: SHARED_UID},
             {folderUid: NESTED_CBC_UID, folderKey: folderKeys[NESTED_CBC_UID], data: storedData[NESTED_CBC_UID], parent: SHARED_UID}
         ],
+        ...(withAppKey ? {encryptedAppKey: wrappedAppKey, appOwnerPublicKey: OWNER_PUBLIC_KEY} : {}),
         records: [],
         expiresOn: 0,
         warnings: []
@@ -131,9 +163,23 @@ const buildFixture = async (tamper?: Tamper, gcmFolderKeyOverride?: string, extr
 
     const posted: PostedBody[] = []
     const calls: string[] = []
+    const getFoldersBodies: any[] = []
+    let bindFinished = false
     const queryFunction: SecretManagerOptions['queryFunction'] = async (url, tk, encryptedPayload): Promise<KeeperHttpResponse> => {
         const path = pathOf(url)
         calls.push(path)
+        if (path === 'get_folders') {
+            getFoldersBodies.push(JSON.parse(platform.bytesToString(await platform.decryptWithKey(encryptedPayload.payload, tk.key))))
+            if (getFoldersBodies[getFoldersBodies.length - 1].publicKey === undefined) {
+                bindFinished = true
+            }
+            if (freshBind?.failSecondGetFolders && getFoldersBodies.length > 1) {
+                return {data: enc('{"error":"access_denied"}'), statusCode: 400, headers: []}
+            }
+        }
+        if (path === 'create_secret' && freshBind?.refuseWritesUntilBound && !bindFinished) {
+            return {data: enc('{"error":"access_denied"}'), statusCode: 403, headers: []}
+        }
         if (path === 'create_folder' || path === 'update_folder') {
             const body = JSON.parse(platform.bytesToString(await platform.decryptWithKey(encryptedPayload.payload, tk.key)))
             posted.push({path, body})
@@ -142,11 +188,11 @@ const buildFixture = async (tamper?: Tamper, gcmFolderKeyOverride?: string, extr
             }
         }
         // The real server answers create_folder and update_folder with an empty body.
-        const data = path === 'create_folder' || path === 'update_folder' ? new Uint8Array(0) : await buildResponse()
+        const data = path === 'create_folder' || path === 'update_folder' || path === 'create_secret' ? new Uint8Array(0) : await buildResponse(!!freshBind && getFoldersBodies.length === 1)
         return {data, statusCode: 200, headers: []}
     }
 
-    return {storage: await newStorage(), queryFunction, posted, calls}
+    return {storage: await newStorage(!freshBind), queryFunction, posted, calls, getFoldersBodies}
 }
 
 // A record in the shared folder, to prove updateFolder leaves cached record keys alone. get_secret
@@ -257,6 +303,78 @@ describe.each(platforms)('GCM-wrapped subfolders (%s platform)', (_name, plat) =
     })
 })
 
+describe.each(platforms)('getFolders as the first call on a freshly bound client (%s platform)', (_name, plat) => {
+    beforeEach(() => {
+        connectPlatform(plat)
+    })
+
+    test('returns the folders, stores the app key, drops the client key, and the next call works on the same storage', async () => {
+        const {storage, queryFunction} = await buildFixture(undefined, undefined, {})
+
+        const folders = await getFolders({storage, queryFunction})
+
+        expect(folders.length).toBe(3)
+        expect(await storage.getBytes('appKey')).toEqual(appKey)
+        expect(await storage.getBytes('clientKey')).toBeUndefined()
+        expect(await storage.getString('appOwnerPublicKey')).toBe(OWNER_PUBLIC_KEY)
+        expect((await getFolders({storage, queryFunction})).length).toBe(3)
+    })
+
+    test('sends one more get_folders request without the public key to finish the bind', async () => {
+        const {storage, queryFunction, getFoldersBodies} = await buildFixture(undefined, undefined, {})
+
+        await getFolders({storage, queryFunction})
+
+        expect(getFoldersBodies.length).toBe(2)
+        expect(getFoldersBodies[0].publicKey).toEqual(expect.any(String))
+        expect(getFoldersBodies[1].publicKey).toBeUndefined()
+    })
+
+    test('a record created right after the first getFolders call is accepted', async () => {
+        const {storage, queryFunction, calls} = await buildFixture(undefined, undefined, {refuseWritesUntilBound: true})
+
+        await getFolders({storage, queryFunction})
+        await createSecret2({storage, queryFunction}, {folderUid: SHARED_UID}, {title: 'new record', type: 'login', fields: []})
+
+        expect(calls).toEqual(['get_folders', 'get_folders', 'create_secret'])
+    })
+
+    test('finishes the bind when the options have prototype getters', async () => {
+        const {storage, queryFunction, calls} = await buildFixture(undefined, '', {refuseWritesUntilBound: true})
+        const onDecryptionError = jest.fn()
+        const options = classOptions({storage, queryFunction, onDecryptionError})
+
+        await getFolders(options)
+        await createSecret2(options, {folderUid: SHARED_UID}, {title: 'new record', type: 'login', fields: []})
+
+        expect(calls).toEqual(['get_folders', 'get_folders', 'create_secret'])
+        expect(onDecryptionError).toHaveBeenCalledTimes(1)
+        expect(onDecryptionError).toHaveBeenCalledWith(expect.objectContaining({uid: NESTED_GCM_UID}))
+        expect(onDecryptionError.mock.contexts[0]).toBe(options)
+    })
+
+    test('calls onDecryptionError once per folder that fails to decrypt, not once per read', async () => {
+        const {storage, queryFunction, getFoldersBodies} = await buildFixture('gcm-key', undefined, {})
+        const errors: KeeperDecryptionErrorInfo[] = []
+
+        await getFolders({storage, queryFunction, onDecryptionError: info => errors.push(info)})
+
+        expect(getFoldersBodies.length).toBe(2)
+        expect(errors.map(e => e.uid)).toEqual([NESTED_GCM_UID])
+    })
+
+    test('still returns the folders when the finishing request is refused', async () => {
+        const errorSpy = jest.spyOn(console, 'error').mockImplementation(() => {})
+        restores.push(() => errorSpy.mockRestore())
+        const {storage, queryFunction, getFoldersBodies} = await buildFixture(undefined, undefined, {failSecondGetFolders: true})
+
+        const folders = await getFolders({storage, queryFunction})
+
+        expect(getFoldersBodies.length).toBe(2)
+        expect(folders.length).toBe(3)
+    })
+})
+
 describe.each(platforms)('createFolder (%s platform)', (_name, plat) => {
     beforeEach(() => {
         connectPlatform(plat)
@@ -314,6 +432,31 @@ describe.each(platforms)('updateFolder (%s platform)', (_name, plat) => {
         const after = (await getFolders(options)).find(f => f.folderUid === uid)!
         expect(after.name).toBe('Renamed')
         expect(after.useGcm).toBe(useGcm)
+    })
+
+    test('a freshly bound client with a warm key cache finishes the bind before the rename', async () => {
+        const warm = await buildFixture()
+        await getFolders({storage: warm.storage, queryFunction: warm.queryFunction})
+        const {storage, queryFunction, calls, getFoldersBodies} = await buildFixture(undefined, undefined, {})
+        const options: SecretManagerOptions = {storage, queryFunction}
+
+        await updateFolder(options, NESTED_CBC_UID, 'Renamed')
+
+        expect(calls).toEqual(['get_folders', 'get_folders', 'update_folder'])
+        expect(getFoldersBodies[0].publicKey).toEqual(expect.any(String))
+        expect(getFoldersBodies[1].publicKey).toBeUndefined()
+        expect(await storage.getBytes('clientKey')).toBeUndefined()
+    })
+
+    test('uses prototype getters for a rename without calling onDecryptionError', async () => {
+        const {storage, queryFunction, calls} = await buildFixture(undefined, '', {})
+        const onDecryptionError = jest.fn(() => { throw new Error('Unexpected decryption callback') })
+        const options = classOptions({storage, queryFunction, onDecryptionError})
+
+        await updateFolder(options, NESTED_CBC_UID, 'Renamed')
+
+        expect(calls).toEqual(['get_folders', 'get_folders', 'update_folder'])
+        expect(onDecryptionError).not.toHaveBeenCalled()
     })
 
     test('fails and sends nothing when the given folder list does not contain the folder', async () => {
@@ -434,7 +577,7 @@ const zeroPad = (data: Uint8Array, size = 255): Uint8Array => {
 const CANARY: RootFolder = {uid: rootUid(30), data: gcmBlob(jsonName('Canary GCM'))}
 
 const readRoots = async (roots: RootFolder[]) => {
-    const fixture = await buildFixture(undefined, undefined, roots)
+    const fixture = await buildFixture(undefined, undefined, undefined, roots)
     const errors: KeeperDecryptionErrorInfo[] = []
     const folders = await getFolders({storage: fixture.storage, queryFunction: fixture.queryFunction, onDecryptionError: info => errors.push(info)})
     return {...fixture, folders, errors}
@@ -553,7 +696,7 @@ describe.each(platforms)('root folder data (%s platform)', (_name, plat) => {
     })
 
     test('updateFolder writes AES-GCM data for a GCM root and AES-CBC data for a CBC root', async () => {
-        const {storage, queryFunction, posted} = await buildFixture(undefined, undefined, [{uid: rootUid(10), data: gcmBlob(jsonName('GCM Root'))}])
+        const {storage, queryFunction, posted} = await buildFixture(undefined, undefined, undefined, [{uid: rootUid(10), data: gcmBlob(jsonName('GCM Root'))}])
         const options = {storage, queryFunction}
 
         await updateFolder(options, rootUid(10), 'Renamed GCM')
@@ -583,6 +726,44 @@ describe.each(platforms)('root folder data (%s platform)', (_name, plat) => {
         expect(byUid(folders, CANARY.uid)!.name).toBe('Canary GCM')
     })
 
+    test('keeps the other data and the AES-GCM cipher during a root rename', async () => {
+        const uid = rootUid(10)
+        const data = {name: 42, color: 'blue', extra: {enabled: true}}
+        const {folders, errors, storage, queryFunction, calls, posted} = await readRoots([
+            {uid, data: zeroPad(gcmBlob(enc(JSON.stringify(data))))}
+        ])
+
+        expect(errors).toEqual([])
+        const root = byUid(folders, uid)!
+        expect(root).toMatchObject({name: '', useGcm: true, data})
+
+        await updateFolder({storage, queryFunction}, uid, 'Renamed', folders)
+
+        expect(calls).toEqual(['get_folders', 'update_folder'])
+        expect(posted).toHaveLength(1)
+        const plain = await platform.decryptWithKey(webSafe64ToBytes(posted[0].body.data), rootKey)
+        expect(JSON.parse(platform.bytesToString(plain))).toEqual({...data, name: 'Renamed'})
+        expect(root.data).toEqual(data)
+    })
+
+    test.each([
+        ['invalid JSON', 'not JSON'],
+        ['an array', '[1,2]']
+    ])('does not rename an AES-GCM root with %s', async (_label, json) => {
+        const uid = rootUid(10)
+        const {folders, errors, storage, queryFunction, calls, posted} = await readRoots([{uid, data: gcmBlob(enc(json))}])
+
+        expect(errors).toEqual([])
+        const root = byUid(folders, uid)!
+        expect(root).toMatchObject({name: '', useGcm: true})
+        expect(root.data).toBeUndefined()
+
+        await expect(updateFolder({storage, queryFunction}, uid, 'Renamed', folders)).rejects.toThrow(/complete folder data/)
+
+        expect(calls).toEqual(['get_folders', 'get_folders'])
+        expect(posted).toEqual([])
+    })
+
     const shortRoots: RootFolder[] = [
         {uid: rootUid(14), data: new Uint8Array(12).fill(7)},
         {uid: rootUid(15), data: new Uint8Array(20).fill(7)},
@@ -598,7 +779,7 @@ describe.each(platforms)('root folder data (%s platform)', (_name, plat) => {
     })
 
     test('skipped short values do not stop the rest of the list when no onDecryptionError callback is set', async () => {
-        const fixture = await buildFixture(undefined, undefined, [...shortRoots, CANARY])
+        const fixture = await buildFixture(undefined, undefined, undefined, [...shortRoots, CANARY])
 
         const folders = await getFolders({storage: fixture.storage, queryFunction: fixture.queryFunction})
 
