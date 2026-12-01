@@ -739,7 +739,7 @@ Delete Secret
 
 | Parameter | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
-| `record_uid` | `String` | Yes | None | The uid of the record to be deleted |
+| `record_uid` | `Vec<String>` | Yes | None | The UIDs of the records to be deleted |
 
 #### Returns
 
@@ -911,5 +911,15 @@ Example Usage
     let mut secrets_manager = SecretsManager::new(client_options)?;
 
     let folder_uids = vec!["folder1_uid".to_string(),"folder_2_uid".to_string()];
-    secrets_manager.delete_folder(folder_uids, true)?;
+    let delete_results = secrets_manager.delete_folder(folder_uids, true)?;
+
+    for result in &delete_results {
+        let response_code = result.get("responseCode").and_then(|v| v.as_str()).unwrap_or("");
+        if response_code != "ok" {
+            println!("Failed to delete {:?}: {} {}",
+                result.get("folderUid"),
+                response_code,
+                result.get("errorMessage").and_then(|v| v.as_str()).unwrap_or(""));
+        }
+    }
 ``` 

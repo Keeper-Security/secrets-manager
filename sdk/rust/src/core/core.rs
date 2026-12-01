@@ -34,7 +34,7 @@ use reqwest::blocking::multipart;
 use reqwest::header::HeaderName;
 use sha2::Sha512;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::custom_error::KSMRError;
 use crate::dto::{
@@ -2082,6 +2082,7 @@ impl SecretsManager {
         record_uid: Vec<String>,
     ) -> Result<Vec<HashMap<String, Value>>, KSMRError> {
         let config_clone = self.config.clone();
+        let sent_uids = record_uid.clone();
         let delete_payload = Self::delete_payload(config_clone, record_uid)?;
         let response = self.post_query("delete_secret".to_string(), &delete_payload)?;
         let response_str = utils::bytes_to_string(&response)?;
@@ -2100,6 +2101,7 @@ impl SecretsManager {
                     |e| KSMRError::DeserializationError(format!("Failed to parse response: {}", e)),
                 )
             })?;
+        Self::check_result_count(&sent_uids, records.len())?;
 
         for record in &records {
             let response_code = record
@@ -2124,6 +2126,19 @@ impl SecretsManager {
 
         Ok(records)
     }
+    /// A delete response with fewer results than distinct UIDs sent leaves some UIDs
+    /// unreported, so the caller cannot tell whether those items were deleted.
+    fn check_result_count(sent_uids: &[String], received: usize) -> Result<(), KSMRError> {
+        let expected = sent_uids.iter().collect::<HashSet<_>>().len();
+        if received < expected {
+            return Err(KSMRError::DeserializationError(format!(
+                "Delete response holds {} results for {} UIDs",
+                received, expected
+            )));
+        }
+        Ok(())
+    }
+
     fn prepare_delete_folder_payload(
         storage: KvStoreType,
         folder_uids: Vec<String>,
@@ -2159,6 +2174,7 @@ impl SecretsManager {
         folder_uids: Vec<String>,
         force_delete: bool,
     ) -> Result<Vec<HashMap<String, Value>>, KSMRError> {
+        let sent_uids = folder_uids.clone();
         let payload = SecretsManager::prepare_delete_folder_payload(
             self.config.clone(),
             folder_uids,
@@ -2181,6 +2197,7 @@ impl SecretsManager {
                     |e| KSMRError::DeserializationError(format!("Failed to parse response: {}", e)),
                 )
             })?;
+        Self::check_result_count(&sent_uids, folders.len())?;
         for folder in &folders {
             let response_code = folder
                 .get("responseCode")
