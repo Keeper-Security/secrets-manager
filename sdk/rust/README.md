@@ -529,10 +529,17 @@ println!("Folder renamed");
 
 ```rust
 // Delete empty folder
-secrets_manager.delete_folder(vec!["FOLDER_UID".to_string()], false)?;
+let results = secrets_manager.delete_folder(vec!["FOLDER_UID".to_string()], false)?;
 
 // Force delete non-empty folder
-secrets_manager.delete_folder(vec!["FOLDER_UID".to_string()], true)?;
+let results = secrets_manager.delete_folder(vec!["FOLDER_UID".to_string()], true)?;
+
+// The call returns one result per folder UID. Check each responseCode.
+for result in &results {
+    if result.get("responseCode").and_then(|v| v.as_str()) != Some("ok") {
+        println!("Failed to delete {:?}: {:?}", result.get("folderUid"), result.get("errorMessage"));
+    }
+}
 ```
 
 ## Advanced Features
