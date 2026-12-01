@@ -442,6 +442,8 @@ namespace SecretsManager
         public DateTimeOffset? ExpiresOn { get; }
         public KeeperRecord[] Records { get; }
         public string[] Warnings { get; set; }
+        // The NSF (Keeper Drive) folders that the response lists. GetFolders(options, true) reads them.
+        internal KeeperFolder[] DriveFolders { get; set; } = Array.Empty<KeeperFolder>();
 
         public KeeperSecrets(AppData appData, DateTimeOffset? expiresOn, KeeperRecord[] records)
         {
@@ -703,9 +705,22 @@ namespace SecretsManager
             return keeperSecrets;
         }
 
-        public static async Task<KeeperFolder[]> GetFolders(SecretsManagerOptions options)
+        // get_folders cannot tell an NSF (Keeper Drive) folder from a classic one, so the default result marks
+        // no folder as NSF. With includeNsf the SDK also sends one unfiltered get_secret request and adds the
+        // NSF folders it lists: each is shared directly to the application, holds at least one record, and
+        // has no parent. That request downloads every record the application can access.
+        public static async Task<KeeperFolder[]> GetFolders(SecretsManagerOptions options, bool includeNsf = false)
         {
-            return await FetchAndDecryptFolders(options);
+            var folders = await FetchAndDecryptFolders(options);
+            if (!includeNsf)
+            {
+                return folders;
+            }
+
+            var driveFolders = (await GetSecrets(options)).DriveFolders;
+            var driveUids = new HashSet<string>(driveFolders.Select(x => x.FolderUid));
+            // Only the get_secret copy has IsDrive, so it replaces a copy that get_folders listed.
+            return folders.Where(x => !driveUids.Contains(x.FolderUid)).Concat(driveFolders).ToArray();
         }
 
 
@@ -1209,6 +1224,7 @@ namespace SecretsManager
                 }
             }
 
+            var driveFolders = new Dictionary<string, KeeperFolder>();
             var records = new List<KeeperRecord>();
             if (response.records != null)
             {
@@ -1234,7 +1250,13 @@ namespace SecretsManager
                     try
                     {
                         var folderKey = CryptoUtils.Decrypt(folder.folderKey, appKey);
-                        foreach (var record in folder.records)
+                        if (!string.IsNullOrEmpty(folder.data))
+                        {
+                            // A repeated UID keeps the later entry
+                            driveFolders[folder.folderUid] = new KeeperFolder(folderKey, folder.folderUid, null,
+                                ReadNsfFolderName(folder.data, folderKey), useGcm: true, isDrive: true);
+                        }
+                        foreach (var record in folder.records ?? Array.Empty<SecretsManagerResponseRecord>())
                         {
                             try
                             {
@@ -1275,6 +1297,7 @@ namespace SecretsManager
             {
                 secrets.Warnings = response.warnings;
             }
+            secrets.DriveFolders = driveFolders.Values.ToArray();
             return new Tuple<KeeperSecrets, bool>(secrets, justBound);
         }
 
@@ -1399,6 +1422,22 @@ namespace SecretsManager
                 }
             }
             return folders.ToArray();
+        }
+
+        // An NSF folder name is AES-GCM, zero-padded by the server. A name that does not decrypt or parse gives
+        // an empty name and keeps the folder, because the folder key is still good. The error is not kept
+        // because it would echo bytes.
+        private static string ReadNsfFolderName(string data, byte[] folderKey)
+        {
+            try
+            {
+                var (json, useGcm) = DecryptRootFolderData(CryptoUtils.Base64ToBytes(data), folderKey);
+                return useGcm ? JsonUtils.ParseJson<KeeperFolderName>(json)?.name ?? "" : "";
+            }
+            catch
+            {
+                return "";
+            }
         }
 
         // An AES-GCM value is a 12-byte nonce, the ciphertext and a 16-byte tag, so nothing shorter can be one.
