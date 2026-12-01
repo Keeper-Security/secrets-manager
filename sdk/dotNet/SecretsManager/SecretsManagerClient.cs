@@ -1038,11 +1038,24 @@ namespace SecretsManager
             return payload.recordUid;
         }
 
+        /// <summary>
+        /// Refuses to create a folder in an NSF (Keeper Drive) folder, but only when it can tell that the folder is NSF.
+        /// The default folder list from <c>GetFolders(options)</c> marks no folder as NSF, so the check applies
+        /// only to a list from <c>GetFolders(options, true)</c>. The server stays the authorization control.
+        /// </summary>
         public static async Task<string> CreateFolder(SecretsManagerOptions options, CreateOptions createOptions, string folderName, KeeperFolder[] folders = null)
         {
             folders ??= await GetFolders(options);
 
+            // A folder that a KSM client creates in an NSF folder is not shared with the application, so
+            // refuse before any request. The server stays the authorization control.
             var sharedFolder = folders.FirstOrDefault(x => x.FolderUid == createOptions.FolderUid);
+            var targetUid = string.IsNullOrEmpty(createOptions.SubFolderUid) ? createOptions.FolderUid : createOptions.SubFolderUid;
+            if (sharedFolder?.IsDrive == true || folders.Any(x => x.FolderUid == targetUid && x.IsDrive))
+            {
+                throw new Exception("Unable to create folder - the SDK cannot create a folder in an NSF (Keeper Drive) folder.");
+            }
+
             if (sharedFolder?.FolderKey == null)
             {
                 throw new Exception($"Unable to create folder - folder key for {createOptions.FolderUid} not found");
@@ -1053,9 +1066,20 @@ namespace SecretsManager
             return payload.folderUid;
         }
 
+        /// <summary>
+        /// Refuses to rename a folder in an NSF (Keeper Drive) folder, but only when it can tell that the folder is NSF.
+        /// The default folder list from <c>GetFolders(options)</c> marks no folder as NSF, so the check applies
+        /// only to a list from <c>GetFolders(options, true)</c>. The server stays the authorization control.
+        /// </summary>
         public static async Task UpdateFolder(SecretsManagerOptions options, string folderUid, string folderName, KeeperFolder[] folders = null)
         {
             folders ??= await GetFolders(options);
+
+            // The rename request carries only the name, so it would erase other folder data such as the color.
+            if (folders.Any(x => x.FolderUid == folderUid && x.IsDrive))
+            {
+                throw new Exception("Unable to update folder - the SDK cannot update an NSF (Keeper Drive) folder.");
+            }
 
             var sharedFolder = folders.FirstOrDefault(x => x.FolderUid == folderUid);
             if (sharedFolder?.Data == null)
