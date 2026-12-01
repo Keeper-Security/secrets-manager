@@ -11,6 +11,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- **KSM-1779**: `CryptoUtils::generate_ecc_keys` no longer panics in about 1 call in 256. When the random value started with a zero byte, the copy into the key array failed on a length mismatch. The function now returns the same result as `generate_private_key_ecc`, and the doc comment describes a 32-byte key.
 - **KSM-1063**: `get_folders` now reads a subfolder whose key is wrapped with AES-GCM (60 bytes) as well as one wrapped with AES-CBC (64 bytes). `update_folder` writes the new name in the cipher that the folder already uses.
 - **KSM-1849**: `create_folder` in a classic shared folder writes AES-CBC for the folder key and the folder name, the same format as 17.4.0. Commander and earlier SDK versions can read a folder that this release creates.
 - **KSM-1074**: `PamSettingsConnection` now has a `db_connection_method` field. Before, `pamSettings.connection` on a `pamDatabase` record lost `dbConnectionMethod` when read through this type, with no error. `PamSettingsConnection::new` keeps its signature. Code that builds the struct with a struct literal must set the new field.

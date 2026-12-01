@@ -658,10 +658,9 @@ impl CryptoUtils {
     #[allow(clippy::needless_doctest_main)]
     /// Generates an ECC signing key.
     ///
-    /// This function generates a random encryption key, converts it to a URL-safe Base64 string,
-    /// then converts the string into an integer. The integer is used to populate the first 16 bytes
-    /// of a 32-byte array, with the remaining 16 bytes set to zeros. This 32-byte array is then used
-    /// to create a `SigningKey` that can be used for ECC-based signing operations.
+    /// This function draws 32 random bytes and uses them as the private scalar of a `SigningKey`
+    /// that can be used for ECC-based signing operations. It returns the same result as
+    /// `generate_private_key_ecc`.
     ///
     /// # Returns
     ///
@@ -680,39 +679,15 @@ impl CryptoUtils {
     /// }
     /// ```
     ///
-    /// # Panics
-    ///
-    /// This function may panic if:
-    /// - The conversion from URL-safe Base64 string to integer fails.
-    /// - The creation of the `SigningKey` from the byte array fails.
-    ///
     /// # Notes
     ///
-    /// - The encryption key used to generate the signing key is created randomly for each call to the function, ensuring that the signing key is unique each time.
-    /// - The final `SigningKey` is based on a 32-byte array, where the first 16 bytes come from the converted integer, and the remaining 16 bytes are filled with zeros.
+    /// - The random bytes are drawn again for each call, so the signing key is unique each time.
     /// - The generated signing key is suitable for use in ECC-based cryptographic operations.
     pub fn generate_ecc_keys() -> Result<SigningKey, KSMRError> {
-        // Generate encryption key bytes
-        let encryption_key_bytes: Vec<u8> = Self::generate_encryption_key_bytes();
-
-        // Convert bytes to URL-safe Base64 string
-        let private_key_str = Self::bytes_to_url_safe_str(&encryption_key_bytes);
-
-        // Convert URL-safe Base64 string to integer
-        let encryption_key_int = Self::url_safe_str_to_int(&private_key_str).map_err(|_| {
-            KSMRError::CryptoError("Failed to convert URL-safe Base64 string to integer".into())
-        })?;
-
-        // Create a 32-byte array for the SigningKey
-        let mut key_bytes = [0u8; 32];
-
-        // Convert the BigUint encryption_key_int to bytes and copy it to the key_bytes array
-        let int_bytes = encryption_key_int.to_bytes_be(); // This gives 16 bytes
-        key_bytes.copy_from_slice(&int_bytes); // Copy the 16 bytes from the integer
-
-        // Create the SigningKey from the byte array
-        SigningKey::from_bytes((&key_bytes).into())
-            .map_err(|_| KSMRError::CryptoError("Failed to create SigningKey from bytes".into()))
+        // This body used to convert the bytes through a BigUint, which drops a leading zero byte
+        // and made the copy into the 32-byte array panic in about 1 call in 256. Do not restore
+        // that conversion. generate_private_key_ecc right-aligns the bytes.
+        Self::generate_private_key_ecc()
     }
 
     #[allow(clippy::needless_doctest_main)]

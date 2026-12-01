@@ -440,6 +440,22 @@ mod generate_ecc_keys_tests {
         assert!(verifying_key.verify(message, &signature).is_ok());
     }
 
+    /// A random 32-byte value that starts with a zero byte used to make `generate_ecc_keys`
+    /// panic, because the integer round trip dropped the leading zero.
+    ///
+    /// About 1 call in 256 draws such a value. 4096 calls make a pass without the fix
+    /// vanishingly unlikely (about e^-16).
+    ///
+    /// A pass proves 4096 calls all return `Ok`. A failure with a panic in `copy_from_slice`
+    /// means the leading-zero case panics again.
+    #[test]
+    fn test_generate_ecc_keys_never_panics_on_a_leading_zero_byte() {
+        for call in 0..4096 {
+            CryptoUtils::generate_ecc_keys()
+                .unwrap_or_else(|e| panic!("call {} returned an error: {}", call, e));
+        }
+    }
+
     #[test]
     fn test_encryption_key_bytes_length() {
         // Check the length of the generated encryption key bytes
