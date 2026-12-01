@@ -1199,7 +1199,7 @@ module KeeperSecretsManager
         # Check if there's a direct name field (unencrypted)
         if encrypted_folder['name']
           folder_name = encrypted_folder['name']
-          @logger.debug("Using direct name field for folder #{folder_uid}: #{folder_name}")
+          @logger.debug("Using direct name field for folder #{folder_uid}")
         elsif encrypted_folder['data'] && !encrypted_folder['data'].empty?
           # Decrypt folder data if present
           begin
@@ -1209,7 +1209,7 @@ module KeeperSecretsManager
             data = JSON.parse(data_json)
             folder_name = data['name'] || ''
             folder_type = data['folderType']
-            @logger.debug("Successfully decrypted folder #{folder_uid}: #{folder_name}")
+            @logger.debug("Successfully decrypted folder #{folder_uid}")
           rescue StandardError => e
             @logger.error("Failed to decrypt folder data for #{folder_uid}: #{e.class} - #{e.message}")
             @logger.debug("Backtrace: #{e.backtrace.first(3).join("\n")}")
