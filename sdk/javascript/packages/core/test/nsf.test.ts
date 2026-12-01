@@ -187,16 +187,18 @@ const buildFixture = async ({bound = true, unreadableFolder = false, classicData
 // Sends each platform.post call to the fixture server, so the default transport and
 // createCachingFunction run as for a real caller. As on the server, a successful create_secret
 // gets an empty body. Node reads it as null, and the browser reads it as an empty array.
-const stubServer = (plat: Platform, server: NonNullable<SecretManagerOptions['queryFunction']>): {offline: boolean, refuseCreate: boolean} => {
-    const state = {offline: false, refuseCreate: false}
+const stubServer = (plat: Platform, server: NonNullable<SecretManagerOptions['queryFunction']>): {offline: boolean, refuseCreate: boolean, attemptedPaths: string[]} => {
+    const state = {offline: false, refuseCreate: false, attemptedPaths: [] as string[]}
     const target = platform
     const original = target.post
     target.post = async (url: string, request: Uint8Array): Promise<KeeperHttpResponse> => {
+        const path = pathOf(url)
+        state.attemptedPaths.push(path)
         if (state.offline) {
             throw new Error('connect ECONNREFUSED')
         }
         const response = await server(url, {publicKeyId: 0, key: transmissionKey, encryptedKey: new Uint8Array()}, {payload: request, signature: new Uint8Array()})
-        if (pathOf(url) !== 'create_secret') {
+        if (path !== 'create_secret') {
             return response
         }
         if (state.refuseCreate) {
@@ -449,15 +451,15 @@ describe.each(platforms)('NSF (%s platform)', (_name, plat) => {
     })
 
     test('deleteFolder rejects and sends no delete_folder when the get_folders check gets no live reply', async () => {
-        const {storage, queryFunction, calls} = await buildFixture()
+        const {storage, queryFunction} = await buildFixture()
         const server = stubServer(plat, queryFunction!)
         const options = {storage, queryFunction: cachingFunction(plat, storage)}
         await getFolders(options)
+        server.attemptedPaths.length = 0
         server.offline = true
-        calls.length = 0
 
         await expect(deleteFolder(options, [SUBFOLDER_UID])).rejects.toThrow('ECONNREFUSED')
-        expect(calls).toEqual([])
+        expect(server.attemptedPaths).toEqual(['get_folders'])
     })
 
     test.each([
