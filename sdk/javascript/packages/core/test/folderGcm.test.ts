@@ -565,6 +565,61 @@ describe.each(platforms)('root folder data (%s platform)', (_name, plat) => {
         expect(gcmName).toBe('Renamed GCM')
         expect(cbcName).toBe('Renamed CBC')
     })
+
+    test.each([
+        ['null', 'null'],
+        ['an array', '[1,2]'],
+        ['a number', '5'],
+        ['a string', '"abc"'],
+        ['an object without name', '{"x":1}'],
+        ['an object whose name is not a string', '{"name":42}']
+    ])('a GCM root whose JSON is %s is returned with an empty name', async (_label, json) => {
+        const {folders, errors} = await readRoots([{uid: rootUid(10), data: gcmBlob(enc(json))}, CANARY])
+
+        expect(errors).toEqual([])
+        const root = byUid(folders, rootUid(10))!
+        expect(root.name).toBe('')
+        expect(root.useGcm).toBe(true)
+        expect(byUid(folders, CANARY.uid)!.name).toBe('Canary GCM')
+    })
+
+    const shortRoots: RootFolder[] = [
+        {uid: rootUid(14), data: new Uint8Array(12).fill(7)},
+        {uid: rootUid(15), data: new Uint8Array(20).fill(7)},
+        {uid: rootUid(16), data: new Uint8Array(255)}
+    ]
+
+    test('values under the smallest AES-GCM length, and 255 zero bytes, are skipped without throwing', async () => {
+        const {folders, errors} = await readRoots([...shortRoots, CANARY])
+
+        expect(shortRoots.map(r => byUid(folders, r.uid))).toEqual([undefined, undefined, undefined])
+        expect(errors.map(e => e.uid).sort()).toEqual(shortRoots.map(r => r.uid).sort())
+        expect(byUid(folders, CANARY.uid)!.name).toBe('Canary GCM')
+    })
+
+    test('skipped short values do not stop the rest of the list when no onDecryptionError callback is set', async () => {
+        const fixture = await buildFixture(undefined, undefined, [...shortRoots, CANARY])
+
+        const folders = await getFolders({storage: fixture.storage, queryFunction: fixture.queryFunction})
+
+        expect(shortRoots.map(r => byUid(folders, r.uid))).toEqual([undefined, undefined, undefined])
+        expect(byUid(folders, CANARY.uid)!.name).toBe('Canary GCM')
+    })
+
+    // Node's authTagLength and WebCrypto also reject these values, so only the call count shows the
+    // length guard itself working.
+    test('a value shorter than nonce plus tag never reaches the AES-GCM decrypt', async () => {
+        const decryptSpy = jest.spyOn(plat, 'decrypt')
+        try {
+            await readRoots([...shortRoots, CANARY])
+
+            const gcmCalls = decryptSpy.mock.calls.filter(call => call[3] === false)
+            expect(gcmCalls.filter(([data]) => data.length < 28)).toEqual([])
+            expect(gcmCalls.length).toBeGreaterThan(0)
+        } finally {
+            decryptSpy.mockRestore()
+        }
+    })
 })
 
 describe('root folder data too short for AES-GCM (node platform)', () => {
@@ -576,24 +631,5 @@ describe('root folder data too short for AES-GCM (node platform)', () => {
     // forgery check is 32 bits instead of 128. The explicit length makes Node reject the value up front.
     test('the node GCM decrypt rejects a value shorter than nonce plus tag as an invalid tag length', async () => {
         await expect(nodePlatform.decryptWithKey(new Uint8Array(12).fill(7), rootKey)).rejects.toThrow(/Invalid authentication tag length/)
-    })
-
-    test('values under the smallest AES-GCM length, and 255 zero bytes, are skipped without throwing', async () => {
-        const errorSpy = jest.spyOn(console, 'error').mockImplementation(() => {})
-        try {
-            const shortRoots: RootFolder[] = [
-                {uid: rootUid(14), data: new Uint8Array(12).fill(7)},
-                {uid: rootUid(15), data: new Uint8Array(20).fill(7)},
-                {uid: rootUid(16), data: new Uint8Array(255)}
-            ]
-
-            const {folders, errors} = await readRoots([...shortRoots, CANARY])
-
-            expect(shortRoots.map(r => byUid(folders, r.uid))).toEqual([undefined, undefined, undefined])
-            expect(errors.map(e => e.uid).sort()).toEqual(shortRoots.map(r => r.uid).sort())
-            expect(byUid(folders, CANARY.uid)!.name).toBe('Canary GCM')
-        } finally {
-            errorSpy.mockRestore()
-        }
     })
 })

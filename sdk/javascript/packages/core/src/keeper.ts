@@ -1394,9 +1394,15 @@ const fetchAndDecryptFolders = async (options: SecretManagerOptions): Promise<Ke
                     if (folder.parent || !decryptedFolder.useGcm) {
                         throw new KeeperCryptoError(`Folder ${folder.folderUid} decrypted data is not valid JSON`, 'malformed-data', folder.folderUid)
                     }
-                    // A passed GCM tag proves the holder of the folder key wrote these bytes. Keep the
-                    // folder, with its key, so it can still be renamed. The parse error is not kept
-                    // because it would echo the bytes.
+                    // A passed GCM tag proves the holder of the folder key wrote these bytes, so a
+                    // top-level GCM folder is kept with an empty name instead of dropped. The parse
+                    // error is not kept because it would echo the bytes.
+                    parsedData = {name: ''}
+                }
+                // Valid JSON that is not an object with a string name gets the same treatment for a
+                // top-level GCM folder. Do not widen this to CBC or subfolders: their non-object case
+                // is the 'unknown' skip that folderDecryptionErrors.test.ts pins.
+                if (!folder.parent && decryptedFolder.useGcm && (parsedData === null || typeof parsedData !== 'object' || Array.isArray(parsedData) || typeof parsedData['name'] !== 'string')) {
                     parsedData = {name: ''}
                 }
                 decryptedFolder.name = parsedData['name']
