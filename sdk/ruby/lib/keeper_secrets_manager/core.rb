@@ -248,7 +248,9 @@ module KeeperSecretsManager
 
           folders << folder
         rescue StandardError => e
-          @logger.error("Failed to decrypt folder #{encrypted_folder['folderUid']}: #{e.message}")
+          # Log the class and UID only. JSON::ParserError#message quotes the decrypted text it failed to parse.
+          # The same applies to every decrypt rescue below. Do not add e.message back.
+          @logger.error("Failed to decrypt folder #{encrypted_folder['folderUid']}: #{e.class}")
         end
 
         folders
@@ -1026,7 +1028,7 @@ module KeeperSecretsManager
             record = decrypt_record(encrypted_record, app_key)
             records << record
           rescue StandardError => e
-            @logger.error("Failed to decrypt record: #{e.message}")
+            @logger.error("Failed to decrypt record #{encrypted_record['recordUid']}: #{e.class}")
           end
         end
 
@@ -1043,7 +1045,7 @@ module KeeperSecretsManager
             records.concat(folder.records) if folder.records && !folder.records.empty?
           end
         rescue StandardError => e
-          @logger.error("Failed to decrypt folder: #{e.message}")
+          @logger.error("Failed to decrypt folder #{encrypted_folder['folderUid']}: #{e.class}")
         end
 
         # Build response
@@ -1102,7 +1104,7 @@ module KeeperSecretsManager
 
             decrypted_files << decrypted_file
           rescue StandardError => e
-            @logger&.error("Failed to decrypt file #{file['fileUid']}: #{e.message}")
+            @logger&.error("Failed to decrypt file #{file['fileUid']}: #{e.class}")
           end
         end
 
@@ -1211,7 +1213,7 @@ module KeeperSecretsManager
             folder_type = data['folderType']
             @logger.debug("Successfully decrypted folder #{folder_uid}: #{folder_name}")
           rescue StandardError => e
-            @logger.error("Failed to decrypt folder data for #{folder_uid}: #{e.class} - #{e.message}")
+            @logger.error("Failed to decrypt folder data for #{folder_uid}: #{e.class}")
             @logger.debug("Backtrace: #{e.backtrace.first(3).join("\n")}")
           end
         else
@@ -1230,7 +1232,8 @@ module KeeperSecretsManager
             record.folder_uid = folder_uid if record
             folder_records << record if record
           rescue StandardError => e
-            @logger.error("Failed to decrypt record in folder #{folder_uid}: #{e.message}")
+            record_uid = encrypted_record['recordUid']
+            @logger.error("Failed to decrypt record #{record_uid} in folder #{folder_uid}: #{e.class}")
           end
         end
 
