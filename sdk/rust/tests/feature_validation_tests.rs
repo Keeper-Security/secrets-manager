@@ -893,18 +893,13 @@ mod feature_validation_tests {
         let folders = sm
             .get_folders()
             .expect("get_folders() must not fail on a bad folder name");
-        let name_of = |uid: &str| {
-            folders
-                .iter()
-                .find(|f| f.folder_uid == uid)
-                .unwrap_or_else(|| panic!("folder {} missing from result", uid))
-                .name
-                .clone()
-        };
-        assert_eq!(folders.len(), 3);
-        assert_eq!(name_of("good-uid"), "Good Folder");
-        assert_eq!(name_of("pad-uid"), "");
-        assert_eq!(name_of("gcm-uid"), "");
+        assert_eq!(
+            folders.len(),
+            1,
+            "roots with invalid padding must be skipped"
+        );
+        assert_eq!(folders[0].folder_uid, "good-uid");
+        assert_eq!(folders[0].name, "Good Folder");
     }
 
     /// create_folder() under a classic shared folder must wrap the new folder key and

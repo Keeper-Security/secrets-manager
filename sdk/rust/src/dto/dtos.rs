@@ -1843,23 +1843,22 @@ impl KeeperFolder {
                 struct FolderName {
                     name: String,
                 }
-                let name_bytes: Option<Vec<u8>> = if folder.use_gcm {
-                    Some(decrypted_data)
+                // Invalid padding is an error, not an empty name, so get_folders skips the
+                // folder as the Python and Java SDKs do. The message must not carry the pad byte.
+                let name_bytes = if folder.use_gcm {
+                    decrypted_data
                 } else {
-                    match unpad_data(decrypted_data.as_slice()) {
-                        Ok(bytes) => Some(bytes),
-                        Err(_) => {
-                            error!("Folder {}: cannot read the folder name", folder.folder_uid);
-                            None
-                        }
-                    }
+                    unpad_data(decrypted_data.as_slice()).map_err(|_| {
+                        KSMRError::CryptoError(format!(
+                            "Folder {}: cannot read the folder name",
+                            folder.folder_uid
+                        ))
+                    })?
                 };
-                if let Some(name_bytes) = name_bytes {
-                    if let Ok(folder_name) = serde_json::from_slice::<FolderName>(&name_bytes) {
-                        folder.name = folder_name.name;
-                    } else {
-                        error!("Folder {}: cannot parse the folder name", folder.folder_uid);
-                    }
+                if let Ok(folder_name) = serde_json::from_slice::<FolderName>(&name_bytes) {
+                    folder.name = folder_name.name;
+                } else {
+                    error!("Folder {}: cannot parse the folder name", folder.folder_uid);
                 }
             }
         }
