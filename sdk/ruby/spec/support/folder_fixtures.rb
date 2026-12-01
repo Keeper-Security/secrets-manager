@@ -9,7 +9,8 @@ require 'base64'
 # 60 bytes for AES-GCM. Subfolder data uses the same cipher as its key wrap.
 module FolderFixtures
   # folders: array of { uid:, parent: (nil for a root), name:, cipher: :cbc or :gcm (subfolders only),
-  #                     data: (optional hash that replaces the default { 'name' => name }) }
+  #                     data: (optional hash that replaces the default { 'name' => name }),
+  #                     omit_data: true leaves the data field out of the response }
   # Returns { json: <response body>, keys: { uid => raw folder key } }.
   def build_folders_response(app_key:, folders:)
     crypto = KeeperSecretsManager::Crypto
@@ -35,8 +36,8 @@ module FolderFixtures
         end
       end
 
-      entry = { 'folderUid' => f[:uid], 'folderKey' => Base64.strict_encode64(wrapped),
-                'data' => Base64.strict_encode64(data), 'records' => [] }
+      entry = { 'folderUid' => f[:uid], 'folderKey' => Base64.strict_encode64(wrapped), 'records' => [] }
+      entry['data'] = Base64.strict_encode64(data) unless f[:omit_data]
       entry['parent'] = f[:parent] if f[:parent]
       encrypted << entry
     end
