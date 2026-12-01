@@ -2,6 +2,9 @@
 
 ## [18.0.0]
 
+### Security
+- **KSM-1279**: A `proxy_url` that contains a user name and password no longer appears in `ArgumentError` messages or in the DEBUG log. The validation errors now describe the expected form, and the DEBUG line logs the scheme, host and port only.
+
 ## [17.2.1]
 
 ### Security
