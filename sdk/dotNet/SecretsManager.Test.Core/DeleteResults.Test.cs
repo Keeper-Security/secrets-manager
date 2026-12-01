@@ -12,18 +12,31 @@ namespace SecretsManager.Test
     {
         private const string FakeToken = "YyIhK5wXFHj36wGBAOmBsxI3v5rIruINrC8KXjyM58c";
 
-        private static SecretsManagerOptions OptionsReturning(object body)
+        // DeleteFolder reads get_folders first, so a folder test passes the listing that request returns.
+        private static SecretsManagerOptions OptionsReturning(object body, object getFoldersListing = null)
         {
             SecretsManagerClient.TransmissionKeyStub = null;
             var storage = new InMemoryStorage();
             SecretsManagerClient.InitializeStorage(storage, FakeToken, "fake.keepersecurity.com");
             storage.SaveBytes("appKey", new byte[32]);
             QueryFunction query = (url, tk, payload, proxy) =>
-                Task.FromResult(new KeeperHttpResponse(CryptoUtils.Encrypt(JsonUtils.SerializeJson(body), tk.Key), false, 200));
+            {
+                var reply = getFoldersListing != null && url.EndsWith("/get_folders") ? getFoldersListing : body;
+                return Task.FromResult(new KeeperHttpResponse(CryptoUtils.Encrypt(JsonUtils.SerializeJson(reply), tk.Key), false, 200));
+            };
             return new SecretsManagerOptions(storage, query);
         }
 
         // Runs the call with stderr captured and returns what it wrote.
+        private static readonly object TwoSubfolders = new
+        {
+            folders = new[]
+            {
+                new { folderUid = "fldA", parent = "sharedFolderUid000000" },
+                new { folderUid = "fldB", parent = "sharedFolderUid000000" },
+            }
+        };
+
         private static string CaptureStderr(Action call)
         {
             var original = Console.Error;
@@ -104,7 +117,7 @@ namespace SecretsManager.Test
                     new { folderUid = "fldB", responseCode = "access_denied", errorMessage = "not allowed" },
                     new { folderUid = "fldA", responseCode = "ok", errorMessage = (string)null },
                 }
-            });
+            }, TwoSubfolders);
             DeleteFolderResult[] result = null;
 
             var stderr = CaptureStderr(() =>
@@ -122,7 +135,7 @@ namespace SecretsManager.Test
             var options = OptionsReturning(new
             {
                 folders = new[] { new { folderUid = "fldA", responseCode = "ok", errorMessage = (string)null } }
-            });
+            }, TwoSubfolders);
             DeleteFolderResult[] result = null;
 
             var stderr = CaptureStderr(() =>

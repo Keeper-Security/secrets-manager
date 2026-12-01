@@ -1032,16 +1032,69 @@ namespace SecretsManager
                 .ToArray();
         }
 
+        // The SDK deletes only a subfolder of a shared folder. It reads get_folders first and sends only the UIDs
+        // that this response lists with a parent. For any other UID it sends nothing and gives the result that
+        // the server gives for a shared folder or for an unknown folder. An NSF (Keeper Drive) folder is not in
+        // get_folders, so it gets doesnt_exist: a server delete would move the folder and its subtree to the
+        // trash for every member, and KSM has no restore. The parent comes from the raw response, so a
+        // subfolder that the SDK cannot decrypt can still be deleted.
         public static async Task<DeleteFolderResult[]> DeleteFolder(SecretsManagerOptions options, string[] folderUids, bool forceDeletion = false)
+        {
+            if (folderUids == null || folderUids.Length == 0)
+            {
+                return await PostDeleteFolder(options, folderUids, forceDeletion, log: true);
+            }
+
+            var (listing, _) = await FetchFoldersResponse(options);
+            var parents = new Dictionary<string, string>();
+            foreach (var f in listing.folders ?? Array.Empty<SecretsManagerResponseFolder>())
+            {
+                parents[f.folderUid] = f.parent;
+            }
+
+            var allowed = folderUids.Where(x => parents.TryGetValue(x, out var parent) && !string.IsNullOrEmpty(parent)).ToArray();
+            if (allowed.Length == folderUids.Length)
+            {
+                return await PostDeleteFolder(options, folderUids, forceDeletion, log: true);
+            }
+
+            var local = new Dictionary<string, DeleteFolderResult>();
+            foreach (var uid in folderUids.Except(allowed))
+            {
+                local[uid] = parents.ContainsKey(uid)
+                    ? new DeleteFolderResult(uid, "access_denied", $"Folder [{uid}] is a shared folder and cannot be deleted")
+                    : new DeleteFolderResult(uid, "doesnt_exist", $"Folder [{uid}] is either not associated with this device, has already been deleted, or doesn't exist");
+            }
+
+            var server = allowed.Length > 0
+                ? await PostDeleteFolder(options, allowed, forceDeletion, log: false)
+                : Array.Empty<DeleteFolderResult>();
+            var serverByUid = server.GroupBy(x => x.FolderUid).ToDictionary(g => g.Key, g => g.First());
+            var results = folderUids.Distinct()
+                .Select(uid => local.TryGetValue(uid, out var item) ? item : serverByUid.GetValueOrDefault(uid))
+                .Where(item => item != null)
+                .ToList();
+            results.AddRange(server.Where(x => !results.Contains(x)));
+            foreach (var r in results.Where(r => r.ResponseCode != "ok"))
+            {
+                Console.Error.WriteLine($"Failed to delete folder {r.FolderUid}: {r.ResponseCode} {r.ErrorMessage}");
+            }
+            return results.ToArray();
+        }
+
+        private static async Task<DeleteFolderResult[]> PostDeleteFolder(SecretsManagerOptions options, string[] folderUids, bool forceDeletion, bool log)
         {
             var payload = PrepareDeleteFolderPayload(options.Storage, folderUids, forceDeletion);
             var responseData = await PostQuery(options, "delete_folder", payload);
             var response = JsonUtils.ParseJson<DeleteFolderResponseBody>(responseData);
             var folders = response?.folders ?? Array.Empty<DeleteFolderResponseRecord>();
-            foreach (var f in folders)
+            if (log)
             {
-                if (f.responseCode != "ok")
-                    Console.Error.WriteLine($"Failed to delete folder {f.folderUid}: {f.responseCode} {f.errorMessage}");
+                foreach (var f in folders)
+                {
+                    if (f.responseCode != "ok")
+                        Console.Error.WriteLine($"Failed to delete folder {f.folderUid}: {f.responseCode} {f.errorMessage}");
+                }
             }
             return folders
                 .OrderBy(f => RequestIndex(folderUids, f.folderUid))
@@ -1406,6 +1459,12 @@ namespace SecretsManager
 
         private static async Task<KeeperFolder[]> FetchAndDecryptFolders(SecretsManagerOptions options)
         {
+            var (response, appKey) = await FetchFoldersResponse(options);
+            return DecryptFolders(response, appKey);
+        }
+
+        private static async Task<(SecretsManagerResponse Response, byte[] AppKey)> FetchFoldersResponse(SecretsManagerOptions options)
+        {
             var storage = options.Storage;
             var payload = PrepareGetPayload(storage, null);
             var responseData = await PostQuery(options, "get_folders", payload);
@@ -1435,6 +1494,11 @@ namespace SecretsManager
                 }
             }
 
+            return (response, appKey);
+        }
+
+        private static KeeperFolder[] DecryptFolders(SecretsManagerResponse response, byte[] appKey)
+        {
             if (response.folders == null)
             {
                 return new KeeperFolder[] {};
