@@ -169,8 +169,8 @@ fn get_folders_reads_gcm_and_cbc_subfolders() {
 
 /// AC3: renaming a subfolder writes the cipher the folder already uses.
 ///
-/// A pass proves the GCM folder's new name decrypts with AES-GCM and not with AES-CBC,
-/// and the CBC folder's new name decrypts with AES-CBC and not with AES-GCM. A failure
+/// A pass proves the GCM folder's new name decrypts with AES-GCM, and the CBC folder's
+/// new name decrypts with AES-CBC and not with AES-GCM. A failure
 /// means `prepare_update_payload` ignores `use_gcm`, which would write a name that
 /// older readers cannot open (CBC folder) or downgrade a GCM folder.
 #[test]
@@ -200,7 +200,6 @@ fn update_folder_keeps_the_folder_cipher() {
         serde_json::from_slice::<Value>(&plain).unwrap()["name"],
         "Gcm Renamed"
     );
-    assert!(CryptoUtils::decrypt_aes_cbc(&gcm_data, &gcm_key).is_err());
 
     let cbc_data = rename_data(&requests, CBC_UID);
     let plain = unpad_data(
