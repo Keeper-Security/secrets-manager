@@ -2253,16 +2253,26 @@ impl PamRemoteBrowserSettings {
 }
 
 #[derive(Serialize, Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
 pub struct PamSettingsPortForward {
     #[serde(default = "default_boolean")]
     pub reuse_port: bool,
     #[serde(default = "default_empty_string")]
     pub port: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_specified_local_port: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_port: Option<String>,
 }
 
 impl PamSettingsPortForward {
     pub fn new(port: String, reuse_port: bool) -> Self {
-        PamSettingsPortForward { reuse_port, port }
+        PamSettingsPortForward {
+            reuse_port,
+            port,
+            use_specified_local_port: None,
+            local_port: None,
+        }
     }
 
     pub fn new_pam_settings_port_forward(port: String) -> Self {
@@ -2270,26 +2280,182 @@ impl PamSettingsPortForward {
     }
 }
 
+#[derive(Serialize, Deserialize, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SftpConnection {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_sftp: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sftp_root_directory: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sftp_resource_uid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sftp_user_uid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sftp_directory: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sftp_server_alive_interval: Option<i32>,
+}
+
 #[derive(Serialize, Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
 pub struct PamSettingsConnection {
-    #[serde(default = "default_empty_option_string")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol: Option<String>,
-    #[serde(default = "default_empty_vector")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub user_records: Vec<String>,
-    #[serde(default = "default_empty_option_string")]
-    pub security: Option<String>,
-    #[serde(default = "default_boolean")]
-    pub ignore_cert: bool,
-    #[serde(default = "default_empty_option_string")]
-    pub resize_method: Option<String>,
-    #[serde(default = "default_empty_option_string")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_supply_user: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_supply_host: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording_include_keys: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color_scheme: Option<String>,
-    #[serde(
-        rename = "dbConnectionMethod",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resize_method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security: Option<String>,
+    #[serde(default)]
+    pub ignore_cert: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disable_copy: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disable_paste: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub db_connection_method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disable_csv_export: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disable_csv_import: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_size: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scrollback: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backspace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clipboard_encoding: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locale: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_alive_interval: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dest_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dest_port: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_audio: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_servername: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swap_red_blue: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub force_lossless: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disable_auth: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_balance_info: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preconnection_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preconnection_blob: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disable_audio: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_wallpaper: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_full_window_drag: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sftp: Option<SftpConnection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_program: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normalize_clipboard: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_layout: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_touch: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub console: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dpi: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_depth: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub console_audio: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_audio_input: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_printing: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_theming: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_font_smoothing: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_desktop_composition: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_menu_animations: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disable_bitmap_caching: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disable_offscreen_caching: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disable_glyph_caching: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_app: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_app_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_app_args: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redirected_printer_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username_regex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_regex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_success_regex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_failure_regex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_cert: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pod: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_cert: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_key: Option<String>,
+    #[serde(rename = "useSSL", default, skip_serializing_if = "Option::is_none")]
+    pub use_ssl: Option<bool>,
 }
 
 impl PamSettingsConnection {
@@ -2308,15 +2474,91 @@ impl PamSettingsConnection {
             ignore_cert,
             resize_method,
             color_scheme,
+            port: None,
+            allow_supply_user: None,
+            allow_supply_host: None,
+            recording_include_keys: None,
+            disable_copy: None,
+            disable_paste: None,
+            database: None,
             db_connection_method: None,
+            disable_csv_export: None,
+            disable_csv_import: None,
+            host_key: None,
+            command: None,
+            font_size: None,
+            font_name: None,
+            scrollback: None,
+            backspace: None,
+            terminal_type: None,
+            clipboard_encoding: None,
+            locale: None,
+            timezone: None,
+            server_alive_interval: None,
+            dest_host: None,
+            dest_port: None,
+            enable_audio: None,
+            audio_servername: None,
+            swap_red_blue: None,
+            cursor: None,
+            force_lossless: None,
+            disable_auth: None,
+            load_balance_info: None,
+            preconnection_id: None,
+            preconnection_blob: None,
+            disable_audio: None,
+            enable_wallpaper: None,
+            enable_full_window_drag: None,
+            sftp: None,
+            initial_program: None,
+            normalize_clipboard: None,
+            client_name: None,
+            server_layout: None,
+            enable_touch: None,
+            console: None,
+            width: None,
+            height: None,
+            dpi: None,
+            color_depth: None,
+            read_only: None,
+            console_audio: None,
+            enable_audio_input: None,
+            enable_printing: None,
+            enable_theming: None,
+            enable_font_smoothing: None,
+            enable_desktop_composition: None,
+            enable_menu_animations: None,
+            disable_bitmap_caching: None,
+            disable_offscreen_caching: None,
+            disable_glyph_caching: None,
+            remote_app: None,
+            remote_app_dir: None,
+            remote_app_args: None,
+            redirected_printer_name: None,
+            username_regex: None,
+            password_regex: None,
+            login_success_regex: None,
+            login_failure_regex: None,
+            ca_cert: None,
+            namespace: None,
+            pod: None,
+            container: None,
+            client_cert: None,
+            client_key: None,
+            use_ssl: None,
         }
     }
 }
 
 #[derive(Serialize, Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
 pub struct PamSetting {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub port_forward: Vec<PamSettingsPortForward>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub connection: Vec<PamSettingsConnection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_supply_host: Option<bool>,
 }
 
 impl PamSetting {
@@ -2327,6 +2569,7 @@ impl PamSetting {
         PamSetting {
             port_forward,
             connection,
+            allow_supply_host: None,
         }
     }
 }
