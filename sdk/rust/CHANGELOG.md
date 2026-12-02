@@ -6,8 +6,8 @@ All notable changes to this project will be documented in this file.
 
 ### Security
 
-- Updated the locked `quinn-udp` dependency from 0.5.14 to 0.5.16, which resolves [RUSTSEC-2026-0538](https://rustsec.org/advisories/RUSTSEC-2026-0538.html). The advisory reports that the receive loop can spin after a truncated datagram. Projects with an existing `Cargo.lock` must run `cargo update -p quinn-udp` to pick up this version.
-- Updated the locked `url` dependency from 2.5.8 to 2.5.9 and `form_urlencoded` from 1.2.2 to 1.2.3, which resolves [RUSTSEC-2026-0592](https://rustsec.org/advisories/RUSTSEC-2026-0592.html). The advisory reports a stack overflow in `Url::origin()` on nested `blob:` URLs. Projects with an existing `Cargo.lock` must run `cargo update -p url` to pick up this version.
+- Updated `quinn-udp`, `form_urlencoded`, `pin-project-lite`, and `rustix` in `Cargo.lock`.
+- **KSM-1962**: Set minimum versions for `url`, `tokio`, and the native TLS and HTTP/2 dependencies. Follow the [resolver instructions](README.md#installation) before you run `cargo update` in an existing application. The minimum Rust version stays 1.87.
 
 ### Fixed
 
