@@ -1217,7 +1217,10 @@ const fetchAndDecryptSecrets = async (options: SecretManagerOptions, queryOption
         for (const folder of response.folders) {
             try {
                 if (!folder.folderKey) continue
-                await platform.unwrap(platform.base64ToBytes(folder.folderKey), folder.folderUid, KEY_APP_KEY, storage, true)
+                // Keep an AES-CBC copy of a classic folder key too. createFolder wraps a new subfolder
+                // key with it, and the browser platform keeps that copy apart from the AES-GCM key.
+                // An NSF folder (it has data) uses only AES-GCM, so its key gets no AES-CBC copy.
+                await platform.unwrap(platform.base64ToBytes(folder.folderKey), folder.folderUid, KEY_APP_KEY, storage, true, !folder.data)
                 folderKeyIds.add(folder.folderUid)
             } catch (e: Error | any) {
                 // ignored here; the folders loop below re-attempts the same unwrap and logs the failure
@@ -1254,7 +1257,8 @@ const fetchAndDecryptSecrets = async (options: SecretManagerOptions, queryOption
         for (const folder of response.folders) {
             try {
                 if (!folder.folderKey) throw new Error(`Folder key missing for UID ${folder.folderUid}; reinitialize with a fresh One-Time Token`)
-                await platform.unwrap(platform.base64ToBytes(folder.folderKey), folder.folderUid, KEY_APP_KEY, storage, true)
+                // The same AES-CBC copy rule as in the first folders loop above.
+                await platform.unwrap(platform.base64ToBytes(folder.folderKey), folder.folderUid, KEY_APP_KEY, storage, true, !folder.data)
                 const isDrive = !!folder.data
                 if (isDrive) {
                     driveFolders.push({
@@ -2036,9 +2040,9 @@ export const updateFolder = async (options: SecretManagerOptions, folderUid: str
     try {
         payload = await preparePayload(folder)
     } catch (e) {
-        // A supplied list does not hold the folder key. getSecrets clears the key cache, and on the
-        // browser platform it keeps no CBC copy of a top-level folder key. So if the key is missing
-        // and this call did not read the folders yet, read them once and use that entry.
+        // A supplied list holds no folder keys. getSecrets clears the key cache and loads no
+        // subfolder key. So if the key is missing and this call did not read the folders yet, read
+        // them once and use that entry.
         if (foldersRead || !(e instanceof KeeperCryptoError && e.failure === 'missing-key')) {
             throw e
         }

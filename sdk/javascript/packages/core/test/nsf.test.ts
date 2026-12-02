@@ -8,7 +8,7 @@ import {tmpdir} from 'os'
 import {join} from 'path'
 import {
     createFolder, createSecret, createSecret2, deleteFolder, getFolders, getSecrets, initialize, initializeStorage,
-    KeeperError, KeeperFolder, SecretManagerOptions, updateFolder, updateSecret
+    KeeperCryptoError, KeeperError, KeeperFolder, SecretManagerOptions, updateFolder, updateSecret
 } from '../src/keeper'
 import {connectPlatform, inMemoryStorage, KeeperHttpResponse, KeyValueStorage, Platform, platform} from '../src/platform'
 import {nodePlatform} from '../src/node/nodePlatform'
@@ -348,6 +348,23 @@ describe.each(platforms)('NSF (%s platform)', (_name, plat) => {
         expect(error).toBeInstanceOf(KeeperError)
         expect(error.message).toBe(CREATE_REFUSED)
         expect(calls).toEqual([])
+    })
+
+    // createFolder needs the AES-CBC copy of a classic folder key. An NSF folder uses only AES-GCM, so
+    // on the browser platform its key gets no AES-CBC copy. The Node platform keeps one key for both.
+    test('getSecrets keeps an AES-CBC copy of a classic folder key, but not of an NSF folder key', async () => {
+        const {storage, queryFunction} = await buildFixture({classicDataNull: true})
+        await getSecrets({storage, queryFunction})
+        const data = new Uint8Array(32).fill(9)
+
+        expect((await platform.encrypt(data, SHARED_UID, undefined, true)).length).toBeGreaterThan(0)
+        const nsfResult = await platform.encrypt(data, NSF_UID, undefined, true).catch(e => e)
+        if (plat === browserPlatform) {
+            expect(nsfResult).toBeInstanceOf(KeeperCryptoError)
+            expect(nsfResult.failure).toBe('missing-key')
+        } else {
+            expect(nsfResult.length).toBeGreaterThan(0)
+        }
     })
 
     test('updateFolder on an NSF folder throws and sends no request', async () => {
