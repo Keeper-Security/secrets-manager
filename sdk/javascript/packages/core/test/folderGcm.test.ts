@@ -406,6 +406,60 @@ describe.each(platforms)('createFolder (%s platform)', (_name, plat) => {
         const folderData = await platform.decryptWithKey(webSafe64ToBytes(body.data), newFolderKey, true)
         expect(JSON.parse(platform.bytesToString(folderData))).toEqual({name: 'New Folder'})
     })
+
+    // The same AES-CBC checks when the shared folder key comes from getSecrets only, with no
+    // getFolders call after it. The browser platform keeps an AES-CBC copy of that key apart from
+    // the AES-GCM key, so getSecrets must keep that copy too.
+    const expectClassicCreate = async (body: any, name: string): Promise<void> => {
+        const wrappedKey = webSafe64ToBytes(body.sharedFolderKey)
+        expect(wrappedKey.length).toBe(64)
+        const newFolderKey = await platform.decryptWithKey(wrappedKey, sharedFolderKey, true)
+        const folderData = await platform.decryptWithKey(webSafe64ToBytes(body.data), newFolderKey, true)
+        expect(JSON.parse(platform.bytesToString(folderData))).toEqual({name})
+    }
+
+    test.each([
+        ['after getSecrets only', true, ['create_folder']],
+        ['with an empty key cache', false, ['get_secret', 'create_folder']]
+    ])('createFolder in a classic shared folder %s keeps AES-CBC for the key wrap and the data', async (_label, readSecretsFirst, expectedCalls) => {
+        const {storage, queryFunction, posted, calls} = await buildFixture()
+        const options: SecretManagerOptions = {storage, queryFunction}
+        if (readSecretsFirst) {
+            await getSecrets(options)
+        } else {
+            platform.cleanKeyCache() // createFolder then runs its getSecrets warm-up
+        }
+        calls.length = 0
+
+        await createFolder(options, {folderUid: SHARED_UID}, 'New Folder')
+
+        expect(calls).toEqual(expectedCalls)
+        await expectClassicCreate(posted.find(p => p.path === 'create_folder')!.body, 'New Folder')
+    })
+
+    test('createFolder in a classic shared folder after getFolders, then getSecrets, keeps AES-CBC for the key wrap', async () => {
+        const {storage, queryFunction, posted} = await buildFixture()
+        const options: SecretManagerOptions = {storage, queryFunction}
+        await getFolders(options)
+        await getSecrets(options) // clears the key cache, so the copy from getFolders is gone
+
+        await createFolder(options, {folderUid: SHARED_UID}, 'New Folder')
+
+        await expectClassicCreate(posted.find(p => p.path === 'create_folder')!.body, 'New Folder')
+    })
+
+    test('createFolder in a GCM subfolder after getSecrets only: the shared folder key wraps the new key in AES-CBC', async () => {
+        const {storage, queryFunction, posted} = await buildFixture()
+        const options: SecretManagerOptions = {storage, queryFunction}
+        await getSecrets(options)
+
+        await createFolder(options, {folderUid: SHARED_UID, subFolderUid: NESTED_GCM_UID}, 'New Folder')
+
+        const body = posted.find(p => p.path === 'create_folder')!.body
+        expect(body.sharedFolderUid).toBe(SHARED_UID)
+        expect(body.parentUid).toBe(NESTED_GCM_UID)
+        await expectClassicCreate(body, 'New Folder')
+    })
 })
 
 // The renamed folders are children of the shared root: a classic shared root does not support

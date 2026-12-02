@@ -111,7 +111,9 @@ class FakeServer {
 
     private async reply(path: string): Promise<any> {
         if (path === 'get_secret') {
-            return {folders: [{...await this.wire(this.sharedUid, this.folders.get(this.sharedUid)!), records: this.sharedRecords}], records: [], expiresOn: 0, warnings: []}
+            // In get_secret, the server sends data (the name) only for an NSF folder. A classic entry
+            // has data: null.
+            return {folders: [{...await this.wire(this.sharedUid, this.folders.get(this.sharedUid)!), data: null, records: this.sharedRecords}], records: [], expiresOn: 0, warnings: []}
         }
         const folders: any[] = []
         for (const [uid, state] of this.folders) {
@@ -483,7 +485,7 @@ describe.each(platforms)('updateFolder keeps the folder data (%s platform)', (_n
     })
 })
 
-describe.each(platforms)('updateFolder with an empty and a populated key cache (%s platform)', (platformName, plat) => {
+describe.each(platforms)('updateFolder with an empty and a populated key cache (%s platform)', (_name, plat) => {
     beforeEach(() => {
         connectPlatform(plat)
     })
@@ -579,12 +581,12 @@ describe.each(platforms)('updateFolder with an empty and a populated key cache (
         await expectRenamed(server)
     })
 
-    // getSecrets clears the key cache and does not give a subfolder key. On the browser platform it
-    // also keeps no CBC copy of a top-level folder key. So a root rename needs the read only there.
+    // getSecrets clears the key cache and does not give a subfolder key, so a subfolder rename needs
+    // one read. getSecrets keeps both copies of a classic root folder key, so a root rename needs none.
     test.each([
-        ['a nested GCM subfolder', NESTED_GCM_UID, nestedGcmKey, true, ['get_folders', 'update_folder'], ['get_folders', 'update_folder']],
-        ['a root folder', SHARED_UID, sharedKey, false, ['update_folder'], ['get_folders', 'update_folder']]
-    ])('getSecrets after getFolders, %s in a supplied complete list: a missing key costs one read', async (_label, uid, key, gcm, nodeCalls, browserCalls) => {
+        ['a nested GCM subfolder', NESTED_GCM_UID, nestedGcmKey, true, ['get_folders', 'update_folder']],
+        ['a root folder', SHARED_UID, sharedKey, false, ['update_folder']]
+    ])('getSecrets after getFolders, %s in a supplied complete list: only a missing key costs a read', async (_label, uid, key, gcm, calls) => {
         const server = buildServer()
         server.folders.get(SHARED_UID)!.json = FOLDER_JSON
         const options = await server.options()
@@ -594,7 +596,7 @@ describe.each(platforms)('updateFolder with an empty and a populated key cache (
 
         await updateFolder(options, uid, 'New Name', folders)
 
-        expect(server.calls).toEqual(platformName === 'browser' ? browserCalls : nodeCalls)
+        expect(server.calls).toEqual(calls)
         expect(server.updates.length).toBe(1)
         expect(await tryDecryptJson(server.updates[0].data, key, !gcm)).toEqual(renamed(FOLDER_JSON, 'New Name'))
     })
@@ -620,7 +622,7 @@ describe.each(platforms)('updateFolder with an empty and a populated key cache (
     })
 
     // A saved list in a new process: the key cache is empty, so updateFolder runs the getSecrets warm-up.
-    test('empty cache, a root folder in a supplied complete list: the warm-up, and one read on the browser platform', async () => {
+    test('empty cache, a root folder in a supplied complete list: the warm-up, then the rename', async () => {
         const server = buildServer()
         server.folders.get(SHARED_UID)!.json = FOLDER_JSON
         const options = await server.options()
@@ -630,7 +632,7 @@ describe.each(platforms)('updateFolder with an empty and a populated key cache (
 
         await updateFolder(options, SHARED_UID, 'New Name', folders)
 
-        expect(server.calls).toEqual(platformName === 'browser' ? ['get_secret', 'get_folders', 'update_folder'] : ['get_secret', 'update_folder'])
+        expect(server.calls).toEqual(['get_secret', 'update_folder'])
         expect(await tryDecryptJson(server.updates[0].data, sharedKey, true)).toEqual(renamed(FOLDER_JSON, 'New Name'))
     })
 
