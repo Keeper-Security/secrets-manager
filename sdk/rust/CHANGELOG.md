@@ -7,7 +7,7 @@ All notable changes to this project will be documented in this file.
 ### Security
 
 - Updated `quinn-udp`, `form_urlencoded`, `pin-project-lite`, and `rustix` in `Cargo.lock`.
-- **KSM-1962**: Set minimum versions for `url`, `tokio`, and the native TLS and HTTP/2 dependencies. Follow the [resolver instructions](README.md#installation) before you run `cargo update` in an existing application. The minimum Rust version stays 1.87.
+- **KSM-1962**: Set minimum versions for `url`, `tokio`, `rustls`, `rustls-webpki`, and `h2`. Follow the [resolver instructions](README.md#installation) before you run `cargo update` in an existing application. The minimum Rust version stays 1.87.
 
 ### Fixed
 
