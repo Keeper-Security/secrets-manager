@@ -802,19 +802,17 @@ mod feature_validation_tests {
     }
 
     /// KSM-1784: a root folder whose data fails the CBC padding check must not panic
-    /// get_folders(). The folder comes back with an empty name and the other folders
-    /// are unaffected.
+    /// get_folders(). The folder is skipped and the other folders are unaffected.
     ///
-    /// Three root folders, each with its own folder key wrapped by the app key:
+    /// Two root folders, each with its own folder key wrapped by the app key:
     ///   - "good-uid": valid AES-CBC data, name "Good Folder".
     ///   - "pad-uid": AES-CBC data that decrypts to one block whose last byte is
     ///     0x20, larger than the data length (AC1 and AC3).
-    ///   - "gcm-uid": AES-GCM data on the root CBC path (AC4). The test searches for a
-    ///     value whose CBC read ends in an invalid pad byte, because GCM output read as
-    ///     CBC gives pseudo-random bytes.
     ///
     /// A pass proves a padding failure is contained to the one folder. A failure with a
     /// panic means `unpad_data` or the folder name read still unwraps an invalid pad.
+    /// AES-GCM data on a root is out of scope here: how a root reads depends on the
+    /// AES-GCM root support, which has its own tests.
     #[test]
     fn test_get_folders_root_folder_with_invalid_padding_does_not_panic() {
         use keeper_secrets_manager_core::utils::bytes_to_base64;
@@ -849,21 +847,10 @@ mod feature_validation_tests {
         bad_plain[15] = 0x20;
         let pad_data = cbc_data_decrypting_to(&pad_key, &bad_plain);
 
-        let gcm_key = CryptoUtils::generate_encryption_key_bytes();
-        let gcm_data = (0..500)
-            .map(|_| CryptoUtils::encrypt_aes_gcm(&[1u8; 20], &gcm_key, None).unwrap())
-            .find(|blob| {
-                let read = CryptoUtils::decrypt_aes_cbc(blob, &gcm_key).unwrap();
-                let last = *read.last().unwrap();
-                last == 0 || last > 16
-            })
-            .expect("no GCM value with an invalid CBC pad byte in 500 tries");
-
         let response = json!({
             "folders": [
                 { "folderUid": "good-uid", "folderKey": wrap(&good_key), "data": bytes_to_base64(&good_data) },
-                { "folderUid": "pad-uid", "folderKey": wrap(&pad_key), "data": bytes_to_base64(&pad_data) },
-                { "folderUid": "gcm-uid", "folderKey": wrap(&gcm_key), "data": bytes_to_base64(&gcm_data) }
+                { "folderUid": "pad-uid", "folderKey": wrap(&pad_key), "data": bytes_to_base64(&pad_data) }
             ],
             "records": [],
             "expiresOn": 0,
