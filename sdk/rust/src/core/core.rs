@@ -2278,6 +2278,7 @@ impl SecretsManager {
         folder_name: String,
         folder_key: Vec<u8>,
         use_gcm: bool,
+        folder_data: HashMap<String, Value>,
     ) -> Result<UpdateFolderPayload, KSMRError> {
         let client_version = KEEPER_SECRETS_MANAGER_SDK_CLIENT_ID.to_string();
         let client_id = match self.config.get(ConfigKeys::KeyClientId)? {
@@ -2285,7 +2286,9 @@ impl SecretsManager {
             None => Err(KSMRError::StorageError("Client ID not found".to_string()))?,
         };
 
-        let mut keeper_folder: HashMap<_, _> = HashMap::new();
+        // The server replaces the whole encrypted blob, so the other fields must travel
+        // with the new name. Do not build this from `name` alone.
+        let mut keeper_folder = folder_data;
         keeper_folder.insert("name".to_string(), Value::String(folder_name));
         let folder_data_json = dict_to_json(&keeper_folder)?;
         let folder_data_bytes = utils::string_to_bytes(&folder_data_json);
@@ -2326,33 +2329,48 @@ impl SecretsManager {
         folders: Vec<KeeperFolder>,
     ) -> Result<String, KSMRError> {
         let folder_uid = folder_uid.as_ref();
-        let folders_copy = match folders.is_empty() {
+        let fetched_here = folders.is_empty();
+        let mut folders_copy = match fetched_here {
             true => self.get_folders()?,
             false => folders,
         };
+        let mut found = folders_copy
+            .iter()
+            .find(|folder| folder.folder_uid == folder_uid)
+            .cloned();
 
-        let mut folder_key = Vec::new();
-        let mut use_gcm = false;
-        for folder in folders_copy {
-            if folder.folder_uid == folder_uid {
-                folder_key = folder.folder_key;
-                use_gcm = folder.use_gcm;
-                break;
-            }
+        // A caller's folder can lack data (built by hand, or from before the field existed).
+        // Read the vault once more before giving up, so a rename never sends a name alone.
+        if !fetched_here && found.as_ref().is_some_and(|folder| folder.data.is_none()) {
+            folders_copy = self.get_folders()?;
+            found = folders_copy
+                .iter()
+                .find(|folder| folder.folder_uid == folder_uid)
+                .cloned();
         }
 
-        if folder_key.is_empty() {
-            return Err(KSMRError::RecordDataError(format!(
-                "unable to update folder-  folder key for {} not found",
-                folder_uid
-            )));
+        let folder = match found {
+            Some(folder) if !folder.folder_key.is_empty() => folder,
+            _ => {
+                return Err(KSMRError::RecordDataError(format!(
+                    "unable to update folder-  folder key for {} not found",
+                    folder_uid
+                )))
+            }
         };
+        let folder_data = folder.data.ok_or_else(|| {
+            KSMRError::RecordDataError(format!(
+                "unable to update folder-  folder data for {} could not be read",
+                folder_uid
+            ))
+        })?;
 
         let update_payload = self.prepare_update_payload(
             folder_uid.to_string(),
             folder_name.clone(),
-            folder_key.clone(),
-            use_gcm,
+            folder.folder_key,
+            folder.use_gcm,
+            folder_data,
         )?;
 
         let _resp = self.post_query("update_folder".to_string(), &update_payload)?;

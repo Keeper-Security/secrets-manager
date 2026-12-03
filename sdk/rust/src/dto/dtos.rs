@@ -1795,6 +1795,7 @@ pub struct KeeperFolder {
     pub parent_uid: String,
     pub name: String,
     pub use_gcm: bool,
+    pub data: Option<HashMap<String, Value>>,
 }
 
 impl KeeperFolder {
@@ -1809,6 +1810,7 @@ impl KeeperFolder {
             parent_uid: String::new(),
             name: String::new(),
             use_gcm,
+            data: None,
         };
 
         if let Some(serde_json::Value::String(val)) = folder_map.get("folderUid") {
@@ -1839,17 +1841,20 @@ impl KeeperFolder {
                 CryptoUtils::decrypt_aes_cbc(&data, &folder.folder_key)
             };
             if let Ok(decrypted_data) = decrypted {
-                #[derive(Deserialize)]
-                struct FolderName {
-                    name: String,
-                }
                 let name_bytes: Vec<u8> = if folder.use_gcm {
                     decrypted_data
                 } else {
                     unpad_data(decrypted_data.as_slice()).unwrap()
                 };
-                if let Ok(folder_name) = serde_json::from_slice::<FolderName>(&name_bytes) {
-                    folder.name = folder_name.name;
+                // Keep the whole object, not only the name: update_folder writes it back
+                // with a new name, and a name-only write erases the color and any other field.
+                if let Ok(folder_data) =
+                    serde_json::from_slice::<HashMap<String, Value>>(&name_bytes)
+                {
+                    if let Some(Value::String(name)) = folder_data.get("name") {
+                        folder.name = name.clone();
+                    }
+                    folder.data = Some(folder_data);
                 } else {
                     error!("Error parsing folder name from decrypted data");
                 }
