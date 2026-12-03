@@ -35,7 +35,7 @@ mod duplicate_uid_deduplication_tests {
         record_dict.insert("password".to_string(), json!("secret123"));
 
         Record {
-            record_key_bytes: vec![1, 2, 3],
+            record_key_bytes: vec![1, 2, 3].into(),
             uid: uid.to_string(),
             title: title.to_string(),
             record_type: "login".to_string(),
@@ -46,7 +46,7 @@ mod duplicate_uid_deduplication_tests {
             revision: Some(1),
             is_editable: true,
             folder_uid: "folder123".to_string(),
-            folder_key_bytes: Some(vec![4, 5, 6]),
+            folder_key_bytes: Some(vec![4, 5, 6].into()),
             inner_folder_uid: None,
             links: vec![],
         }
