@@ -198,7 +198,7 @@ impl PasswordComplexity {
     }
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize)]
 pub struct Password {
     /// ```ignore
     ///     use keeper_secrets_manager_core::dto::field_structs;
@@ -218,6 +218,22 @@ pub struct Password {
     #[serde(default = "default_boolean")]
     privacy_screen: bool,
     complexity: Option<PasswordComplexity>,
+}
+
+// Hand-written allowlist: the password value and the private key must not reach
+// a log line. Do not switch these back to derive(Debug).
+impl std::fmt::Debug for Password {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Password").finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for KeyPair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeyPair")
+            .field("public_key", &self.public_key)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Password {
@@ -1282,7 +1298,7 @@ impl BankAccounts {
     }
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KeyPair {
     public_key: Option<String>,  // Public key
@@ -2515,5 +2531,30 @@ mod tests {
     fn record_field_null_becomes_empty_array() {
         let v = field_value(Value::Null);
         assert_eq!(v, json!([]));
+    }
+}
+
+#[cfg(test)]
+mod debug_redaction_tests {
+    use super::*;
+
+    #[test]
+    fn password_debug_does_not_print_value() {
+        let password: Password =
+            serde_json::from_str(r#"{"field_type":"password","value":["pw-marker-9f3"]}"#).unwrap();
+        for out in [format!("{password:?}"), format!("{password:#?}")] {
+            assert!(!out.contains("pw-marker-9f3"), "leaked: {out}");
+        }
+    }
+
+    #[test]
+    fn key_pair_debug_does_not_print_keys() {
+        let pair = KeyPair::new(
+            Some("public-marker-1a".to_string()),
+            Some("private-marker-2b".to_string()),
+        );
+        for out in [format!("{pair:?}"), format!("{pair:#?}")] {
+            assert!(!out.contains("private-marker-2b"), "leaked: {out}");
+        }
     }
 }

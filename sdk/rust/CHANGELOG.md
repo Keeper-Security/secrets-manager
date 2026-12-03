@@ -8,6 +8,8 @@ All notable changes to this project will be documented in this file.
 
 - Updated `quinn-udp`, `form_urlencoded`, `pin-project-lite`, and `rustix` in `Cargo.lock`.
 - **KSM-1962**: Set minimum versions for `url`, `tokio`, `rustls`, `rustls-webpki`, and `h2`. Follow the [resolver instructions](README.md#installation) before you run `cargo update` in an existing application. The minimum Rust version stays 1.87.
+- **KSM-1966**: `Debug` on `Record`, `KeeperFile`, `KeeperFolder`, `Folder`, `SecretsManagerResponse`, `Context` and `TransmissionKey` no longer prints key bytes, passwords, `raw_json` or record data. `Debug` on `Password` and `KeyPair` no longer prints the password value or the private key. A `{:?}` on these types now shows identifiers only.
+  - **Note**: this is a breaking change. `Record`, `SecretsManagerResponse`, `Context` and `TransmissionKey` no longer implement `Serialize` or `Deserialize`. Serialize `record.record_dict` or `record.raw_json` instead. The key fields `Record::record_key_bytes`, `Record::folder_key_bytes`, `KeeperFolder::folder_key` and `TransmissionKey::key` change type from `Vec<u8>` to the new `SecretBytes`, and `Folder::get_folder_key` returns `SecretBytes`. `SecretBytes` converts from `Vec<u8>` with `.into()` and derefs to `&[u8]`. Call `.to_vec()` when you need a `Vec<u8>`.
 
 ### Fixed
 

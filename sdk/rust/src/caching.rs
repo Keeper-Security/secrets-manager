@@ -199,7 +199,7 @@ fn run_caching_logic(
     match make_http_request(client, url, transmission_key.clone(), encrypted_payload) {
         Ok(response) if response.status_code == 200 => {
             // On success, save to cache (transmission key + encrypted response body)
-            let mut cache_data = transmission_key.key.clone();
+            let mut cache_data = transmission_key.key.to_vec();
             cache_data.extend_from_slice(&response.data);
 
             // Silently fail on cache write errors
