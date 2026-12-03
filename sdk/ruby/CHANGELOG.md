@@ -2,6 +2,9 @@
 
 ## [18.0.0]
 
+### Security
+- **KSM-1964**: `inspect` on `SecretsManager` and on the storage classes no longer prints the application key, the private key or the proxy credentials. `SecretsManager#inspect` now shows the hostname only, and a storage object shows its class name only. Values that reach irb, test failure messages or a log line through `inspect` no longer carry key material.
+
 ## [17.2.1]
 
 ### Security
