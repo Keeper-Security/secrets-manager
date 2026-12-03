@@ -125,7 +125,9 @@ pub fn pad_data(data: &[u8], block_size_var: usize) -> Vec<u8> {
 /// - `Ok(Vec<u8>)` contains the unpadded data if the padding is valid.
 /// - `Err(KSMRError)` provides an error message if the padding is invalid or if the data is empty.
 ///
-/// The padding length must be between 1 and the 16-byte block size and not larger than the data.
+/// The padding length must be at least 1 and not larger than the data. This function does not
+/// limit it to a block size, because `pad_data` accepts any block size. For AES-CBC plaintext,
+/// whose block is 16 bytes, use `unpad_aes_cbc`.
 ///
 /// # Examples
 ///
@@ -146,7 +148,7 @@ pub fn pad_data(data: &[u8], block_size_var: usize) -> Vec<u8> {
 ///
 /// This function will return the following errors:
 /// - `KSMRError::CryptoError("Data is empty")`: If the input data is an empty slice.
-/// - `KSMRError::CryptoError("Invalid padding length: ...")`: If the padding length is out of the valid range.
+/// - `KSMRError::CryptoError("Invalid padding length")`: If the padding length is 0 or larger than the data.
 /// - `KSMRError::CryptoError("Invalid padding bytes")`: If the padding bytes are not consistent.
 pub fn unpad_data(data: &[u8]) -> Result<Vec<u8>, KSMRError> {
     let data_len = data.len();
@@ -159,12 +161,12 @@ pub fn unpad_data(data: &[u8]) -> Result<Vec<u8>, KSMRError> {
     let pad_len = data[data_len - 1] as usize;
 
     // The pad length comes from decrypted bytes, so a wrong key or a cipher mismatch
-    // can make it anything. Check it before slicing; do not slice first.
-    if pad_len == 0 || pad_len > BLOCK_SIZE || pad_len > data_len {
-        return Err(KSMRError::CryptoError(format!(
-            "Invalid padding length: {}",
-            pad_len
-        )));
+    // can make it anything. Check it before slicing; do not slice first. The message is
+    // fixed on purpose: the pad byte is decrypted data and must not reach a log.
+    // Do not add a block-size limit here: pad_data takes any block size, and this check
+    // would reject its valid output. The AES-CBC limit lives in unpad_aes_cbc.
+    if pad_len == 0 || pad_len > data_len {
+        return Err(KSMRError::CryptoError("Invalid padding length".to_string()));
     }
 
     if !data[data_len - pad_len..]
@@ -176,6 +178,15 @@ pub fn unpad_data(data: &[u8]) -> Result<Vec<u8>, KSMRError> {
 
     // Return the unpadded data
     Ok(data[..data_len - pad_len].to_vec())
+}
+
+/// Removes PKCS#7 padding from AES-CBC plaintext, where the pad length cannot exceed the
+/// 16-byte AES block. A larger pad byte means the key or the cipher was wrong.
+pub(crate) fn unpad_aes_cbc(data: &[u8]) -> Result<Vec<u8>, KSMRError> {
+    if data.last().is_some_and(|&b| b as usize > BLOCK_SIZE) {
+        return Err(KSMRError::CryptoError("Invalid padding length".to_string()));
+    }
+    unpad_data(data)
 }
 
 impl CryptoUtils {
@@ -1275,7 +1286,7 @@ impl CryptoUtils {
     /// ```
     ///
     /// In this example, `decrypt_aes_cbc` attempts to decrypt the `encrypted_data` using the provided AES-256 key.
-    /// The decrypted data is returned after removing the padding.
+    /// The decrypted data is returned with its padding still on. Callers remove it with `unpad_data`.
     ///
     /// # Panics
     ///
@@ -1286,7 +1297,7 @@ impl CryptoUtils {
     /// - AES-256 in CBC mode requires the key to be exactly 32 bytes. The IV must be 16 bytes in length.
     /// - The first 16 bytes of the input data are interpreted as the IV, while the rest is treated as the ciphertext.
     /// - CBC mode requires the ciphertext length to be a multiple of the AES block size (16 bytes).
-    /// - The padding is removed from the decrypted data using a custom unpadding function (`unpad_data`), which will return an error if the padding is incorrect.
+    /// - This function does not remove the PKCS#7 padding. The caller must remove it, for example with `unpad_data`, which returns an error if the padding is incorrect.
     pub fn decrypt_aes_cbc(data: &[u8], key: &[u8]) -> Result<Vec<u8>, KSMRError> {
         // Validate key size (32 bytes for AES-256)
         if key.len() != 32 {

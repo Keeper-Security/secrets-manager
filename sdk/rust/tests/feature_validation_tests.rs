@@ -889,6 +889,157 @@ mod feature_validation_tests {
         assert_eq!(folders[0].name, "Good Folder");
     }
 
+    /// Runs get_folders() against a canned response holding the given root folders.
+    fn get_folders_for(
+        app_key: &[u8],
+        folders: serde_json::Value,
+    ) -> Result<Vec<keeper_secrets_manager_core::dto::dtos::KeeperFolder>, KSMRError> {
+        use keeper_secrets_manager_core::utils::bytes_to_base64;
+        let response_bytes = json!({
+            "folders": folders, "records": [], "expiresOn": 0, "warnings": []
+        })
+        .to_string()
+        .into_bytes();
+        let mut storage = create_test_storage().expect("Failed to create storage");
+        storage
+            .set(ConfigKeys::KeyAppKey, bytes_to_base64(app_key))
+            .expect("Failed to set app key");
+        let mut client_options = ClientOptions::new_client_options(storage);
+        client_options.set_custom_post_function(
+            move |_url: String, transmission_key: TransmissionKey, _payload: EncryptedPayload| {
+                let encrypted =
+                    CryptoUtils::encrypt_aes_gcm(&response_bytes, &transmission_key.key, None)?;
+                Ok(KsmHttpResponse {
+                    status_code: 200,
+                    data: encrypted,
+                    http_response: None,
+                })
+            },
+        );
+        SecretsManager::new(client_options)
+            .expect("Failed to create SecretsManager")
+            .get_folders()
+    }
+
+    /// A root folder entry: its key wrapped by the app key, with the given name data.
+    fn root_folder_entry(uid: &str, app_key: &[u8], key: &[u8], data: &[u8]) -> serde_json::Value {
+        use keeper_secrets_manager_core::utils::bytes_to_base64;
+        let wrapped =
+            CryptoUtils::encrypt_aes_gcm(key, app_key, None).expect("Failed to wrap folder key");
+        json!({
+            "folderUid": uid,
+            "folderKey": bytes_to_base64(&wrapped),
+            "data": bytes_to_base64(data)
+        })
+    }
+
+    fn good_root_folder(app_key: &[u8]) -> serde_json::Value {
+        let key = CryptoUtils::generate_encryption_key_bytes();
+        let data = CryptoUtils::encrypt_aes_cbc(
+            &json!({ "name": "Good Folder" }).to_string().into_bytes(),
+            &key,
+            None,
+        )
+        .expect("Failed to encrypt good folder data");
+        root_folder_entry("good-uid", app_key, &key, &data)
+    }
+
+    /// A folder whose name data is too short to hold an IV makes the CBC decrypt fail.
+    /// get_folders() must skip it, as it skips a padding failure, and keep the good folder.
+    /// Before the fix the folder came back with an empty name and nothing in the log.
+    #[test]
+    fn test_get_folders_skips_root_folder_when_name_decrypt_fails() {
+        let app_key = CryptoUtils::generate_encryption_key_bytes();
+        let bad_key = CryptoUtils::generate_encryption_key_bytes();
+        let folders = json!([
+            good_root_folder(&app_key),
+            root_folder_entry("short-uid", &app_key, &bad_key, &[1u8; 8])
+        ]);
+        let result = get_folders_for(&app_key, folders).expect("get_folders() must not fail");
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].folder_uid, "good-uid");
+    }
+
+    /// A folder whose name decrypts with valid padding but is not JSON must be skipped too.
+    /// Before the fix it came back with an empty name and an error line only.
+    #[test]
+    fn test_get_folders_skips_root_folder_when_name_is_not_json() {
+        let app_key = CryptoUtils::generate_encryption_key_bytes();
+        let bad_key = CryptoUtils::generate_encryption_key_bytes();
+        let not_json = CryptoUtils::encrypt_aes_cbc(b"this is not json", &bad_key, None)
+            .expect("Failed to encrypt folder data");
+        let folders = json!([
+            good_root_folder(&app_key),
+            root_folder_entry("notjson-uid", &app_key, &bad_key, &not_json)
+        ]);
+        let result = get_folders_for(&app_key, folders).expect("get_folders() must not fail");
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].folder_uid, "good-uid");
+    }
+
+    /// AES-CBC plaintext whose pad byte is 17 is invalid, because the AES block is 16.
+    /// `unpad_data` accepts it (it takes any block size), so the folder name read must
+    /// apply the 16-byte limit itself. The folder must be skipped.
+    #[test]
+    fn test_get_folders_skips_root_folder_with_pad_byte_above_aes_block_size() {
+        let app_key = CryptoUtils::generate_encryption_key_bytes();
+        let bad_key = CryptoUtils::generate_encryption_key_bytes();
+        // Plaintext: `{"name":"abcd"}` (15 bytes) + 17 x 0x11. Without the 16-byte limit the
+        // name would read as "abcd", so only the limit makes get_folders skip this folder.
+        // Block 2 is D(c2) xor c1, so c1 is chosen to make it 16 x 0x11. Block 1 is
+        // D(c1) xor iv, so iv is chosen to make it `{"name":"abcd"}` + 0x11.
+        let mut want1 = br#"{"name":"abcd"}"#.to_vec();
+        want1.push(0x11);
+        let c2 = [9u8; 16];
+        let decrypt = |iv: &[u8], c1: &[u8]| {
+            let ct = [iv.to_vec(), c1.to_vec(), c2.to_vec()].concat();
+            CryptoUtils::decrypt_aes_cbc(&ct, &bad_key).expect("probe decrypt")
+        };
+        let d_c2 = decrypt(&[0u8; 16], &[0u8; 16])[16..].to_vec();
+        let c1: Vec<u8> = d_c2.iter().map(|b| b ^ 0x11).collect();
+        let d_c1 = decrypt(&[0u8; 16], &c1)[..16].to_vec();
+        let iv: Vec<u8> = d_c1.iter().zip(&want1).map(|(a, b)| a ^ b).collect();
+        let data = [iv, c1, c2.to_vec()].concat();
+        let plain = CryptoUtils::decrypt_aes_cbc(&data, &bad_key).expect("check decrypt");
+        assert_eq!(&plain[..15], br#"{"name":"abcd"}"#);
+        assert!(plain[15..].iter().all(|&b| b == 0x11));
+
+        let folders = json!([
+            good_root_folder(&app_key),
+            root_folder_entry("pad17-uid", &app_key, &bad_key, &data)
+        ]);
+        let result = get_folders_for(&app_key, folders).expect("get_folders() must not fail");
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].folder_uid, "good-uid");
+    }
+
+    /// core.rs already names the folder UID in its skip warning, so the error from
+    /// KeeperFolder::new must not name it again, and must not hold the pad byte.
+    /// Before the fix the text was "Folder <uid>: cannot read the folder name", which
+    /// showed an empty UID when `folderUid` was missing.
+    #[test]
+    fn test_keeper_folder_new_name_error_has_no_uid_and_no_pad_byte() {
+        use keeper_secrets_manager_core::dto::dtos::KeeperFolder;
+        use keeper_secrets_manager_core::utils::bytes_to_base64;
+        let key = CryptoUtils::generate_encryption_key_bytes();
+        let mut bad_plain = [b'a'; 16];
+        bad_plain[15] = 0x20;
+        let c = [7u8; 16];
+        let probe = CryptoUtils::decrypt_aes_cbc(&[vec![0u8; 16], c.to_vec()].concat(), &key)
+            .expect("probe decrypt");
+        let iv: Vec<u8> = probe.iter().zip(bad_plain).map(|(a, b)| a ^ b).collect();
+        let data = [iv, c.to_vec()].concat();
+
+        let mut folder_map = HashMap::new();
+        folder_map.insert("folderUid".to_string(), json!("some-uid"));
+        folder_map.insert("data".to_string(), json!(bytes_to_base64(&data)));
+        let err = KeeperFolder::new(&folder_map, key, false).unwrap_err();
+        assert_eq!(
+            err,
+            KSMRError::CryptoError("cannot read the folder name".to_string())
+        );
+    }
+
     /// create_folder() under a classic shared folder must wrap the new folder key and
     /// encrypt the folder name with AES-CBC, not AES-GCM.
     ///

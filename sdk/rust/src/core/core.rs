@@ -23,7 +23,7 @@ use crate::storage::KeyValueStorage;
 
 use crate::config_keys::ConfigKeys;
 use crate::constants::{get_keeper_public_keys, get_keeper_servers};
-use crate::crypto::{unpad_data, CryptoUtils};
+use crate::crypto::{unpad_aes_cbc, CryptoUtils};
 use crate::utils::{
     self, bytes_to_string, dict_to_json, generate_random_bytes, generate_uid, generate_uid_bytes,
     url_safe_str_to_bytes,
@@ -1734,7 +1734,7 @@ impl SecretsManager {
                 // use_gcm there) - only the key needs fixing up here before we hand it off.
                 _folder_key = match _folder_key.len() {
                     32 => _folder_key,
-                    _ => unpad_data(&_folder_key)?,
+                    _ => unpad_aes_cbc(&_folder_key)?,
                 };
                 let folder_ = KeeperFolder::new(&folder_obj, _folder_key, use_gcm)?;
                 Ok(folder_)

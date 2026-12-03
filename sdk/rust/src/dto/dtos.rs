@@ -25,7 +25,7 @@ use std::{
 };
 
 use crate::{
-    crypto::{unpad_data, CryptoUtils},
+    crypto::{unpad_aes_cbc, CryptoUtils},
     custom_error::KSMRError,
     enums::ValueResult,
     utils::{self, json_to_dict},
@@ -1838,29 +1838,24 @@ impl KeeperFolder {
             } else {
                 CryptoUtils::decrypt_aes_cbc(&data, &folder.folder_key)
             };
-            if let Ok(decrypted_data) = decrypted {
-                #[derive(Deserialize)]
-                struct FolderName {
-                    name: String,
-                }
-                // Invalid padding is an error, not an empty name, so get_folders skips the
-                // folder as the Python and Java SDKs do. The message must not carry the pad byte.
-                let name_bytes = if folder.use_gcm {
-                    decrypted_data
-                } else {
-                    unpad_data(decrypted_data.as_slice()).map_err(|_| {
-                        KSMRError::CryptoError(format!(
-                            "Folder {}: cannot read the folder name",
-                            folder.folder_uid
-                        ))
-                    })?
-                };
-                if let Ok(folder_name) = serde_json::from_slice::<FolderName>(&name_bytes) {
-                    folder.name = folder_name.name;
-                } else {
-                    error!("Folder {}: cannot parse the folder name", folder.folder_uid);
-                }
+            // Any failure to read the name is an error, not an empty name, so get_folders
+            // skips the folder as the Python and Java SDKs do. get_folders logs the folder
+            // UID, so these messages do not repeat it. They also must not carry the
+            // decrypted bytes or the pad byte.
+            let name_error = || KSMRError::CryptoError("cannot read the folder name".to_string());
+            #[derive(Deserialize)]
+            struct FolderName {
+                name: String,
             }
+            let decrypted_data = decrypted.map_err(|_| name_error())?;
+            let name_bytes = if folder.use_gcm {
+                decrypted_data
+            } else {
+                unpad_aes_cbc(decrypted_data.as_slice()).map_err(|_| name_error())?
+            };
+            let folder_name =
+                serde_json::from_slice::<FolderName>(&name_bytes).map_err(|_| name_error())?;
+            folder.name = folder_name.name;
         }
         Ok(folder)
     }

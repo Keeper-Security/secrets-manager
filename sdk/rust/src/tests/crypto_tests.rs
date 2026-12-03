@@ -153,7 +153,10 @@ mod pad_data_tests {
 
 #[cfg(test)]
 mod unpad_data_tests {
-    use crate::{crypto::unpad_data, custom_error::KSMRError};
+    use crate::{
+        crypto::{pad_data, unpad_data},
+        custom_error::KSMRError,
+    };
 
     #[test]
     fn test_unpad_data_valid() {
@@ -218,9 +221,22 @@ mod unpad_data_tests {
     }
 
     #[test]
-    fn test_unpad_data_pad_length_larger_than_block_size_returns_error() {
-        let data = [0x11u8; 32]; // pad 17 fits in the data but exceeds the 16-byte block
-        assert!(matches!(unpad_data(&data), Err(KSMRError::CryptoError(_))));
+    fn test_unpad_data_accepts_pad_data_output_for_block_size_20() {
+        let padded = pad_data(b"abc", 20); // ends with 17 bytes of value 17
+        assert_eq!(unpad_data(&padded).unwrap(), b"abc".to_vec());
+    }
+
+    #[test]
+    fn test_unpad_data_only_padding_returns_empty() {
+        assert_eq!(unpad_data(&[0x10u8; 16]).unwrap(), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn test_unpad_data_length_error_does_not_carry_the_pad_byte() {
+        assert_eq!(
+            unpad_data(b"abc\x08").unwrap_err(),
+            KSMRError::CryptoError("Invalid padding length".to_string())
+        );
     }
 }
 
