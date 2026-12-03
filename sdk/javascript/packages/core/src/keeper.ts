@@ -200,7 +200,7 @@ type CreatePayload = CommonPayload & {
     recordUid: string
     recordKey: string
     folderUid: string
-    folderKey: string
+    folderKey?: string   // absent for an NSF (Keeper Drive) record, whose recordKey is already wrapped with the folder key
     data: string,
     subFolderUid?: string
 }
@@ -315,12 +315,23 @@ export type KeeperRecord = {
     revision: number
     files?: KeeperFile[]
     links?: KeeperRecordLinkRaw[]
+    isDrive?: boolean   // true when the record sits in an NSF (Keeper Drive) folder
 }
 
 export type KeeperFolder = {
     folderUid: string
     parentUid?: string
     name?: string
+    // Which cipher this folder's own key and data use. Not a folder-kind marker: a classic
+    // subfolder written by another SDK's earlier 18.0.0 build is GCM too, so do not read this
+    // as "Keeper Drive folder".
+    // On a top-level folder it names only the data cipher. The app key always wraps that folder
+    // key with GCM.
+    useGcm?: boolean
+    // The complete decrypted folder JSON, for example the name and the color. updateFolder copies
+    // it and changes only the name, so the other fields stay.
+    data?: Record<string, unknown>
+    isDrive?: boolean   // true for an NSF (Keeper Drive) folder; only getFolders(options, true) sets it
 }
 
 export type KeeperFile = {
@@ -650,10 +661,37 @@ const prepareDeleteFolderPayload = async (storage: KeyValueStorage, folderUids: 
     }
 }
 
-const prepareCreatePayload = async (storage: KeyValueStorage, createOptions: CreateOptions, recordData: any): Promise<CreatePayload> => {
+const DRIVE_FOLDER_CREATE_REFUSED = 'Unable to create folder - the SDK cannot create a folder in an NSF (Keeper Drive) folder.'
+const DRIVE_FOLDER_UPDATE_REFUSED = 'Unable to update folder - the SDK cannot update an NSF (Keeper Drive) folder.'
+
+const DRIVE_FOLDER_HINT = 'An NSF (Keeper Drive) folder must be shared directly to the application and hold at least one record.'
+
+// create_secret rejects an NSF record body shorter than 412 encrypted bytes: 384 padded bytes plus
+// the 12-byte nonce and 16-byte tag. Spaces keep the padded JSON parseable.
+const padDriveRecord = (recordBytes: Uint8Array): Uint8Array => {
+    const padded = new Uint8Array(Math.ceil(Math.max(384, recordBytes.length) / 16) * 16).fill(0x20)
+    padded.set(recordBytes)
+    return padded
+}
+
+// driveKeyUid is set for a record created in an NSF folder: the record key is wrapped with that
+// folder's key (AES-GCM) and the owner public key is not used.
+const prepareCreatePayload = async (storage: KeyValueStorage, createOptions: CreateOptions, recordData: any, driveKeyUid?: string): Promise<CreatePayload> => {
     const clientId = await storage.getString(KEY_CLIENT_ID)
     if (!clientId) {
         throw new Error('Client Id is missing from the configuration')
+    }
+    if (driveKeyUid) {
+        const driveRecordKey = platform.getRandomBytes(32)
+        return {
+            clientVersion: 'ms' + packageVersion,
+            clientId: clientId,
+            recordUid: webSafe64FromBytes(getUidBytes()),
+            recordKey: platform.bytesToBase64(await platform.encrypt(driveRecordKey, driveKeyUid)),
+            folderUid: createOptions.folderUid,
+            data: webSafe64FromBytes(await platform.encryptWithKey(padDriveRecord(platform.stringToBytes(JSON.stringify(recordData))), driveRecordKey)),
+            subFolderUid: createOptions.subFolderUid
+        }
     }
     const ownerPublicKey = await storage.getBytes(KEY_OWNER_PUBLIC_KEY)
     if (!ownerPublicKey) {
@@ -687,6 +725,10 @@ const prepareCreateFolderPayload = async (storage: KeyValueStorage, createOption
     }))
     const folderKey = platform.getRandomBytes(32)
     const folderUid = getUidBytes()
+    // CBC on purpose, for the classic shared folder this call targets. Do not switch it to GCM: the
+    // server accepts a GCM key here but stores it under the CBC key type, and Commander and 17.x
+    // readers then cannot unwrap the subfolder (it shows a blank name). GCM is only for a Keeper
+    // Drive parent, which needs its own detection and payload.
     const encryptedFolderData = await platform.encryptWithKey(folderDataBytes, folderKey, true)
     const encryptedFolderKey = await platform.encrypt(folderKey, createOptions.folderUid, undefined, true)
     return {
@@ -700,15 +742,24 @@ const prepareCreateFolderPayload = async (storage: KeyValueStorage, createOption
     }
 }
 
-const prepareUpdateFolderPayload = async (storage: KeyValueStorage, folderUid: string, folderName: string): Promise<UpdateFolderPayload> => {
+// True for a non-null object that is not an array, for example a parsed JSON object.
+const isPlainJsonObject = (value: unknown): value is Record<string, unknown> =>
+    typeof value === 'object' && value !== null && !Array.isArray(value)
+
+// Supply the complete folderData to keep its other fields. Without it, the payload holds only the name.
+const prepareUpdateFolderPayload = async (storage: KeyValueStorage, folderUid: string, folderName: string, useGcm?: boolean, folderData?: Record<string, unknown>): Promise<UpdateFolderPayload> => {
     const clientId = await storage.getString(KEY_CLIENT_ID)
     if (!clientId) {
         throw new Error('Client Id is missing from the configuration')
     }
-    const folderDataBytes = platform.stringToBytes(JSON.stringify({
-        name: folderName
-    }))
-    const encryptedFolderData = await platform.encrypt(folderDataBytes, folderUid, undefined, true)
+    // A JSON copy keeps every key, including an own "__proto__" key, and does not change folderData.
+    // Do not use object spread here: the es6 build target compiles it to Object.assign, which
+    // drops an own "__proto__" key.
+    const updatedData = JSON.parse(JSON.stringify(folderData ?? {}))
+    updatedData.name = folderName
+    const folderDataBytes = platform.stringToBytes(JSON.stringify(updatedData))
+    // Must match the cipher the folder was written with: CBC data on a GCM folder is read back corrupted.
+    const encryptedFolderData = await platform.encrypt(folderDataBytes, folderUid, undefined, !useGcm)
     return {
         clientVersion: 'ms' + packageVersion,
         clientId: clientId,
@@ -997,7 +1048,7 @@ const persistServerPublicKeyOptions = async (
     })
 }
 
-const postQuery = async (options: SecretManagerOptions, path: string, payload: AnyPayload): Promise<Uint8Array> => {
+const postQuery = async (options: SecretManagerOptions, path: string, payload: AnyPayload, transport?: typeof postFunction): Promise<Uint8Array> => {
     // Validated before any storage write or payload encryption below, so a bad requestTimeoutMs
     // fails fast instead of mutating on-disk config first. Resolved once and reused across
     // retries rather than re-validating the same options.requestTimeoutMs on every iteration.
@@ -1014,7 +1065,7 @@ const postQuery = async (options: SecretManagerOptions, path: string, payload: A
     while (true) {
         const transmissionKey = await generateTransmissionKey(options.storage)
         const encryptedPayload = await encryptAndSignPayload(options.storage, transmissionKey, payload)
-        const response = await (options.queryFunction || postFunction)(url, transmissionKey, encryptedPayload, options.allowUnverifiedCertificate, requestTimeoutMs)
+        const response = await (transport || options.queryFunction || postFunction)(url, transmissionKey, encryptedPayload, options.allowUnverifiedCertificate, requestTimeoutMs)
         if (response.statusCode !== 200) {
             // .length, not truthiness: browser's empty-body Uint8Array is still truthy, unlike Node's null.
             if (response.data && response.data.length > 0) {
@@ -1084,11 +1135,32 @@ const postQuery = async (options: SecretManagerOptions, path: string, payload: A
     }
 }
 
+// A JSON.parse SyntaxError message can hold a slice of the input. Here the input is decrypted
+// data, so this function throws a fixed message and no text from the parser.
+const parseDecryptedJson = (decrypted: Uint8Array, message: string, uid: string): any => {
+    try {
+        return JSON.parse(platform.bytesToString(decrypted))
+    } catch {
+        throw new KeeperCryptoError(message, 'malformed-data', uid)
+    }
+}
+
+// This function gives the error text for a skip line. The line shows the message only for a
+// KeeperError, so each KeeperError that these catch blocks can get must have fixed SDK text.
+// A KeeperError sets its name, which stays correct when a bundler changes class names.
+// The message of another error can hold decrypted data, so the line shows only the class name.
+// Every thrown value gives a text, also null, a string, or an object with no prototype.
+const skipErrorText = (e: unknown): string => {
+    if (e instanceof KeeperError) return `${e.name}, ${e.message}`
+    const name = (e as any)?.constructor?.name
+    return typeof name === 'string' && name.length > 0 ? name : (e === null ? 'null' : typeof e)
+}
+
 const decryptRecord = async (record: SecretsManagerResponseRecord, storage?: KeyValueStorage): Promise<KeeperRecord> => {
     const decryptedRecord = await platform.decrypt(platform.base64ToBytes(record.data), record.recordUid || KEY_APP_KEY, storage)
     const keeperRecord: KeeperRecord = {
         recordUid: record.recordUid,
-        data: JSON.parse(platform.bytesToString(decryptedRecord)),
+        data: parseDecryptedJson(decryptedRecord, `Record ${record.recordUid} decrypted data is not valid JSON`, record.recordUid),
         revision: record.revision,
     }
     if (record.innerFolderUid) {
@@ -1102,12 +1174,12 @@ const decryptRecord = async (record: SecretsManagerResponseRecord, storage?: Key
                 const decryptedFile = await platform.decrypt(platform.base64ToBytes(file.data), file.fileUid)
                 keeperRecord.files.push({
                     fileUid: file.fileUid,
-                    data: JSON.parse(platform.bytesToString(decryptedFile)),
+                    data: parseDecryptedJson(decryptedFile, `File ${file.fileUid} decrypted data is not valid JSON`, file.fileUid),
                     url: file.url,
                     thumbnailUrl: file.thumbnailUrl
                 })
             } catch (e: Error | any) {
-                console.error(`File ${file.fileUid} skipped due to error: ${e.constructor.name}, ${e.message}`)
+                console.error(`File ${file.fileUid} skipped due to error: ${skipErrorText(e)}`)
             }
         }
     }
@@ -1117,7 +1189,7 @@ const decryptRecord = async (record: SecretsManagerResponseRecord, storage?: Key
     return keeperRecord
 }
 
-const fetchAndDecryptSecrets = async (options: SecretManagerOptions, queryOptions?: QueryOptions): Promise<{ secrets: KeeperSecrets, justBound: boolean }> => {
+const fetchAndDecryptSecrets = async (options: SecretManagerOptions, queryOptions?: QueryOptions): Promise<{ secrets: KeeperSecrets, justBound: boolean, driveFolders: KeeperFolder[], folderKeyIds: Set<string> }> => {
     const storage = options.storage
     // Validated before the write below, not just inside postQuery's own later validation: this
     // write is deliberately unconditional on anything else in this function failing (an IL5
@@ -1139,11 +1211,16 @@ const fetchAndDecryptSecrets = async (options: SecretManagerOptions, queryOption
         await storage.saveString(KEY_OWNER_PUBLIC_KEY, response.appOwnerPublicKey!)
     }
     const folderKeyIds = new Set<string>()
+    // get_secret sends folder `data` (the name) only for an NSF folder; a classic folder entry has none.
+    const driveFolderUids = new Set<string>((response.folders || []).filter(f => !!f.data).map(f => f.folderUid))
     if (response.folders) {
         for (const folder of response.folders) {
             try {
                 if (!folder.folderKey) continue
-                await platform.unwrap(platform.base64ToBytes(folder.folderKey), folder.folderUid, KEY_APP_KEY, storage, true)
+                // Keep an AES-CBC copy of a classic folder key too. createFolder wraps a new subfolder
+                // key with it, and the browser platform keeps that copy apart from the AES-GCM key.
+                // An NSF folder (it has data) uses only AES-GCM, so its key gets no AES-CBC copy.
+                await platform.unwrap(platform.base64ToBytes(folder.folderKey), folder.folderUid, KEY_APP_KEY, storage, true, !folder.data)
                 folderKeyIds.add(folder.folderUid)
             } catch (e: Error | any) {
                 // ignored here; the folders loop below re-attempts the same unwrap and logs the failure
@@ -1166,26 +1243,43 @@ const fetchAndDecryptSecrets = async (options: SecretManagerOptions, queryOption
                 if (record.innerFolderUid && folderKeyIds.has(record.innerFolderUid)) {
                     decryptedRecord.folderUid = record.innerFolderUid
                 }
+                if (record.innerFolderUid && driveFolderUids.has(record.innerFolderUid)) {
+                    decryptedRecord.isDrive = true
+                }
                 records.push(decryptedRecord)
             } catch (e: Error | any) {
-                console.error(`Record ${record.recordUid} skipped due to error: ${e.constructor.name}, ${e.message}`)
+                console.error(`Record ${record.recordUid} skipped due to error: ${skipErrorText(e)}`)
             }
         }
     }
+    const driveFolders: KeeperFolder[] = []
     if (response.folders) {
         for (const folder of response.folders) {
             try {
                 if (!folder.folderKey) throw new Error(`Folder key missing for UID ${folder.folderUid}; reinitialize with a fresh One-Time Token`)
-                await platform.unwrap(platform.base64ToBytes(folder.folderKey), folder.folderUid, KEY_APP_KEY, storage, true)
+                // The same AES-CBC copy rule as in the first folders loop above.
+                await platform.unwrap(platform.base64ToBytes(folder.folderKey), folder.folderUid, KEY_APP_KEY, storage, true, !folder.data)
+                const isDrive = !!folder.data
+                if (isDrive) {
+                    driveFolders.push({
+                        folderUid: folder.folderUid,
+                        name: await decryptDriveFolderName(folder, storage),
+                        useGcm: true,
+                        isDrive: true
+                    })
+                }
                 for (const record of folder.records) {
                     try {
-                        if (!record.recordKey) throw new Error(`Record key missing for UID ${record.recordUid} in folder ${folder.folderUid}`)
+                        if (!record.recordKey) throw new KeeperError(`Record key missing for UID ${record.recordUid} in folder ${folder.folderUid}`)
                         await platform.unwrap(platform.base64ToBytes(record.recordKey), record.recordUid, folder.folderUid)
                         const decryptedRecord = await decryptRecord(record)
                         decryptedRecord.folderUid = folder.folderUid
+                        if (isDrive) {
+                            decryptedRecord.isDrive = true
+                        }
                         records.push(decryptedRecord)
                     } catch (e: Error | any) {
-                        console.error(`Record ${record.recordUid} in folder ${folder.folderUid} skipped due to error: ${e.constructor.name}, ${e.message}`)
+                        console.error(`Record ${record.recordUid} in folder ${folder.folderUid} skipped due to error: ${skipErrorText(e)}`)
                     }
                 }
             } catch (e: Error | any) {
@@ -1195,7 +1289,13 @@ const fetchAndDecryptSecrets = async (options: SecretManagerOptions, queryOption
     }
     let appData
     if (response.appData) {
-        appData = JSON.parse(platform.bytesToString(await platform.decrypt(webSafe64ToBytes(response.appData), KEY_APP_KEY, storage)))
+        const decryptedAppData = await platform.decrypt(webSafe64ToBytes(response.appData), KEY_APP_KEY, storage)
+        try {
+            appData = JSON.parse(platform.bytesToString(decryptedAppData))
+        } catch {
+            // The parser message can hold a slice of the decrypted text, so use a fixed message.
+            throw new KeeperError('Application data is not valid JSON')
+        }
     }
     const secrets: KeeperSecrets = {
         appData: appData,
@@ -1208,7 +1308,21 @@ const fetchAndDecryptSecrets = async (options: SecretManagerOptions, queryOption
     if (response.extra && Object.keys(response.extra).length > 0) {
         secrets.extra = response.extra
     }
-    return {secrets, justBound}
+    return {secrets, justBound, driveFolders, folderKeyIds}
+}
+
+// NSF folder names use AES-GCM. Return an empty name if the SDK cannot read the name.
+const decryptDriveFolderName = async (folder: SecretsManagerResponseFolder, storage: KeyValueStorage): Promise<string> => {
+    try {
+        const decrypted = await tryDecryptGcmFolderData(platform.base64ToBytes(folder.data), folder.folderUid, storage)
+        if (decrypted === undefined) {
+            return ''
+        }
+        const data: unknown = JSON.parse(platform.bytesToString(decrypted))
+        return isPlainJsonObject(data) && typeof data.name === 'string' ? data.name : ''
+    } catch {
+        return ''
+    }
 }
 
 const getSharedFolderUid = (folders: SecretsManagerResponseFolder[], parent: string): string | undefined => {
@@ -1254,11 +1368,57 @@ const runCrypto = async <T>(op: () => Promise<T>, modeFailure: KeeperCryptoFailu
     }
 }
 
-const fetchAndDecryptFolders = async (options: SecretManagerOptions): Promise<KeeperFolder[]> => {
+// An AES-GCM value is a 12-byte nonce, the ciphertext and a 16-byte tag, so nothing shorter can be one.
+const GCM_MIN_LENGTH = 28
+// Bounds the decrypts spent on a long run of trailing zero bytes.
+const MAX_GCM_TRIM_RETRIES = 255
+
+// The server can pad AES-GCM data with zeros. Try the full value first.
+// Then try each length from the end of the nonzero data. The tag can end in one or more zero bytes.
+const tryDecryptGcmFolderData = async (data: Uint8Array, folderUid: string, storage: KeyValueStorage): Promise<Uint8Array | undefined> => {
+    let trimmed = data.length
+    while (trimmed > 0 && data[trimmed - 1] === 0) {
+        trimmed--
+    }
+    const lengths = [data.length]
+    for (let length = Math.max(trimmed, GCM_MIN_LENGTH), retries = 0; length < data.length && retries < MAX_GCM_TRIM_RETRIES; length++, retries++) {
+        lengths.push(length)
+    }
+    for (const length of lengths) {
+        if (length < GCM_MIN_LENGTH) {
+            continue
+        }
+        try {
+            return await platform.decrypt(data.subarray(0, length), folderUid, storage, false)
+        } catch {
+            // A failed tag check only means this length is not the real one.
+        }
+    }
+    return undefined
+}
+
+// A top-level folder can use AES-GCM or AES-CBC. Use all the original bytes for AES-CBC.
+const decryptRootFolderData = async (data: Uint8Array, folderUid: string, storage: KeyValueStorage): Promise<{decrypted: Uint8Array, useGcm: boolean}> => {
+    const decrypted = await tryDecryptGcmFolderData(data, folderUid, storage)
+    if (decrypted !== undefined) {
+        return {decrypted, useGcm: true}
+    }
+    return {decrypted: await runCrypto(() => platform.decrypt(data, folderUid, storage, true), 'format', folderUid), useGcm: false}
+}
+
+const fetchAndDecryptFolders = async (options: SecretManagerOptions, callOnDecryptionError: boolean, transport?: typeof postFunction): Promise<{ folders: KeeperFolder[], justBound: boolean }> => {
     const storage = options.storage
     const payload = await prepareGetPayload(storage)
-    const responseData = await postQuery(options, 'get_folders', payload)
+    const responseData = await postQuery(options, 'get_folders', payload, transport)
     const response = JSON.parse(platform.bytesToString(responseData)) as SecretsManagerResponse
+    const justBound = !!response.encryptedAppKey
+    if (response.encryptedAppKey) {
+        await platform.unwrap(platform.base64ToBytes(response.encryptedAppKey), KEY_APP_KEY, KEY_CLIENT_KEY, storage)
+        await storage.delete(KEY_CLIENT_KEY)
+        if (response.appOwnerPublicKey) {
+            await storage.saveString(KEY_OWNER_PUBLIC_KEY, response.appOwnerPublicKey)
+        }
+    }
     const folders: KeeperFolder[] = []
     const skippedUids: string[] = []
     if (response.folders) {
@@ -1277,12 +1437,23 @@ const fetchAndDecryptFolders = async (options: SecretManagerOptions): Promise<Ke
                     if (!sharedFolderUid) {
                         throw new KeeperCryptoError(`Folder data inconsistent - unable to locate shared folder for ${folder.folderUid}`, 'missing-key', folder.folderUid)
                     }
-                    // Wrapped by the shared-folder key: the vault's storage format for this wrap is
-                    // fixed to unauthenticated AES-256-CBC server-side (KSM-1267) - the SDK cannot
-                    // change it unilaterally, and this is not a pattern to copy into new code. CBC
-                    // has no MAC of its own; the real integrity gate for this folder's contents is
-                    // the AES-GCM authentication on the record keys inside it, which already exists.
-                    await runCrypto(() => platform.unwrap(platform.base64ToBytes(folder.folderKey), folder.folderUid, sharedFolderUid, storage, true, true), 'format', folder.folderUid)
+                    // The wrapped key's length names its cipher: 60 bytes is AES-GCM (12-byte nonce +
+                    // 32-byte key + 16-byte tag), 64 bytes is the legacy unauthenticated AES-256-CBC
+                    // wrap that classic folders use. Keeper Drive subfolders, and classic ones written
+                    // by other SDKs' earlier 18.0.0 builds, are GCM, so do not assume CBC here. Both
+                    // lengths are fixed by the format, never ambiguous.
+                    // A CBC failure is 'format' (CBC proves nothing about integrity); a GCM failure is
+                    // 'integrity' because the tag check is a real authentication result.
+                    // The decode is inside runCrypto because the browser's atob throws on invalid
+                    // characters; unclassified, that surfaces as 'unknown' instead of 'format'.
+                    const folderKeyBytes = await runCrypto(async () => platform.base64ToBytes(folder.folderKey), 'format', folder.folderUid)
+                    const wrappedWithGcm = folderKeyBytes.length === 60
+                    decryptedFolder.useGcm = wrappedWithGcm
+                    await runCrypto(() => platform.unwrap(folderKeyBytes, folder.folderUid, sharedFolderUid, storage, true, !wrappedWithGcm), wrappedWithGcm ? 'integrity' : 'format', folder.folderUid)
+                    // A CBC decrypt that succeeds on tampered ciphertext without recovering the original
+                    // plaintext is caught below as 'malformed-data' rather than treated as a verified
+                    // result - CBC success proves nothing about integrity.
+                    decryptedData = await runCrypto(() => platform.decrypt(platform.base64ToBytes(folder.data), folder.folderUid, storage, !wrappedWithGcm), wrappedWithGcm ? 'integrity' : 'format', folder.folderUid)
                 } else {
                     // unwrappingKeyId === appKey always forces the WRAPPING key to be loaded as
                     // GCM, regardless of useCBC (see nodePlatform.ts, browserPlatform.ts) - so this
@@ -1290,22 +1461,38 @@ const fetchAndDecryptFolders = async (options: SecretManagerOptions): Promise<Ke
                     // is still passed as true, though: on the browser platform it also makes
                     // unwrap() cache a second, CBC-mode copy of the just-unwrapped folder key
                     // (browserPlatform.ts's dual keyCache[keyId] / keyCache['cbc:'+keyId]), which
-                    // the always-CBC folder.data decrypt below needs, since a WebCrypto CryptoKey
+                    // the CBC fallback of decryptRootFolderData needs, since a WebCrypto CryptoKey
                     // is bound to one algorithm. Node's raw-byte keys need no second copy, so
                     // dropping this argument would silently break browser-only folder decryption.
                     await runCrypto(() => platform.unwrap(platform.base64ToBytes(folder.folderKey), folder.folderUid, KEY_APP_KEY, storage, true, true), 'integrity', folder.folderUid)
+                    // The decode is inside runCrypto for the same reason as the subfolder key above.
+                    const rootData = await runCrypto(async () => platform.base64ToBytes(folder.data), 'format', folder.folderUid)
+                    const root = await decryptRootFolderData(rootData, folder.folderUid, storage)
+                    decryptedData = root.decrypted
+                    decryptedFolder.useGcm = root.useGcm
                 }
-                // folder.data is always wrapped in CBC by the vault, regardless of which mode
-                // wrapped the folder key above (KSM-1267), so a decrypt failure here is 'format',
-                // not 'integrity'. A CBC decrypt that succeeds on tampered ciphertext without
-                // recovering the original plaintext is caught below as 'malformed-data' rather
-                // than treated as a verified result - CBC success proves nothing about integrity.
-                decryptedData = await runCrypto(() => platform.decrypt(platform.base64ToBytes(folder.data), folder.folderUid, storage, true), 'format', folder.folderUid)
                 let parsedData: any
                 try {
                     parsedData = JSON.parse(platform.bytesToString(decryptedData))
+                    // Only data that the SDK decrypted and parsed becomes folder data. A placeholder
+                    // for unreadable data must never become folder data, or a rename writes it back.
+                    if (isPlainJsonObject(parsedData)) {
+                        decryptedFolder.data = parsedData
+                    }
                 } catch {
-                    throw new KeeperCryptoError(`Folder ${folder.folderUid} decrypted data is not valid JSON`, 'malformed-data', folder.folderUid)
+                    if (folder.parent || !decryptedFolder.useGcm) {
+                        throw new KeeperCryptoError(`Folder ${folder.folderUid} decrypted data is not valid JSON`, 'malformed-data', folder.folderUid)
+                    }
+                    // A passed GCM tag proves the holder of the folder key wrote these bytes, so a
+                    // top-level GCM folder is kept with an empty name instead of dropped. The parse
+                    // error is not kept because it would echo the bytes.
+                    parsedData = {name: ''}
+                }
+                // Valid JSON that is not an object with a string name gets the same treatment for a
+                // top-level GCM folder. Do not widen this to CBC or subfolders: their non-object case
+                // is the 'unknown' skip that folderDecryptionErrors.test.ts pins.
+                if (!folder.parent && decryptedFolder.useGcm && (parsedData === null || typeof parsedData !== 'object' || Array.isArray(parsedData) || typeof parsedData['name'] !== 'string')) {
+                    parsedData = {name: ''}
                 }
                 decryptedFolder.name = parsedData['name']
                 folders.push(decryptedFolder)
@@ -1313,7 +1500,7 @@ const fetchAndDecryptFolders = async (options: SecretManagerOptions): Promise<Ke
                 const failure: KeeperCryptoFailureReason = e instanceof KeeperCryptoError ? e.failure : 'unknown'
                 console.error(`Folder ${folder.folderUid} skipped due to error (${failure}): ${e.constructor.name}, ${e.message}`)
                 skippedUids.push(folder.folderUid)
-                if (options.onDecryptionError) {
+                if (callOnDecryptionError && options.onDecryptionError) {
                     // Not caught: throwing from the caller's callback aborts getFolders() instead
                     // of returning a partial result, letting a caller that needs strict integrity
                     // guarantees fail closed rather than silently continue on partial data.
@@ -1325,7 +1512,7 @@ const fetchAndDecryptFolders = async (options: SecretManagerOptions): Promise<Ke
     if (skippedUids.length > 0) {
         console.error(`getFolders: ${skippedUids.length} of ${response.folders.length} folder(s) could not be decrypted and were omitted from the result: ${skippedUids.join(', ')}`)
     }
-    return folders
+    return {folders, justBound}
 }
 
 export const getClientId = async (clientKey: string): Promise<string> => {
@@ -1419,9 +1606,36 @@ export const getSecrets2 = async (options: SecretManagerOptions, queryOptions?: 
     return secrets
 }
 
-export const getFolders = async (options: SecretManagerOptions): Promise<KeeperFolder[]> => {
+// The server finishes a new binding on the first request that carries no public key. Without the
+// second request, a write right after the first folder read is refused. Its result is not used, and
+// a failure there must not fail the read that succeeded. It runs without onDecryptionError, so the
+// callback fires once per failed folder, not once per read. Unlike getFolders, this leaves the key
+// cache alone, so a caller that still needs cached record keys can use it.
+const fetchFoldersCompletingBind = async (options: SecretManagerOptions, callOnDecryptionError = true): Promise<KeeperFolder[]> => {
+    const {folders, justBound} = await fetchAndDecryptFolders(options, callOnDecryptionError)
+    if (justBound) {
+        try {
+            await fetchAndDecryptFolders(options, false)
+        } catch (e) {
+            console.error(e)
+        }
+    }
+    return folders
+}
+
+// With includeNsf, also lists the NSF (Keeper Drive) folders shared to the application, marked
+// isDrive and without a parentUid. get_folders cannot return them, so this sends one unfiltered
+// get_secret: it downloads every record the application can access and fails above the server's
+// 30,000-record limit. It does not list an empty NSF folder.
+export const getFolders = async (options: SecretManagerOptions, includeNsf: boolean = false): Promise<KeeperFolder[]> => {
     platform.cleanKeyCache()
-    return await fetchAndDecryptFolders(options)
+    const folders = await fetchFoldersCompletingBind(options)
+    if (!includeNsf) {
+        return folders
+    }
+    const {driveFolders} = await fetchAndDecryptSecrets(options)
+    const driveByUid = new Map(driveFolders.map(f => [f.folderUid, f]))
+    return folders.filter(f => !driveByUid.has(f.folderUid)).concat([...driveByUid.values()])
 }
 
 // tryGetNotationResults returns a string list with all values specified by the notation or empty list on error.
@@ -1654,37 +1868,119 @@ export const deleteSecret = async (options: SecretManagerOptions, recordUids: st
     return response
 }
 
+const fetchFoldersForDelete = async (options: SecretManagerOptions): Promise<KeeperFolder[]> => {
+    const {folders, justBound} = await fetchAndDecryptFolders(options, false, postFunction)
+    if (justBound) {
+        // Use the list from the request that completes the bind. Stop if that request fails.
+        return (await fetchAndDecryptFolders(options, false, postFunction)).folders
+    }
+    return folders
+}
+
+// Send only subfolder UIDs from the live folder list. Use the default transport for all requests.
+// This keeps the offline get_secret cache unchanged.
 export const deleteFolder = async (options: SecretManagerOptions, folderUids: string[], forceDeletion?: boolean): Promise<SecretsManagerDeleteResponse> => {
-    const payload = await prepareDeleteFolderPayload(options.storage, folderUids, forceDeletion)
-    const responseData = await postQuery(options, 'delete_folder', payload)
-    const response = JSON.parse(platform.bytesToString(responseData)) as SecretsManagerDeleteResponse
+    const requested = [...new Set(folderUids)]
+    // Do not call getFolders() here. It clears the record and file key cache.
+    // Do not call onDecryptionError for this read. Skip the read if the input list is empty.
+    const listed = new Map<string, string | undefined>(requested.length === 0 ? [] :
+        (await fetchFoldersForDelete(options)).map(f => [f.folderUid, f.parentUid]))
+    const refused = new Map<string, SecretsManagerDeleteResponseFolder>()
+    const sendable: string[] = []
+    for (const folderUid of requested) {
+        if (!listed.has(folderUid)) {
+            refused.set(folderUid, {folderUid, responseCode: 'doesnt_exist', errorMessage: `Folder [${folderUid}] is either not associated with this device, has already been deleted, could not be read, or is an NSF (Keeper Drive) folder.`})
+        } else if (!listed.get(folderUid)) {
+            refused.set(folderUid, {folderUid, responseCode: 'access_denied', errorMessage: `Folder [${folderUid}] is a shared folder and cannot be deleted`})
+        } else {
+            sendable.push(folderUid)
+        }
+    }
+    let response: SecretsManagerDeleteResponse = {records: [], folders: []}
+    // An empty list is still sent, so the server answers it as it always did.
+    if (sendable.length > 0 || folderUids.length === 0) {
+        const payload = await prepareDeleteFolderPayload(options.storage, sendable, forceDeletion)
+        const responseData = await postQuery(options, 'delete_folder', payload, postFunction)
+        response = JSON.parse(platform.bytesToString(responseData)) as SecretsManagerDeleteResponse
+    }
+    // One result per input position, repeats included. The first server result for a UID wins.
+    const served = new Map<string, SecretsManagerDeleteResponseFolder>()
     for (const f of (response.folders || [])) {
+        if (!served.has(f.folderUid)) {
+            served.set(f.folderUid, f)
+        }
+    }
+    const resultFor = (folderUid: string): SecretsManagerDeleteResponseFolder => {
+        const result = refused.get(folderUid) ?? served.get(folderUid)
+        if (result) {
+            return result
+        }
+        console.error(`No delete result returned for folder ${folderUid}`)
+        return {folderUid, responseCode: 'error', errorMessage: `Folder [${folderUid}] was sent, but the server returned no result for it.`}
+    }
+    const extras = (response.folders || []).filter(f => !requested.includes(f.folderUid))
+    const folders = [...folderUids.map(resultFor), ...extras]
+    for (const f of folders) {
         if (f.responseCode !== 'ok') {
             console.error(`Failed to delete folder ${f.folderUid}: ${f.responseCode} ${f.errorMessage}`)
         }
     }
-    return response
+    return {records: response.records || [], folders}
 }
 
-export const createSecret = async (options: SecretManagerOptions, folderUid: string, recordData: any): Promise<string> => {
-    if (!platform.hasKeysCached()) {
-        await getSecrets(options) // need to warm up keys cache before posting a record
+// Loads the target folders to learn which are NSF (get_folders does not list them) and to cache their keys.
+// folderKeyIds holds the folders that the reply lists with a usable key. The reply never lists a classic
+// subfolder, and it leaves out an NSF folder that holds no record.
+// With a custom queryFunction, the lookup loads all folders, as the Python and Java SDKs do. That function,
+// for example createCachingFunction, can keep the last reply for offline getSecrets() calls.
+const lookupCreateFolders = async (options: SecretManagerOptions, folderUids: string[]): Promise<{driveFolders: KeeperFolder[], folderKeyIds: Set<string>}> => {
+    const queryOptions: QueryOptions | undefined = options.queryFunction ? undefined : {foldersFilter: folderUids}
+    let lookup = await fetchAndDecryptSecrets(options, queryOptions)
+    if (lookup.justBound) {
+        lookup = await fetchAndDecryptSecrets(options, queryOptions)
     }
-    const payload = await prepareCreatePayload(options.storage, {folderUid: folderUid}, recordData)
+    return {driveFolders: lookup.driveFolders, folderKeyIds: lookup.folderKeyIds}
+}
+
+const folderKeyNotFound = (folderUid: string): KeeperError =>
+    new KeeperError(`Unable to create record - folder key for ${folderUid} not found. ${DRIVE_FOLDER_HINT}`)
+
+export const createSecret = async (options: SecretManagerOptions, folderUid: string, recordData: any): Promise<string> => {
+    const {driveFolders, folderKeyIds} = await lookupCreateFolders(options, [folderUid])
+    if (!folderKeyIds.has(folderUid)) {
+        throw folderKeyNotFound(folderUid)
+    }
+    const isDrive = driveFolders.some(f => f.folderUid === folderUid)
+    const payload = await prepareCreatePayload(options.storage, {folderUid: folderUid}, recordData, isDrive ? folderUid : undefined)
     await postQuery(options, 'create_secret', payload)
     return payload.recordUid
 }
 
 export const createSecret2 = async (options: SecretManagerOptions, createOptions: CreateOptions, recordData: any): Promise<string> => {
-    if (!platform.hasKeysCached()) {
-        await getFolders(options) // need to warm up keys cache before posting a record
+    const target = createOptions.subFolderUid || createOptions.folderUid
+    const {driveFolders, folderKeyIds} = await lookupCreateFolders(options, [...new Set([createOptions.folderUid, target])])
+    const isDrive = (uid: string) => driveFolders.some(f => f.folderUid === uid)
+    // The reply lists the shared folder, never a classic subfolder of it.
+    if (!folderKeyIds.has(createOptions.folderUid)) {
+        throw folderKeyNotFound(createOptions.folderUid)
     }
-    const payload = await prepareCreatePayload(options.storage, createOptions, recordData)
+    // An NSF shared folder hands out no key for a classic subfolder inside it.
+    if (isDrive(createOptions.folderUid) && !isDrive(target)) {
+        throw folderKeyNotFound(target)
+    }
+    const payload = await prepareCreatePayload(options.storage, createOptions, recordData, isDrive(target) ? target : undefined)
     await postQuery(options, 'create_secret', payload)
     return payload.recordUid
 }
 
-export const createFolder = async (options: SecretManagerOptions, createOptions: CreateOptions, folderName: string): Promise<string> => {
+// `folders` is the list from getFolders(options, true). The SDK refuses an NSF target only when
+// that list marks it; without a list there is no NSF detection and no extra request. The server
+// stays the authorization control.
+export const createFolder = async (options: SecretManagerOptions, createOptions: CreateOptions, folderName: string, folders?: KeeperFolder[]): Promise<string> => {
+    const isDriveTarget = (folders || []).some(f => f.isDrive && (f.folderUid === createOptions.folderUid || f.folderUid === createOptions.subFolderUid))
+    if (isDriveTarget) {
+        throw new KeeperError(DRIVE_FOLDER_CREATE_REFUSED)
+    }
     if (!platform.hasKeysCached()) {
         await getSecrets(options) // need to warm up keys cache before posting a record
     }
@@ -1693,11 +1989,65 @@ export const createFolder = async (options: SecretManagerOptions, createOptions:
     return payload.folderUid
 }
 
-export const updateFolder = async (options: SecretManagerOptions, folderUid: string, folderName: string): Promise<void> => {
+// `folders` is the list getFolders() returned; pass it to skip the extra request this call makes
+// when the list is omitted or empty. The folder's own entry supplies its cipher (useGcm), because
+// the data must be written in the cipher the folder already uses. A folder missing from the list
+// is refused, not guessed at: guessing CBC would corrupt a GCM folder's name.
+//
+// The rename changes only the name and keeps the other folder data, for example the color. A
+// supplied entry can have no complete data or no useGcm. Also, the key cache can lack the folder
+// key for the cipher of the entry. In each case, this call reads the folders one more time. It
+// reads the folders at most once (a new client also gets the bind read). If the data is still not
+// available, the call throws a KeeperError and sends no update. A supplied list must be current:
+// an older list can overwrite a later change by another client.
+export const updateFolder = async (options: SecretManagerOptions, folderUid: string, folderName: string, folders?: KeeperFolder[]): Promise<void> => {
+    if ((folders || []).some(f => f.isDrive && f.folderUid === folderUid)) {
+        throw new KeeperError(DRIVE_FOLDER_UPDATE_REFUSED)
+    }
     if (!platform.hasKeysCached()) {
         await getSecrets(options) // need to warm up keys cache before posting a record
     }
-    const payload = await prepareUpdateFolderPayload(options.storage, folderUid, folderName)
+    // fetchFoldersCompletingBind, not getFolders: getFolders clears the key cache first, which would
+    // drop the record and file keys the caller cached with getSecrets and break later updates and
+    // downloads, whether or not the rename succeeds.
+    // Do not call onDecryptionError for this lookup. An error in a different folder must not stop
+    // the rename. If the SDK cannot decrypt the target folder, the list does not include it.
+    const readFolders = () => fetchFoldersCompletingBind(options, false)
+    const findFolder = (list: KeeperFolder[]): KeeperFolder => {
+        const found = list.find(f => f.folderUid === folderUid)
+        if (!found) {
+            throw new KeeperError(`Unable to update folder - folder ${folderUid} was not found in the folder list`)
+        }
+        return found
+    }
+    const listSupplied = !!folders && folders.length > 0
+    let folder = findFolder(listSupplied ? folders! : await readFolders())
+    let foldersRead = !listSupplied
+    // A list that this call read is already current. Only a supplied list can be incomplete.
+    // getFolders sets useGcm on every classic folder. An entry without useGcm does not name the
+    // folder cipher, also when it has no parentUid, so read the folders again.
+    if (listSupplied && (!isPlainJsonObject(folder.data) || folder.useGcm === undefined)) {
+        folder = findFolder(await readFolders())
+        foldersRead = true
+    }
+    const preparePayload = async (entry: KeeperFolder): Promise<UpdateFolderPayload> => {
+        if (!isPlainJsonObject(entry.data)) {
+            throw new KeeperError(`Unable to update folder - complete folder data for ${folderUid} not found`)
+        }
+        return prepareUpdateFolderPayload(options.storage, folderUid, folderName, entry.useGcm, entry.data)
+    }
+    let payload: UpdateFolderPayload
+    try {
+        payload = await preparePayload(folder)
+    } catch (e) {
+        // A supplied list holds no folder keys. getSecrets clears the key cache and loads no
+        // subfolder key. So if the key is missing and this call did not read the folders yet, read
+        // them once and use that entry.
+        if (foldersRead || !(e instanceof KeeperCryptoError && e.failure === 'missing-key')) {
+            throw e
+        }
+        payload = await preparePayload(findFolder(await readFolders()))
+    }
     await postQuery(options, 'update_folder', payload)
 }
 
