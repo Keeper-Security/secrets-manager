@@ -153,7 +153,10 @@ mod pad_data_tests {
 
 #[cfg(test)]
 mod unpad_data_tests {
-    use crate::{crypto::unpad_data, custom_error::KSMRError};
+    use crate::{
+        crypto::{pad_data, unpad_data},
+        custom_error::KSMRError,
+    };
 
     #[test]
     fn test_unpad_data_valid() {
@@ -203,6 +206,37 @@ mod unpad_data_tests {
         let data = b"Hello, World!\x02\x02"; // Invalid padding bytes
         let result = unpad_data(data);
         assert!(!result.is_err());
+    }
+
+    #[test]
+    fn test_unpad_data_pad_length_larger_than_data_returns_error() {
+        let data = b"abc\x08"; // 4 bytes, pad 8 is within the block size but exceeds the data
+        assert!(matches!(unpad_data(data), Err(KSMRError::CryptoError(_))));
+    }
+
+    #[test]
+    fn test_unpad_data_pad_length_zero_returns_error() {
+        let data = b"abcdefghijklmno\x00";
+        assert!(matches!(unpad_data(data), Err(KSMRError::CryptoError(_))));
+    }
+
+    #[test]
+    fn test_unpad_data_accepts_pad_data_output_for_block_size_20() {
+        let padded = pad_data(b"abc", 20); // ends with 17 bytes of value 17
+        assert_eq!(unpad_data(&padded).unwrap(), b"abc".to_vec());
+    }
+
+    #[test]
+    fn test_unpad_data_only_padding_returns_empty() {
+        assert_eq!(unpad_data(&[0x10u8; 16]).unwrap(), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn test_unpad_data_length_error_does_not_carry_the_pad_byte() {
+        assert_eq!(
+            unpad_data(b"abc\x08").unwrap_err(),
+            KSMRError::CryptoError("Invalid padding length".to_string())
+        );
     }
 }
 
