@@ -2294,30 +2294,24 @@ pub enum ColorDepth {
 // Rust 17.4.0 and .NET wrote `connection` and `portForward` as one-element arrays. The
 // Web Vault and the Java model write one object. Reads accept both and writes use the
 // object. More than one element returns an error because a single field cannot hold them.
-fn deserialize_one_or_array<'de, D, T>(
-    deserializer: D,
-    field: &'static str,
-) -> Result<Option<T>, D::Error>
+fn deserialize_one_or_array<T, E>(value: Value, field: &'static str) -> Result<Option<T>, E>
 where
-    D: serde::Deserializer<'de>,
     T: serde::de::DeserializeOwned,
+    E: serde::de::Error,
 {
-    use serde::de::Error;
-    match Value::deserialize(deserializer)? {
+    match value {
         Value::Null => Ok(None),
         Value::String(text) if text.is_empty() => Ok(None),
         Value::Array(mut items) => match items.len() {
             0 => Ok(None),
             1 => serde_json::from_value(items.remove(0))
                 .map(Some)
-                .map_err(D::Error::custom),
-            n => Err(D::Error::custom(format!(
+                .map_err(E::custom),
+            n => Err(E::custom(format!(
                 "`{field}` has {n} array elements, expected at most 1"
             ))),
         },
-        other => serde_json::from_value(other)
-            .map(Some)
-            .map_err(D::Error::custom),
+        other => serde_json::from_value(other).map(Some).map_err(E::custom),
     }
 }
 
@@ -2351,18 +2345,11 @@ where
     }
 }
 
-fn deserialize_port_forward<'de, D>(d: D) -> Result<Option<PamSettingsPortForward>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    deserialize_one_or_array(d, "portForward")
-}
-
 fn deserialize_connection<'de, D>(d: D) -> Result<Option<PamSettingsConnection>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    deserialize_one_or_array(d, "connection")
+    deserialize_one_or_array(Value::deserialize(d)?, "connection")
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -2401,19 +2388,6 @@ impl PamSettingsPortForward {
 
     pub fn new_pam_settings_port_forward(port: String) -> Self {
         PamSettingsPortForward::new(port, false)
-    }
-
-    fn is_empty(&self) -> bool {
-        matches!(
-            self,
-            Self {
-                reuse_port: None,
-                port: None,
-                use_specified_local_port: None,
-                local_port: None,
-                extra,
-            } if extra.is_empty()
-        )
     }
 }
 
@@ -2832,14 +2806,10 @@ impl<'de> Deserialize<'de> for PamSetting {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Wire {
-            #[serde(default, deserialize_with = "deserialize_port_forward")]
-            port_forward: Option<PamSettingsPortForward>,
-            #[serde(
-                rename = "port_forward",
-                default,
-                deserialize_with = "deserialize_port_forward"
-            )]
-            legacy_port_forward: Option<PamSettingsPortForward>,
+            #[serde(default)]
+            port_forward: Value,
+            #[serde(rename = "port_forward", default)]
+            legacy_port_forward: Value,
             #[serde(default, deserialize_with = "deserialize_connection")]
             connection: Option<PamSettingsConnection>,
             #[serde(default, deserialize_with = "deserialize_optional_bool")]
@@ -2848,18 +2818,14 @@ impl<'de> Deserialize<'de> for PamSetting {
             extra: UnmodeledKeys,
         }
 
-        // Commander can add portForward without removing port_forward.
-        // Keep an existing empty object if neither spelling has settings.
+        // Commander can keep `port_forward` after it changes `portForward`.
+        // An empty `portForward` object replaces the legacy value too.
         let wire = Wire::deserialize(deserializer)?;
-        let port_forward = match (wire.port_forward, wire.legacy_port_forward) {
-            (Some(current), Some(legacy)) if !legacy.is_empty() => {
-                if !current.is_empty() {
-                    return Err(serde::de::Error::duplicate_field("portForward"));
-                }
-                Some(legacy)
-            }
-            (current, legacy) => current.or(legacy),
-        };
+        let port_forward =
+            match deserialize_one_or_array::<_, D::Error>(wire.port_forward, "portForward") {
+                Ok(None) => deserialize_one_or_array(wire.legacy_port_forward, "port_forward"),
+                current => current,
+            }?;
 
         Ok(Self {
             port_forward,

@@ -168,9 +168,23 @@ fn pam_setting_rejects_an_array_with_more_than_one_element() {
     let err = serde_json::from_value::<PamSetting>(two_connections).unwrap_err();
     assert!(err.to_string().contains("connection"), "error was: {err}");
 
-    let two_forwards = json!({"portForward": [{"port": "1"}, {"port": "2"}]});
+    let two_forwards = json!({
+        "portForward": [{"port": "1"}, {"port": "2"}],
+        "port_forward": [{"port": "3"}]
+    });
     let err = serde_json::from_value::<PamSetting>(two_forwards).unwrap_err();
     assert!(err.to_string().contains("portForward"), "error was: {err}");
+
+    let two_legacy_forwards = json!({
+        "portForward": [],
+        "port_forward": [{"port": "1"}, {"port": "2"}]
+    });
+    let err = serde_json::from_value::<PamSetting>(two_legacy_forwards).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("`port_forward` has 2 array elements"),
+        "error was: {err}"
+    );
 }
 
 // The Web Vault writes colorDepth as a string for VNC and as a number for RDP.
@@ -247,7 +261,7 @@ fn port_forward_ignores_unset_spellings() {
             json!({"portForward": {"port": "5432"}}),
         ),
         (
-            r#"{"portForward":{},"port_forward":[{"port":"5432"}]}"#,
+            r#"{"portForward":[],"port_forward":[{"port":"5432"}]}"#,
             json!({"portForward": {"port": "5432"}}),
         ),
         (
@@ -263,36 +277,113 @@ fn port_forward_ignores_unset_spellings() {
 }
 
 #[test]
-fn port_forward_rejects_two_set_spellings() {
+fn port_forward_uses_the_canonical_object_in_either_key_order() {
     for input in [
         r#"{"portForward":{"port":"1"},"port_forward":[{"port":"2"}]}"#,
         r#"{"port_forward":[{"port":"2"}],"portForward":{"port":"1"}}"#,
-        r#"{"portForward":{"reusePort":false},"port_forward":[{"futureKey":null}]}"#,
     ] {
-        let err = serde_json::from_str::<PamSetting>(input).unwrap_err();
-        assert!(
-            err.to_string().contains("duplicate field `portForward`"),
-            "error was: {err}"
+        let setting: PamSetting = serde_json::from_str(input).unwrap();
+        assert_eq!(
+            serde_json::to_value(setting).unwrap(),
+            json!({"portForward": {"port": "1"}}),
+            "{input}"
         );
     }
 }
 
 #[test]
-fn port_forward_rejects_repeated_keys_when_the_first_is_unset() {
-    for input in [
-        r#"{"portForward":null,"portForward":{"port":"1"}}"#,
-        r#"{"port_forward":[],"port_forward":[{"port":"1"}]}"#,
+fn port_forward_ignores_invalid_legacy_data_when_the_canonical_value_is_set() {
+    for (input, expected) in [
+        (
+            json!({
+                "portForward": {"port": "1"},
+                "port_forward": [{"port": "2"}, {"port": "3"}]
+            }),
+            json!({"portForward": {"port": "1"}}),
+        ),
+        (
+            json!({"portForward": [{}], "port_forward": false}),
+            json!({"portForward": {}}),
+        ),
+    ] {
+        assert_eq!(round_trip::<PamSetting>(&input), expected);
+    }
+}
+
+#[test]
+fn port_forward_rejects_repeated_keys() {
+    for (input, key) in [
+        (
+            r#"{"portForward":null,"portForward":{"port":"1"}}"#,
+            "portForward",
+        ),
+        (
+            r#"{"portForward":{"port":"1"},"portForward":{}}"#,
+            "portForward",
+        ),
+        (
+            r#"{"port_forward":[],"port_forward":[{"port":"1"}]}"#,
+            "port_forward",
+        ),
+        (
+            r#"{"portForward":{},"port_forward":[{"port":"1"}],"port_forward":[]}"#,
+            "port_forward",
+        ),
     ] {
         let err = serde_json::from_str::<PamSetting>(input).unwrap_err();
         assert!(
-            err.to_string().contains("duplicate field"),
+            err.to_string()
+                .contains(&format!("duplicate field `{key}`")),
             "error was: {err}"
         );
     }
 }
 
+fn edit_connection_port_after_commander_edit(port_forward: Value) -> Value {
+    let mut record = Record::default();
+    // Commander updates portForward but keeps the array that Rust 17.4.0 wrote.
+    record.record_dict.insert(
+        "fields".into(),
+        json!([{
+            "type": "pamSettings",
+            "value": [{
+                "port_forward": [{"reuse_port": false, "port": "5432"}],
+                "connection": {},
+                "portForward": port_forward,
+                "allowSupplyHost": ""
+            }]
+        }]),
+    );
+    let value = record
+        .get_standard_field_value("pamSettings", true)
+        .unwrap();
+    let mut setting: PamSetting = serde_json::from_value(value).unwrap();
+    setting.connection.as_mut().unwrap().port = Some("3389".into());
+    record
+        .set_standard_field_value_mut("pamSettings", serde_json::to_value(&setting).unwrap())
+        .unwrap();
+    let saved: Value = serde_json::from_str(&record.raw_json).unwrap();
+    saved["fields"][0]["value"][0].clone()
+}
+
 #[test]
-fn a_record_with_both_spellings_is_a_duplicate_field_error() {
+fn port_forward_keeps_a_commander_override_during_a_typed_record_edit() {
+    assert_eq!(
+        edit_connection_port_after_commander_edit(json!({"port": 3306})),
+        json!({"connection": {"port": "3389"}, "portForward": {"port": "3306"}})
+    );
+}
+
+#[test]
+fn port_forward_keeps_a_commander_clear_during_a_typed_record_edit() {
+    assert_eq!(
+        edit_connection_port_after_commander_edit(json!({})),
+        json!({"connection": {"port": "3389"}, "portForward": {}})
+    );
+}
+
+#[test]
+fn connection_rejects_both_spellings_of_ignore_cert() {
     let both = json!({"ignoreCert": true, "ignore_cert": false});
     let err = serde_json::from_value::<PamSettingsConnection>(both).unwrap_err();
     assert!(
