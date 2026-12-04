@@ -2306,6 +2306,7 @@ where
     use serde::de::Error;
     match Value::deserialize(deserializer)? {
         Value::Null => Ok(None),
+        Value::String(text) if text.is_empty() => Ok(None),
         Value::Array(mut items) => match items.len() {
             0 => Ok(None),
             1 => serde_json::from_value(items.remove(0))
@@ -2318,6 +2319,36 @@ where
         other => serde_json::from_value(other)
             .map(Some)
             .map_err(D::Error::custom),
+    }
+}
+
+// Commander saves ports as integers, and the Web Vault can omit a port or write "".
+// Reads take a string or an integer and treat null and "" as unset. Writes use the string.
+fn deserialize_port<'de, D>(d: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error;
+    match Value::deserialize(d)? {
+        Value::Null => Ok(None),
+        Value::String(text) if text.is_empty() => Ok(None),
+        Value::String(text) => Ok(Some(text)),
+        Value::Number(number) if number.is_i64() || number.is_u64() => Ok(Some(number.to_string())),
+        _ => Err(D::Error::custom("expected a string or an integer port")),
+    }
+}
+
+// Commander writes "" for a boolean it omits. Reads treat null and "" as unset.
+fn deserialize_optional_bool<'de, D>(d: D) -> Result<Option<bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error;
+    match Value::deserialize(d)? {
+        Value::Null => Ok(None),
+        Value::String(text) if text.is_empty() => Ok(None),
+        Value::Bool(value) => Ok(Some(value)),
+        _ => Err(D::Error::custom("expected a boolean")),
     }
 }
 
@@ -2340,11 +2371,19 @@ where
 pub struct PamSettingsPortForward {
     #[serde(default, alias = "reuse_port", skip_serializing_if = "Option::is_none")]
     pub reuse_port: Option<bool>,
-    #[serde(default = "default_empty_string")]
-    pub port: String,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_port",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub port: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub use_specified_local_port: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_port",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub local_port: Option<String>,
     #[serde(flatten, default, skip_serializing_if = "UnmodeledKeys::is_empty")]
     pub extra: UnmodeledKeys,
@@ -2354,7 +2393,7 @@ impl PamSettingsPortForward {
     pub fn new(port: String, reuse_port: bool) -> Self {
         PamSettingsPortForward {
             reuse_port: Some(reuse_port),
-            port,
+            port: Some(port).filter(|port| !port.is_empty()),
             use_specified_local_port: None,
             local_port: None,
             extra: UnmodeledKeys::default(),
@@ -2394,11 +2433,19 @@ pub struct PamSettingsConnection {
         skip_serializing_if = "Option::is_none"
     )]
     pub user_records: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_port",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub port: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_supply_user: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_bool",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub allow_supply_host: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recording_include_keys: Option<bool>,
@@ -2766,7 +2813,11 @@ pub struct PamSetting {
         skip_serializing_if = "Option::is_none"
     )]
     pub connection: Option<PamSettingsConnection>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_bool",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub allow_supply_host: Option<bool>,
 }
 

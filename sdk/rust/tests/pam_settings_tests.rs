@@ -278,7 +278,7 @@ fn unknown_connection_keys_survive_a_typed_edit() {
 fn unknown_port_forward_keys_survive_a_typed_edit() {
     let input = json!({"port": "5432", "reusePort": false, "allowKeeperDBProxy": true});
     let mut parsed: PamSettingsPortForward = serde_json::from_value(input.clone()).unwrap();
-    parsed.port = "5433".to_string();
+    parsed.port = Some("5433".to_string());
     let mut expected = input;
     expected["port"] = json!("5433");
     assert_eq!(serde_json::to_value(&parsed).unwrap(), expected);
@@ -305,4 +305,50 @@ fn connection_debug_output_hides_client_key() {
         assert!(rendered.contains("protocol"), "Debug lost other fields");
         assert!(rendered.contains("public-cert"), "Debug lost other fields");
     }
+}
+
+// Web Vault discovery can omit the tunnel port. Writing "" back makes Keeper Desktop
+// use port 0 instead of the host port, so an unset port must stay unset.
+#[test]
+fn port_forward_unset_port_stays_absent() {
+    let absent = json!({ "reusePort": true });
+    assert_eq!(round_trip::<PamSettingsPortForward>(&absent), absent);
+    assert_eq!(
+        round_trip::<PamSettingsPortForward>(&json!({ "port": null })),
+        json!({})
+    );
+    assert_eq!(
+        round_trip::<PamSettingsPortForward>(&json!({ "port": "" })),
+        json!({})
+    );
+}
+
+// Commander saves ports as integers. Reads take both forms and writes use the string.
+#[test]
+fn integer_ports_read_and_write_as_strings() {
+    assert_eq!(
+        round_trip::<PamSettingsPortForward>(&json!({ "port": 3306, "localPort": 9090 })),
+        json!({ "port": "3306", "localPort": "9090" })
+    );
+    assert_eq!(
+        round_trip::<PamSettingsConnection>(&json!({ "protocol": "mysql", "port": 3306 })),
+        json!({ "protocol": "mysql", "port": "3306" })
+    );
+}
+
+// Commander writes "" for keys it omits. Each of these reads as absent.
+#[test]
+fn empty_string_settings_read_as_absent() {
+    assert_eq!(
+        round_trip::<PamSetting>(&json!({
+            "connection": "",
+            "portForward": "",
+            "allowSupplyHost": ""
+        })),
+        json!({})
+    );
+    assert_eq!(
+        round_trip::<PamSettingsConnection>(&json!({ "protocol": "ssh", "allowSupplyHost": "" })),
+        json!({ "protocol": "ssh" })
+    );
 }
