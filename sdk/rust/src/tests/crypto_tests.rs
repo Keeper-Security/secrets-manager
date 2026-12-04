@@ -1849,3 +1849,30 @@ mod fill_random_tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod padded_gcm_search_tests {
+    use crate::crypto::CryptoUtils;
+
+    fn attempts(data: &[u8]) -> usize {
+        CryptoUtils::padded_search_lengths(data).count()
+    }
+
+    /// The zero-tail search tries a fixed number of lengths, so its cost does not grow
+    /// with the input. A long run of zeros made the unbounded search run one full decrypt
+    /// for each length from 0 to the input length.
+    #[test]
+    fn search_attempts_do_not_grow_with_input_length() {
+        let at_1k = attempts(&vec![0u8; 1_000]);
+        assert_eq!(attempts(&vec![0u8; 16_000]), at_1k);
+        assert!(at_1k <= 256, "{at_1k} attempts");
+    }
+
+    /// The search never tries a length under 28 bytes (12-byte nonce plus 16-byte tag),
+    /// which cannot authenticate, and an input shorter than that has no attempt at all.
+    #[test]
+    fn search_starts_at_the_smallest_length_that_can_authenticate() {
+        assert_eq!(*CryptoUtils::padded_search_lengths(&[0u8; 100]).start(), 28);
+        assert_eq!(attempts(&[1u8; 20]), 0);
+    }
+}

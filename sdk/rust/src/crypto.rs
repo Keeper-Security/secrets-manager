@@ -1133,6 +1133,40 @@ impl CryptoUtils {
         Ok(decrypted_plaintext)
     }
 
+    /// The lengths that `decrypt_aes_gcm_padded` tries, in order. Each one costs a full
+    /// AES-GCM decrypt, so the size of this range is the cost of the search.
+    pub(crate) fn padded_search_lengths(data: &[u8]) -> std::ops::RangeInclusive<usize> {
+        const MIN_GCM_LEN: usize = 12 + 16;
+        const MAX_RESTORED_ZEROS: usize = 255;
+
+        let stripped_len = data.iter().rposition(|b| *b != 0).map_or(0, |i| i + 1);
+        let first_len = stripped_len.max(MIN_GCM_LEN);
+        let last_len = (stripped_len + MAX_RESTORED_ZEROS).min(data.len());
+        first_len..=last_len
+    }
+
+    /// Decrypts AES-GCM data that the server may have zero-padded (an NSF folder name is
+    /// padded to 255 bytes).
+    ///
+    /// A GCM tag can end in 0x00, so stripping every trailing zero can cut into the real
+    /// ciphertext. The tag authenticates only at the true length, so this tries the
+    /// stripped length and adds one zero back at a time. The first length that
+    /// authenticates is the result.
+    ///
+    /// The search starts at 28 bytes (12-byte nonce plus 16-byte tag, the smallest value
+    /// that can authenticate) and adds back at most 255 zero bytes, the same bounds as the
+    /// JavaScript SDK. Without them, a long input of zeros costs one full decrypt for each
+    /// length.
+    pub fn decrypt_aes_gcm_padded(data: &[u8], key_bytes: &[u8]) -> Result<Vec<u8>, KSMRError> {
+        Self::padded_search_lengths(data)
+            .find_map(|len| Self::decrypt_aes(&data[..len], key_bytes).ok())
+            .ok_or_else(|| {
+                KSMRError::CryptoError(
+                    "AES-GCM data did not authenticate at any length".to_string(),
+                )
+            })
+    }
+
     /// Encrypts data using AES-256 in CBC (Cipher Block Chaining) mode.
     ///
     /// This function encrypts the provided plaintext data using AES-256 in CBC mode with a 32-byte key.
