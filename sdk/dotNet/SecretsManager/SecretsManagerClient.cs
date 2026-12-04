@@ -1108,6 +1108,8 @@ namespace SecretsManager
             return index < 0 ? int.MaxValue : index;
         }
 
+        private const string NsfFolderListHint = "To create a record in an NSF (Keeper Drive) folder, pass the folder list from GetFolders(options, true).";
+
         public static async Task<string> CreateSecret(SecretsManagerOptions options, string folderUid, KeeperRecordData recordData, KeeperSecrets secrets = null)
         {
             secrets ??= await GetSecrets(options);
@@ -1118,11 +1120,21 @@ namespace SecretsManager
                 throw new Exception($"Unable to create record - folder key for {folderUid} not found");
             }
 
-            var payload = PrepareCreatePayload(options.Storage, new CreateOptions(folderUid), recordData, recordFromFolder.FolderKey);
+            // The server takes the Drive path when the target folder is NSF, and that path rejects the
+            // owner-key body of a classic create. A record that GetSecrets read from an NSF folder has IsDrive.
+            var createOptions = new CreateOptions(folderUid);
+            var payload = recordFromFolder.IsDrive
+                ? PrepareCreateDrivePayload(options.Storage, createOptions, recordData, recordFromFolder.FolderKey)
+                : PrepareCreatePayload(options.Storage, createOptions, recordData, recordFromFolder.FolderKey);
             await PostQuery(options, "create_secret", payload);
             return payload.recordUid;
         }
 
+        /// <summary>
+        /// Creates a record in a shared folder, in a subfolder, or in an NSF (Keeper Drive) folder.
+        /// The default folder list does not hold NSF folders. To create a record in an NSF folder, pass
+        /// the list from <c>GetFolders(options, true)</c> as <paramref name="folders"/>.
+        /// </summary>
         public static async Task<string> CreateSecret2(SecretsManagerOptions options, CreateOptions createOptions, KeeperRecordData recordData, KeeperFolder[] folders = null)
         {
             folders ??= await GetFolders(options);
@@ -1145,13 +1157,13 @@ namespace SecretsManager
                 var sharedFolder = folders.FirstOrDefault(x => x.FolderUid == createOptions.FolderUid);
                 if (sharedFolder?.FolderKey == null)
                 {
-                    throw new Exception($"Unable to create record - folder key for {createOptions.FolderUid} not found");
+                    throw new Exception($"Unable to create record - folder key for {createOptions.FolderUid} not found. {NsfFolderListHint}");
                 }
                 // An NSF folder holds only NSF folders, so the target is one that the list does not have.
                 // Wrapping with the root key would make a record that nobody can read.
                 if (sharedFolder.IsDrive)
                 {
-                    throw new Exception($"Unable to create record - folder key for {targetUid} not found");
+                    throw new Exception($"Unable to create record - folder key for {targetUid} not found. {NsfFolderListHint}");
                 }
                 payload = PrepareCreatePayload(options.Storage, createOptions, recordData, sharedFolder.FolderKey);
             }
