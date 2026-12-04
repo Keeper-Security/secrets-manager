@@ -226,14 +226,24 @@ module KeeperSecretsManager
             end
           end
 
-          # Decrypt folder data if present. Root folders keep the existing CBC path -
-          # all current NSF roots have CBC-encrypted data, so use_gcm stays false there.
           folder_name = ''
           if encrypted_folder['data'] && !encrypted_folder['data'].empty?
             data_encrypted = Utils.base64_to_bytes(encrypted_folder['data'])
-            data_json = use_gcm ? Crypto.decrypt_aes_gcm(data_encrypted, folder_key) : Crypto.decrypt_aes_cbc(data_encrypted, folder_key)
-            data = JSON.parse(data_json)
-            folder_name = data['name'] || ''
+            root = !folder_parent || folder_parent.empty?
+            if root
+              data_json, use_gcm = decrypt_root_folder_data(data_encrypted, folder_key)
+              unless data_json
+                @logger.error("Cannot read the data of folder #{folder_uid}")
+                next
+              end
+            else
+              data_json = use_gcm ? Crypto.decrypt_aes_gcm(data_encrypted, folder_key) : Crypto.decrypt_aes_cbc(data_encrypted, folder_key)
+            end
+            begin
+              folder_name = JSON.parse(data_json)['name'] || ''
+            rescue StandardError
+              raise unless root && use_gcm
+            end
           end
 
           # Create folder object
@@ -1195,6 +1205,7 @@ module KeeperSecretsManager
         # Get folder name - either from encrypted data or direct field
         folder_name = ''
         folder_type = nil
+        root_gcm = false
 
         # Check if there's a direct name field (unencrypted)
         if encrypted_folder['name']
@@ -1204,9 +1215,19 @@ module KeeperSecretsManager
           # Decrypt folder data if present
           begin
             data_encrypted = Utils.base64_to_bytes(encrypted_folder['data'])
-            # Folder data always uses CBC
-            data_json = Crypto.decrypt_aes_cbc(data_encrypted, folder_key)
-            data = JSON.parse(data_json)
+            if folder_parent.nil? || folder_parent.empty?
+              data_json, root_gcm = decrypt_root_folder_data(data_encrypted, folder_key)
+              raise DecryptionError, 'Folder data is neither AES-GCM nor AES-CBC' unless data_json
+            else
+              data_json = Crypto.decrypt_aes_cbc(data_encrypted, folder_key)
+            end
+            begin
+              data = JSON.parse(data_json)
+            rescue StandardError
+              raise unless root_gcm
+
+              data = {}
+            end
             folder_name = data['name'] || ''
             folder_type = data['folderType']
             @logger.debug("Successfully decrypted folder #{folder_uid}: #{folder_name}")
@@ -1241,8 +1262,26 @@ module KeeperSecretsManager
           'folderType' => folder_type,
           'folderKey' => folder_key,
           'parent' => folder_parent,
-          'records' => folder_records
+          'records' => folder_records,
+          'useGcm' => root_gcm
         )
+      end
+
+      # A root folder's data is AES-GCM for an NSF folder and AES-CBC for a classic one. Try GCM first,
+      # then CBC. Do not pick the cipher from the data length. The server pads an NSF name with zero bytes
+      # up to 255, and a GCM tag or a CBC block can end in 0x00, so trimming the zeros can cut real bytes.
+      # A GCM tag check passes only at the true length, so try each length from the trimmed value up to
+      # the full value. Returns [json, use_gcm], or nil when neither cipher reads the data.
+      def decrypt_root_folder_data(data, folder_key)
+        trimmed = data.sub(/\x00+\z/n, '').bytesize
+        (trimmed..data.bytesize).each do |length|
+          return [Crypto.decrypt_aes_gcm(data.byteslice(0, length), folder_key), true]
+        rescue StandardError
+          next
+        end
+        [Crypto.decrypt_aes_cbc(data, folder_key), false]
+      rescue StandardError
+        nil
       end
 
       # Prepare get payload

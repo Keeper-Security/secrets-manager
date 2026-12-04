@@ -2,6 +2,9 @@
 
 ## [18.0.0]
 
+### Fixed
+- **KSM-1686**: `get_folders` and `get_secrets` read the name of a top-level folder that is encrypted with AES-GCM, including a name that the server zero-padded to 255 bytes, and set `use_gcm` on the folder. A top-level folder with AES-CBC data reads as before.
+
 ## [17.2.1]
 
 ### Security
