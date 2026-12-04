@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - KSM-1044 - Fixed `GetFolders()` failing with "App key is missing from the storage" when called as the first method on a freshly bound application. `GetFolders()` now processes `encryptedAppKey` from the server binding response the same way `GetSecrets()` does.
 - KSM-1075 - Fixed `PamSettingsConnection` dropping `dbConnectionMethod` when the `pamSettings` field of a `pamDatabase` record is parsed into the typed classes. The value is now kept when the field is serialized again.
 - KSM-1775 - PowerShell module: `Set-Secret` now finds custom fields by label, as `Get-Secret` does. `Get-Secret` and `Set-Secret` now find a standard field by its type when the field label is an empty string, as on records created in Nested Share folders. `Set-Secret` on a field with no value now returns an error instead of throwing, and `Get-Secret` on a field with no value now returns null instead of throwing. When `Get-Secret` returns a whole record, a standard field with an empty label now appears under its type (for example `password`). Before, such fields all shared the key `""`.
+- KSM-1847 - `CreateFolder()` now writes a subfolder of a classic shared folder with AES-CBC, so earlier SDK versions, Commander, and the Web Vault can read it.
 
 ### Breaking Changes
 
