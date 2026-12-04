@@ -1511,3 +1511,16 @@ pub fn generate_password() -> Result<String, KSMRError> {
     let password_options_default = PasswordOptions::new();
     generate_password_with_options(password_options_default)
 }
+
+/// Pads JSON bytes with trailing spaces before AES-GCM encryption.
+///
+/// AES-GCM does not hide the plaintext length, so the data is padded to at least 384 bytes
+/// and then to a multiple of 16 bytes, the same rule that Commander uses. The server rejects
+/// NSF (Keeper Drive) record data under 412 encrypted bytes (384 bytes plus the 12-byte nonce
+/// and the 16-byte tag). JSON parsers ignore trailing whitespace.
+pub fn pad_aes_gcm(data: &[u8]) -> Vec<u8> {
+    let padded_len = data.len().max(384).next_multiple_of(16);
+    let mut padded = data.to_vec();
+    padded.resize(padded_len, b' ');
+    padded
+}

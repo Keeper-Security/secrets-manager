@@ -57,6 +57,35 @@ fn client_answering(response: Value) -> SecretsManager {
     SecretsManager::new(options).expect("SecretsManager::new")
 }
 
+/// delete_folder first sends get_folders and sends only the UIDs listed there with a
+/// parent, so this mock lists each UID as a subfolder and answers the delete with `response`.
+fn folder_client_answering(subfolders: &[&str], response: Value) -> SecretsManager {
+    let listing = json!({
+        "folders": subfolders
+            .iter()
+            .map(|uid| json!({ "folderUid": uid, "parent": "test-shared-folder" }))
+            .collect::<Vec<_>>()
+    })
+    .to_string();
+    let body = response.to_string();
+    let mut options = ClientOptions::new_client_options(test_storage());
+    options.set_custom_post_function(
+        move |url: String, key: TransmissionKey, _payload: EncryptedPayload| {
+            let reply = if url.contains("get_folders") {
+                &listing
+            } else {
+                &body
+            };
+            Ok::<_, KSMRError>(KsmHttpResponse {
+                status_code: 200,
+                data: CryptoUtils::encrypt_aes_gcm(reply.as_bytes(), &key.key, None)?,
+                http_response: None,
+            })
+        },
+    );
+    SecretsManager::new(options).expect("SecretsManager::new")
+}
+
 fn uids(list: &[&str]) -> Vec<String> {
     list.iter().map(|u| u.to_string()).collect()
 }
@@ -125,7 +154,7 @@ fn delete_secret_errors_when_the_response_holds_fewer_results_than_uids() {
 /// answers an empty list for 2 UIDs. A failure with `Ok` means the short answer passes.
 #[test]
 fn delete_folder_errors_when_the_response_holds_fewer_results_than_uids() {
-    let mut sm = client_answering(json!({ "folders": [] }));
+    let mut sm = folder_client_answering(&["f-short-1", "f-short-2"], json!({ "folders": [] }));
 
     let err = sm
         .delete_folder(uids(&["f-short-1", "f-short-2"]), false)
@@ -175,12 +204,15 @@ fn delete_secret_returns_one_result_per_uid_and_logs_the_failed_one() {
 #[test]
 fn delete_folder_returns_one_result_per_uid_and_logs_the_failed_one() {
     arm_logger();
-    let mut sm = client_answering(json!({
-        "folders": [
-            { "folderUid": "f-mix-ok", "responseCode": "ok" },
-            { "folderUid": "f-mix-bad", "responseCode": "fail_reason", "errorMessage": "folder not empty" }
-        ]
-    }));
+    let mut sm = folder_client_answering(
+        &["f-mix-ok", "f-mix-bad"],
+        json!({
+            "folders": [
+                { "folderUid": "f-mix-ok", "responseCode": "ok" },
+                { "folderUid": "f-mix-bad", "responseCode": "fail_reason", "errorMessage": "folder not empty" }
+            ]
+        }),
+    );
 
     let results = sm
         .delete_folder(uids(&["f-mix-ok", "f-mix-bad"]), false)
