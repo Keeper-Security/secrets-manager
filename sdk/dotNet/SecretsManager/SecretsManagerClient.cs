@@ -253,6 +253,34 @@ namespace SecretsManager
         public DeleteFolderResponseRecord[] folders { get; set; }
     }
 
+    public class DeleteSecretResult
+    {
+        public string RecordUid { get; }
+        public string ResponseCode { get; }
+        public string ErrorMessage { get; }
+
+        public DeleteSecretResult(string recordUid, string responseCode, string errorMessage)
+        {
+            RecordUid = recordUid;
+            ResponseCode = responseCode;
+            ErrorMessage = errorMessage;
+        }
+    }
+
+    public class DeleteFolderResult
+    {
+        public string FolderUid { get; }
+        public string ResponseCode { get; }
+        public string ErrorMessage { get; }
+
+        public DeleteFolderResult(string folderUid, string responseCode, string errorMessage)
+        {
+            FolderUid = folderUid;
+            ResponseCode = responseCode;
+            ErrorMessage = errorMessage;
+        }
+    }
+
     internal class CreatePayload
     {
         public string clientVersion { get; }
@@ -414,6 +442,8 @@ namespace SecretsManager
         public DateTimeOffset? ExpiresOn { get; }
         public KeeperRecord[] Records { get; }
         public string[] Warnings { get; set; }
+        // The NSF (Keeper Drive) folders that the response lists. GetFolders(options, true) reads them.
+        internal KeeperFolder[] DriveFolders { get; set; } = Array.Empty<KeeperFolder>();
 
         public KeeperSecrets(AppData appData, DateTimeOffset? expiresOn, KeeperRecord[] records)
         {
@@ -453,6 +483,8 @@ namespace SecretsManager
         public long Revision { get; }
         public KeeperFile[] Files { get; }
         public KeeperRecordLink[] Links { get; }
+        // True when an NSF (Keeper Drive) folder holds the record. It is not a cipher signal.
+        public bool IsDrive { get; internal set; }
 
         public object FieldValue(string fieldType)
         {
@@ -523,13 +555,14 @@ namespace SecretsManager
 
     public class KeeperFolder
     {
-        public KeeperFolder(byte[] folderKey, string folderUid, string parentUid, string name, bool useGcm = false)
+        public KeeperFolder(byte[] folderKey, string folderUid, string parentUid, string name, bool useGcm = false, bool isDrive = false)
         {
             FolderKey = folderKey;
             FolderUid = folderUid;
             ParentUid = parentUid;
             Name = name;
             UseGcm = useGcm;
+            IsDrive = isDrive;
         }
 
         public byte[] FolderKey { get; }
@@ -537,6 +570,8 @@ namespace SecretsManager
         public string ParentUid { get; }
         public string Name { get; }
         public bool UseGcm { get; }
+        // True for an NSF (Keeper Drive) folder. UseGcm is a cipher flag and says nothing about NSF.
+        public bool IsDrive { get; }
     }
 
     public class KeeperFolderName
@@ -670,9 +705,22 @@ namespace SecretsManager
             return keeperSecrets;
         }
 
-        public static async Task<KeeperFolder[]> GetFolders(SecretsManagerOptions options)
+        // get_folders cannot tell an NSF (Keeper Drive) folder from a classic one, so the default result marks
+        // no folder as NSF. With includeNsf the SDK also sends one unfiltered get_secret request and adds the
+        // NSF folders it lists: each is shared directly to the application, holds at least one record, and
+        // has no parent. That request downloads every record the application can access.
+        public static async Task<KeeperFolder[]> GetFolders(SecretsManagerOptions options, bool includeNsf = false)
         {
-            return await FetchAndDecryptFolders(options);
+            var folders = await FetchAndDecryptFolders(options);
+            if (!includeNsf)
+            {
+                return folders;
+            }
+
+            var driveFolders = (await GetSecrets(options)).DriveFolders;
+            var driveUids = new HashSet<string>(driveFolders.Select(x => x.FolderUid));
+            // Only the get_secret copy has IsDrive, so it replaces a copy that get_folders listed.
+            return folders.Where(x => !driveUids.Contains(x.FolderUid)).Concat(driveFolders).ToArray();
         }
 
 
@@ -921,29 +969,102 @@ namespace SecretsManager
             await PostQuery(options, route, payload);
         }
 
-        public static async Task DeleteSecret(SecretsManagerOptions options, string[] recordsUids)
+        // The server may answer in any order. Results follow the order of the requested UIDs, and only
+        // items the server reported are returned: an item it left out is not invented.
+        public static async Task<DeleteSecretResult[]> DeleteSecret(SecretsManagerOptions options, string[] recordsUids)
         {
             var payload = PrepareDeletePayload(options.Storage, recordsUids);
             var responseData = await PostQuery(options, "delete_secret", payload);
             var response = JsonUtils.ParseJson<DeleteSecretResponse>(responseData);
-            foreach (var r in response?.records ?? Array.Empty<DeleteSecretResponseRecord>())
+            var records = response?.records ?? Array.Empty<DeleteSecretResponseRecord>();
+            foreach (var r in records)
             {
                 if (r.responseCode != "ok")
                     Console.Error.WriteLine($"Failed to delete record {r.recordUid}: {r.responseCode} {r.errorMessage}");
             }
+            return records
+                .OrderBy(r => RequestIndex(recordsUids, r.recordUid))
+                .Select(r => new DeleteSecretResult(r.recordUid, r.responseCode, r.errorMessage))
+                .ToArray();
         }
 
-        public static async Task DeleteFolder(SecretsManagerOptions options, string[] folderUids, bool forceDeletion = false)
+        // The SDK deletes only a subfolder of a shared folder. It reads get_folders first and sends only the UIDs
+        // that this response lists with a parent. For any other UID it sends nothing and gives the result that
+        // the server gives for a shared folder or for an unknown folder. An NSF (Keeper Drive) folder is not in
+        // get_folders, so it gets doesnt_exist: a server delete would move the folder and its subtree to the
+        // trash for every member, and KSM has no restore. The parent comes from the raw response, so a
+        // subfolder that the SDK cannot decrypt can still be deleted.
+        public static async Task<DeleteFolderResult[]> DeleteFolder(SecretsManagerOptions options, string[] folderUids, bool forceDeletion = false)
+        {
+            if (folderUids == null || folderUids.Length == 0)
+            {
+                return await PostDeleteFolder(options, folderUids, forceDeletion, log: true);
+            }
+
+            var (listing, _) = await FetchFoldersResponse(options);
+            var parents = new Dictionary<string, string>();
+            foreach (var f in listing.folders ?? Array.Empty<SecretsManagerResponseFolder>())
+            {
+                parents[f.folderUid] = f.parent;
+            }
+
+            var allowed = folderUids.Where(x => parents.TryGetValue(x, out var parent) && !string.IsNullOrEmpty(parent)).ToArray();
+            if (allowed.Length == folderUids.Length)
+            {
+                return await PostDeleteFolder(options, folderUids, forceDeletion, log: true);
+            }
+
+            var local = new Dictionary<string, DeleteFolderResult>();
+            foreach (var uid in folderUids.Except(allowed))
+            {
+                local[uid] = parents.ContainsKey(uid)
+                    ? new DeleteFolderResult(uid, "access_denied", $"Folder [{uid}] is a shared folder and cannot be deleted")
+                    : new DeleteFolderResult(uid, "doesnt_exist", $"Folder [{uid}] is either not associated with this device, has already been deleted, or doesn't exist");
+            }
+
+            var server = allowed.Length > 0
+                ? await PostDeleteFolder(options, allowed, forceDeletion, log: false)
+                : Array.Empty<DeleteFolderResult>();
+            var serverByUid = server.GroupBy(x => x.FolderUid).ToDictionary(g => g.Key, g => g.First());
+            var results = folderUids.Distinct()
+                .Select(uid => local.TryGetValue(uid, out var item) ? item : serverByUid.TryGetValue(uid, out var fromServer) ? fromServer : null)
+                .Where(item => item != null)
+                .ToList();
+            results.AddRange(server.Where(x => !results.Contains(x)));
+            foreach (var r in results.Where(r => r.ResponseCode != "ok"))
+            {
+                Console.Error.WriteLine($"Failed to delete folder {r.FolderUid}: {r.ResponseCode} {r.ErrorMessage}");
+            }
+            return results.ToArray();
+        }
+
+        private static async Task<DeleteFolderResult[]> PostDeleteFolder(SecretsManagerOptions options, string[] folderUids, bool forceDeletion, bool log)
         {
             var payload = PrepareDeleteFolderPayload(options.Storage, folderUids, forceDeletion);
             var responseData = await PostQuery(options, "delete_folder", payload);
             var response = JsonUtils.ParseJson<DeleteFolderResponseBody>(responseData);
-            foreach (var f in response?.folders ?? Array.Empty<DeleteFolderResponseRecord>())
+            var folders = response?.folders ?? Array.Empty<DeleteFolderResponseRecord>();
+            if (log)
             {
-                if (f.responseCode != "ok")
-                    Console.Error.WriteLine($"Failed to delete folder {f.folderUid}: {f.responseCode} {f.errorMessage}");
+                foreach (var f in folders)
+                {
+                    if (f.responseCode != "ok")
+                        Console.Error.WriteLine($"Failed to delete folder {f.folderUid}: {f.responseCode} {f.errorMessage}");
+                }
             }
+            return folders
+                .OrderBy(f => RequestIndex(folderUids, f.folderUid))
+                .Select(f => new DeleteFolderResult(f.folderUid, f.responseCode, f.errorMessage))
+                .ToArray();
         }
+
+        private static int RequestIndex(string[] requested, string uid)
+        {
+            var index = Array.IndexOf(requested, uid);
+            return index < 0 ? int.MaxValue : index;
+        }
+
+        private const string NsfFolderListHint = "To create a record in an NSF (Keeper Drive) folder, pass the folder list from GetFolders(options, true).";
 
         public static async Task<string> CreateSecret(SecretsManagerOptions options, string folderUid, KeeperRecordData recordData, KeeperSecrets secrets = null)
         {
@@ -955,22 +1076,53 @@ namespace SecretsManager
                 throw new Exception($"Unable to create record - folder key for {folderUid} not found");
             }
 
-            var payload = PrepareCreatePayload(options.Storage, new CreateOptions(folderUid), recordData, recordFromFolder.FolderKey);
+            // The server takes the Drive path when the target folder is NSF, and that path rejects the
+            // owner-key body of a classic create. A record that GetSecrets read from an NSF folder has IsDrive.
+            var createOptions = new CreateOptions(folderUid);
+            var payload = recordFromFolder.IsDrive
+                ? PrepareCreateDrivePayload(options.Storage, createOptions, recordData, recordFromFolder.FolderKey)
+                : PrepareCreatePayload(options.Storage, createOptions, recordData, recordFromFolder.FolderKey);
             await PostQuery(options, "create_secret", payload);
             return payload.recordUid;
         }
 
+        /// <summary>
+        /// Creates a record in a shared folder, in a subfolder, or in an NSF (Keeper Drive) folder.
+        /// The default folder list does not hold NSF folders. To create a record in an NSF folder, pass
+        /// the list from <c>GetFolders(options, true)</c> as <paramref name="folders"/>.
+        /// </summary>
         public static async Task<string> CreateSecret2(SecretsManagerOptions options, CreateOptions createOptions, KeeperRecordData recordData, KeeperFolder[] folders = null)
         {
             folders ??= await GetFolders(options);
 
-            var sharedFolder = folders.FirstOrDefault(x => x.FolderUid == createOptions.FolderUid);
-            if (sharedFolder?.FolderKey == null)
+            // The server wraps the record key of an NSF record with the key of the target folder: the
+            // subfolder when one is given, else the folder. A classic record uses the shared folder key.
+            var targetUid = string.IsNullOrEmpty(createOptions.SubFolderUid) ? createOptions.FolderUid : createOptions.SubFolderUid;
+            var target = folders.FirstOrDefault(x => x.FolderUid == targetUid);
+            CreatePayload payload;
+            if (target is { IsDrive: true })
             {
-                throw new Exception($"Unable to create record - folder key for {createOptions.FolderUid} not found");
+                if (target.FolderKey == null)
+                {
+                    throw new Exception($"Unable to create record - folder key for {targetUid} not found");
+                }
+                payload = PrepareCreateDrivePayload(options.Storage, createOptions, recordData, target.FolderKey);
             }
-
-            var payload = PrepareCreatePayload(options.Storage, createOptions, recordData, sharedFolder.FolderKey);
+            else
+            {
+                var sharedFolder = folders.FirstOrDefault(x => x.FolderUid == createOptions.FolderUid);
+                if (sharedFolder?.FolderKey == null)
+                {
+                    throw new Exception($"Unable to create record - folder key for {createOptions.FolderUid} not found. {NsfFolderListHint}");
+                }
+                // An NSF folder holds only NSF folders, so the target is one that the list does not have.
+                // Wrapping with the root key would make a record that nobody can read.
+                if (sharedFolder.IsDrive)
+                {
+                    throw new Exception($"Unable to create record - folder key for {targetUid} not found. {NsfFolderListHint}");
+                }
+                payload = PrepareCreatePayload(options.Storage, createOptions, recordData, sharedFolder.FolderKey);
+            }
             await PostQuery(options, "create_secret", payload);
             return payload.recordUid;
         }
@@ -979,7 +1131,15 @@ namespace SecretsManager
         {
             folders ??= await GetFolders(options);
 
+            // A folder that a KSM client creates in an NSF folder is not shared with the application, so
+            // refuse before any request. The server stays the authorization control.
             var sharedFolder = folders.FirstOrDefault(x => x.FolderUid == createOptions.FolderUid);
+            var targetUid = string.IsNullOrEmpty(createOptions.SubFolderUid) ? createOptions.FolderUid : createOptions.SubFolderUid;
+            if (sharedFolder?.IsDrive == true || folders.Any(x => x.FolderUid == targetUid && x.IsDrive))
+            {
+                throw new Exception("Unable to create folder - the SDK cannot create a folder in an NSF (Keeper Drive) folder.");
+            }
+
             if (sharedFolder?.FolderKey == null)
             {
                 throw new Exception($"Unable to create folder - folder key for {createOptions.FolderUid} not found");
@@ -993,6 +1153,12 @@ namespace SecretsManager
         public static async Task UpdateFolder(SecretsManagerOptions options, string folderUid, string folderName, KeeperFolder[] folders = null)
         {
             folders ??= await GetFolders(options);
+
+            // The rename request carries only the name, so it would erase other folder data such as the color.
+            if (folders.Any(x => x.FolderUid == folderUid && x.IsDrive))
+            {
+                throw new Exception("Unable to update folder - the SDK cannot update an NSF (Keeper Drive) folder.");
+            }
 
             var sharedFolder = folders.FirstOrDefault(x => x.FolderUid == folderUid);
             if (sharedFolder?.FolderKey == null)
@@ -1123,6 +1289,7 @@ namespace SecretsManager
                 }
             }
 
+            var driveFolders = new Dictionary<string, KeeperFolder>();
             var records = new List<KeeperRecord>();
             if (response.records != null)
             {
@@ -1148,7 +1315,13 @@ namespace SecretsManager
                     try
                     {
                         var folderKey = CryptoUtils.Decrypt(folder.folderKey, appKey);
-                        foreach (var record in folder.records)
+                        if (!string.IsNullOrEmpty(folder.data))
+                        {
+                            // A repeated UID keeps the later entry
+                            driveFolders[folder.folderUid] = new KeeperFolder(folderKey, folder.folderUid, null,
+                                ReadNsfFolderName(folder.data, folderKey), useGcm: true, isDrive: true);
+                        }
+                        foreach (var record in folder.records ?? Array.Empty<SecretsManagerResponseRecord>())
                         {
                             try
                             {
@@ -1169,6 +1342,18 @@ namespace SecretsManager
                 }
             }
 
+            // In get_secret only an NSF folder entry has "data". Read it from the raw response so a folder
+            // the SDK cannot decrypt still marks its records.
+            var driveRecordUids = new HashSet<string>(
+                (response.folders ?? Array.Empty<SecretsManagerResponseFolder>())
+                .Where(f => !string.IsNullOrEmpty(f.data))
+                .SelectMany(f => f.records ?? Array.Empty<SecretsManagerResponseRecord>())
+                .Select(r => r.recordUid));
+            foreach (var record in records)
+            {
+                record.IsDrive = driveRecordUids.Contains(record.RecordUid);
+            }
+
             var appData = response.appData == null
                 ? null :
                 JsonUtils.ParseJson<AppData>(CryptoUtils.Decrypt(CryptoUtils.WebSafe64ToBytes(response.appData), appKey));
@@ -1177,6 +1362,7 @@ namespace SecretsManager
             {
                 secrets.Warnings = response.warnings;
             }
+            secrets.DriveFolders = driveFolders.Values.ToArray();
             return new Tuple<KeeperSecrets, bool>(secrets, justBound);
         }
 
@@ -1207,6 +1393,12 @@ namespace SecretsManager
 
         private static async Task<KeeperFolder[]> FetchAndDecryptFolders(SecretsManagerOptions options)
         {
+            var (response, appKey) = await FetchFoldersResponse(options);
+            return DecryptFolders(response, appKey);
+        }
+
+        private static async Task<(SecretsManagerResponse Response, byte[] AppKey)> FetchFoldersResponse(SecretsManagerOptions options)
+        {
             var storage = options.Storage;
             var payload = PrepareGetPayload(storage, null);
             var responseData = await PostQuery(options, "get_folders", payload);
@@ -1236,6 +1428,11 @@ namespace SecretsManager
                 }
             }
 
+            return (response, appKey);
+        }
+
+        private static KeeperFolder[] DecryptFolders(SecretsManagerResponse response, byte[] appKey)
+        {
             if (response.folders == null)
             {
                 return new KeeperFolder[] {};
@@ -1271,10 +1468,28 @@ namespace SecretsManager
                         }
                     }
 
-                    // Root folders keep the existing path: key via GCM (appKey wrap), data via CBC -
-                    // all current NSF roots have CBC-encrypted data, so useGcm stays false here.
-                    var folderNameJson = CryptoUtils.Decrypt(folder.data, folderKey, !useGcm);
-                    var folderName = JsonUtils.ParseJson<KeeperFolderName>(folderNameJson);
+                    byte[] folderNameJson;
+                    if (folder.parent == null)
+                    {
+                        (folderNameJson, useGcm) = DecryptRootFolderData(CryptoUtils.Base64ToBytes(folder.data), folderKey);
+                    }
+                    else
+                    {
+                        folderNameJson = CryptoUtils.Decrypt(folder.data, folderKey, !useGcm);
+                    }
+
+                    KeeperFolderName folderName;
+                    try
+                    {
+                        folderName = JsonUtils.ParseJson<KeeperFolderName>(folderNameJson);
+                    }
+                    catch when (folder.parent == null && useGcm)
+                    {
+                        // A passed GCM tag proves the holder of the folder key wrote these bytes. Keep the
+                        // folder and its key so it can still be renamed. The parse error is not kept
+                        // because it would echo the bytes.
+                        folderName = new KeeperFolderName { name = "" };
+                    }
                     folders.Add(new KeeperFolder(folderKey, folder.folderUid, folder.parent, folderName.name, useGcm));
                 }
                 catch (Exception ex)
@@ -1283,6 +1498,68 @@ namespace SecretsManager
                 }
             }
             return folders.ToArray();
+        }
+
+        // An NSF folder name is AES-GCM, zero-padded by the server. A name that does not decrypt or parse gives
+        // an empty name and keeps the folder, because the folder key is still good. The error is not kept
+        // because it would echo bytes.
+        private static string ReadNsfFolderName(string data, byte[] folderKey)
+        {
+            try
+            {
+                var (json, useGcm) = DecryptRootFolderData(CryptoUtils.Base64ToBytes(data), folderKey);
+                return useGcm ? JsonUtils.ParseJson<KeeperFolderName>(json)?.name ?? "" : "";
+            }
+            catch
+            {
+                return "";
+            }
+        }
+
+        // An AES-GCM value is a 12-byte nonce, the ciphertext and a 16-byte tag, so nothing shorter can be one.
+        private const int GcmMinLength = 28;
+        // Bounds the decrypts spent on a long run of trailing zero bytes.
+        private const int MaxGcmTrimRetries = 255;
+
+        // A folder with no parent has no wrapped-key size to name its data cipher, and the server sends an NSF
+        // root as AES-GCM zero-padded to 255 bytes. So the GCM tag check decides, never the length of the data.
+        // Try the whole value, then each length from the zero-trimmed value upward: a tag can end in 0x00, so
+        // the trimmed value can be too short, and the first length whose tag passes is the real one.
+        // If no length authenticates, the whole value is a classic AES-CBC root. CBC gets the untrimmed bytes
+        // because a CBC ciphertext that ends in 0x00 would be damaged by trimming.
+        private static (byte[] Decrypted, bool UseGcm) DecryptRootFolderData(byte[] data, byte[] folderKey)
+        {
+            var trimmed = data.Length;
+            while (trimmed > 0 && data[trimmed - 1] == 0)
+            {
+                trimmed--;
+            }
+
+            var lengths = new List<int> { data.Length };
+            for (int length = Math.Max(trimmed, GcmMinLength), retries = 0;
+                 length < data.Length && retries < MaxGcmTrimRetries;
+                 length++, retries++)
+            {
+                lengths.Add(length);
+            }
+
+            foreach (var length in lengths)
+            {
+                if (length < GcmMinLength)
+                {
+                    continue;
+                }
+                try
+                {
+                    return (CryptoUtils.Decrypt(data.Take(length).ToArray(), folderKey), true);
+                }
+                catch
+                {
+                    // A failed tag check only means this length is not the real one.
+                }
+            }
+
+            return (CryptoUtils.Decrypt(data, folderKey, true), false);
         }
 
         private static byte[] GetSharedFolderKey(List<KeeperFolder> folders, SecretsManagerResponseFolder[] responseFolders, string parent)
@@ -1433,6 +1710,38 @@ namespace SecretsManager
             return new CreatePayload(GetClientVersion(), clientId,
                 CryptoUtils.WebSafe64FromBytes(recordUid), CryptoUtils.BytesToBase64(encryptedRecordKey),
                 createOptions.FolderUid, CryptoUtils.BytesToBase64(encryptedFolderKey),
+                CryptoUtils.WebSafe64FromBytes(encryptedRecord), createOptions.SubFolderUid);
+        }
+
+        // The server rejects NSF record data under 412 encrypted bytes. Pad the JSON with trailing spaces to
+        // 384 bytes (then to a multiple of 16), which a JSON parser ignores. Nothing but ciphertext leaves
+        // the client: the record key goes out wrapped with the folder key, and there is no owner-key copy.
+        private static CreatePayload PrepareCreateDrivePayload(IKeyValueStorage storage, CreateOptions createOptions, KeeperRecordData recordData, byte[] folderKey)
+        {
+            var clientId = storage.GetString(KeyClientId);
+            if (clientId == null)
+            {
+                throw new Exception("Client Id is missing from the configuration");
+            }
+
+            var recordBytes = JsonUtils.SerializeJson(recordData);
+            var paddedLength = Math.Max(384, recordBytes.Length);
+            paddedLength += (16 - paddedLength % 16) % 16;
+            var padded = new byte[paddedLength];
+            for (var i = 0; i < padded.Length; i++)
+            {
+                padded[i] = (byte)' ';
+            }
+            Array.Copy(recordBytes, padded, recordBytes.Length);
+
+            var recordKey = CryptoUtils.GetRandomBytes(32);
+            var recordUid = CryptoUtils.GetUidBytes();
+            var encryptedRecord = CryptoUtils.Encrypt(padded, recordKey);
+            var wrappedRecordKey = CryptoUtils.Encrypt(recordKey, folderKey);
+
+            return new CreatePayload(GetClientVersion(), clientId,
+                CryptoUtils.WebSafe64FromBytes(recordUid), CryptoUtils.BytesToBase64(wrappedRecordKey),
+                createOptions.FolderUid, null,
                 CryptoUtils.WebSafe64FromBytes(encryptedRecord), createOptions.SubFolderUid);
         }
 
