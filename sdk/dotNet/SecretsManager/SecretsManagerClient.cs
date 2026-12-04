@@ -108,6 +108,14 @@ namespace SecretsManager
         public KeeperThrottleException(string message) : base(message) { }
     }
 
+    internal class FolderParentCycleException : Exception
+    {
+        public FolderParentCycleException(string folderUid)
+            : base($"Folder parent chain has a cycle that closes at {folderUid}")
+        {
+        }
+    }
+
     public class EncryptedPayload
     {
         public byte[] Payload { get; }
@@ -1255,7 +1263,7 @@ namespace SecretsManager
                     }
                     else
                     {
-                        var sharedFolderKey = GetSharedFolderKey(folders, response.folders, folder.parent);
+                        var sharedFolderKey = GetSharedFolderKey(folders, response.folders, folder.folderUid, folder.parent);
                         var folderKeyBytes = CryptoUtils.Base64ToBytes(folder.folderKey);
                         // GCM-wrapped subfolder keys are 60 bytes (12-byte nonce + 32-byte key + 16-byte tag);
                         // legacy CBC-wrapped keys are 64 bytes (16-byte IV + 48-byte padded ciphertext) - always
@@ -1285,10 +1293,20 @@ namespace SecretsManager
             return folders.ToArray();
         }
 
-        private static byte[] GetSharedFolderKey(List<KeeperFolder> folders, SecretsManagerResponseFolder[] responseFolders, string parent)
+        // The server data is not trusted to be a tree. A visited set ends the walk on a cycle of any length,
+        // including a folder that names itself as its parent. The error names only the UID where the cycle
+        // closes. A skip line must not depend on the exception message, so the type is what tells a cycle from
+        // a missing parent. Do not replace it with a plain Exception.
+        private static byte[] GetSharedFolderKey(List<KeeperFolder> folders, SecretsManagerResponseFolder[] responseFolders, string folderUid, string parent)
         {
+            var visited = new HashSet<string> { folderUid };
             while (true)
             {
+                if (!visited.Add(parent))
+                {
+                    throw new FolderParentCycleException(parent);
+                }
+
                 var parentFolder = responseFolders.FirstOrDefault(x => x.folderUid == parent);
                 if (parentFolder == null)
                 {
