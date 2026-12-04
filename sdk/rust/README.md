@@ -20,7 +20,7 @@ Add this to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-keeper-secrets-manager-core = "17.4.0"
+keeper-secrets-manager-core = "18.0.0"
 ```
 
 Version 17.4.0 changes the `p256` and `ecdsa` types in the public API. See the [CHANGELOG](CHANGELOG.md) for the upgrade steps.
@@ -529,10 +529,17 @@ println!("Folder renamed");
 
 ```rust
 // Delete empty folder
-secrets_manager.delete_folder(vec!["FOLDER_UID".to_string()], false)?;
+let results = secrets_manager.delete_folder(vec!["FOLDER_UID".to_string()], false)?;
 
 // Force delete non-empty folder
-secrets_manager.delete_folder(vec!["FOLDER_UID".to_string()], true)?;
+let results = secrets_manager.delete_folder(vec!["FOLDER_UID".to_string()], true)?;
+
+// The call returns one result per folder UID. Check each responseCode.
+for result in &results {
+    if result.get("responseCode").and_then(|v| v.as_str()) != Some("ok") {
+        println!("Failed to delete {:?}: {:?}", result.get("folderUid"), result.get("errorMessage"));
+    }
+}
 ```
 
 ## Advanced Features
@@ -696,7 +703,7 @@ See `examples/manual_tests/README.md` for detailed setup instructions.
 - `KSM_CONFIG` - Base64-encoded JSON configuration (overrides file storage)
 - `KSM_CACHE_DIR` - Cache directory for disaster recovery caching (default: current directory)
 - `KSM_SKIP_VERIFY` - Skip SSL certificate verification (`true`/`false`)
-- `KSM_PROXY_URL` - Proxy URL used by the bare `caching_post_function` (not used by `make_caching_post_function` — configure proxy on the `reqwest::Client` builder instead)
+- `KSM_PROXY_URL` - Proxy URL used by the bare `caching_post_function` (not used by `make_caching_post_function`; configure proxy on the `reqwest::Client` builder instead)
 - `HTTP_PROXY` - HTTP proxy URL (automatically used if `proxy_url` not set)
 - `HTTPS_PROXY` - HTTPS proxy URL (automatically used if `proxy_url` not set)
 - `NO_PROXY` - Comma-separated list of hosts to exclude from proxying

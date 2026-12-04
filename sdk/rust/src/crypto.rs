@@ -125,6 +125,10 @@ pub fn pad_data(data: &[u8], block_size_var: usize) -> Vec<u8> {
 /// - `Ok(Vec<u8>)` contains the unpadded data if the padding is valid.
 /// - `Err(KSMRError)` provides an error message if the padding is invalid or if the data is empty.
 ///
+/// The padding length must be at least 1 and not larger than the data. This function does not
+/// limit it to a block size, because `pad_data` accepts any block size. For AES-CBC plaintext
+/// from `CryptoUtils::decrypt_aes_cbc`, use `CryptoUtils::unpad_binary`.
+///
 /// # Examples
 ///
 /// ```
@@ -144,7 +148,7 @@ pub fn pad_data(data: &[u8], block_size_var: usize) -> Vec<u8> {
 ///
 /// This function will return the following errors:
 /// - `KSMRError::CryptoError("Data is empty")`: If the input data is an empty slice.
-/// - `KSMRError::CryptoError("Invalid padding length: ...")`: If the padding length is out of the valid range.
+/// - `KSMRError::CryptoError("Invalid padding length")`: If the padding length is 0 or larger than the data.
 /// - `KSMRError::CryptoError("Invalid padding bytes")`: If the padding bytes are not consistent.
 pub fn unpad_data(data: &[u8]) -> Result<Vec<u8>, KSMRError> {
     let data_len = data.len();
@@ -156,6 +160,15 @@ pub fn unpad_data(data: &[u8]) -> Result<Vec<u8>, KSMRError> {
 
     let pad_len = data[data_len - 1] as usize;
 
+    // The pad length comes from decrypted bytes, so a wrong key or a cipher mismatch
+    // can make it anything. Check it before slicing; do not slice first. The message is
+    // fixed on purpose: the pad byte is decrypted data and must not reach a log.
+    // Do not add a block-size limit here: pad_data takes any block size, and this check
+    // would reject its valid output. The AES-CBC limit lives in unpad_aes_cbc.
+    if pad_len == 0 || pad_len > data_len {
+        return Err(KSMRError::CryptoError("Invalid padding length".to_string()));
+    }
+
     if !data[data_len - pad_len..]
         .iter()
         .all(|&b| b == pad_len as u8)
@@ -165,6 +178,15 @@ pub fn unpad_data(data: &[u8]) -> Result<Vec<u8>, KSMRError> {
 
     // Return the unpadded data
     Ok(data[..data_len - pad_len].to_vec())
+}
+
+/// Removes PKCS#7 padding from AES-CBC plaintext, where the pad length cannot exceed the
+/// 16-byte AES block. A larger pad byte means the key or the cipher was wrong.
+pub(crate) fn unpad_aes_cbc(data: &[u8]) -> Result<Vec<u8>, KSMRError> {
+    if data.last().is_some_and(|&b| b as usize > BLOCK_SIZE) {
+        return Err(KSMRError::CryptoError("Invalid padding length".to_string()));
+    }
+    unpad_data(data)
 }
 
 impl CryptoUtils {
@@ -658,10 +680,9 @@ impl CryptoUtils {
     #[allow(clippy::needless_doctest_main)]
     /// Generates an ECC signing key.
     ///
-    /// This function generates a random encryption key, converts it to a URL-safe Base64 string,
-    /// then converts the string into an integer. The integer is used to populate the first 16 bytes
-    /// of a 32-byte array, with the remaining 16 bytes set to zeros. This 32-byte array is then used
-    /// to create a `SigningKey` that can be used for ECC-based signing operations.
+    /// This function draws 32 random bytes and uses them as the private scalar of a `SigningKey`
+    /// that can be used for ECC-based signing operations. It returns the same result as
+    /// `generate_private_key_ecc`.
     ///
     /// # Returns
     ///
@@ -680,39 +701,15 @@ impl CryptoUtils {
     /// }
     /// ```
     ///
-    /// # Panics
-    ///
-    /// This function may panic if:
-    /// - The conversion from URL-safe Base64 string to integer fails.
-    /// - The creation of the `SigningKey` from the byte array fails.
-    ///
     /// # Notes
     ///
-    /// - The encryption key used to generate the signing key is created randomly for each call to the function, ensuring that the signing key is unique each time.
-    /// - The final `SigningKey` is based on a 32-byte array, where the first 16 bytes come from the converted integer, and the remaining 16 bytes are filled with zeros.
+    /// - The random bytes are drawn again for each call, so the signing key is unique each time.
     /// - The generated signing key is suitable for use in ECC-based cryptographic operations.
     pub fn generate_ecc_keys() -> Result<SigningKey, KSMRError> {
-        // Generate encryption key bytes
-        let encryption_key_bytes: Vec<u8> = Self::generate_encryption_key_bytes();
-
-        // Convert bytes to URL-safe Base64 string
-        let private_key_str = Self::bytes_to_url_safe_str(&encryption_key_bytes);
-
-        // Convert URL-safe Base64 string to integer
-        let encryption_key_int = Self::url_safe_str_to_int(&private_key_str).map_err(|_| {
-            KSMRError::CryptoError("Failed to convert URL-safe Base64 string to integer".into())
-        })?;
-
-        // Create a 32-byte array for the SigningKey
-        let mut key_bytes = [0u8; 32];
-
-        // Convert the BigUint encryption_key_int to bytes and copy it to the key_bytes array
-        let int_bytes = encryption_key_int.to_bytes_be(); // This gives 16 bytes
-        key_bytes.copy_from_slice(&int_bytes); // Copy the 16 bytes from the integer
-
-        // Create the SigningKey from the byte array
-        SigningKey::from_bytes((&key_bytes).into())
-            .map_err(|_| KSMRError::CryptoError("Failed to create SigningKey from bytes".into()))
+        // This body used to convert the bytes through a BigUint, which drops a leading zero byte
+        // and made the copy into the 32-byte array panic in about 1 call in 256. Do not restore
+        // that conversion. generate_private_key_ecc right-aligns the bytes.
+        Self::generate_private_key_ecc()
     }
 
     #[allow(clippy::needless_doctest_main)]
@@ -1251,8 +1248,9 @@ impl CryptoUtils {
     ///
     /// This function decrypts the provided encrypted data using AES-256 in CBC mode with a 32-byte key.
     /// The first 16 bytes of the input data are treated as the Initialization Vector (IV), and the remaining
-    /// bytes are treated as the ciphertext. After decryption, the padding is removed from the data to obtain the
-    /// original plaintext.
+    /// bytes are treated as the ciphertext. This function does not remove the padding. The decrypted data still
+    /// ends with the PKCS#7 padding, and the caller must remove it. For AES-CBC data, use
+    /// `CryptoUtils::unpad_binary`.
     ///
     /// # Parameters
     ///
@@ -1263,7 +1261,7 @@ impl CryptoUtils {
     /// # Returns
     ///
     /// This function returns a `Result`:
-    /// - `Ok(Vec<u8>)`: A vector containing the decrypted and unpadded plaintext data.
+    /// - `Ok(Vec<u8>)`: A vector containing the decrypted plaintext data, with the padding still on.
     /// - `Err(KSMRError)`: An error if the key size is invalid, the data is too short to contain an IV, or the
     ///   data length is not a multiple of 16 bytes (indicating possible encoding issues).
     ///
@@ -1272,7 +1270,6 @@ impl CryptoUtils {
     /// - Returns `KSMRError::CryptoError("Invalid key size")` if the provided `key` is not 32 bytes long.
     /// - Returns `KSMRError::CryptoError("Data too short to contain IV")` if the provided `data` is less than 16 bytes long.
     /// - Returns `KSMRError::CryptoError("Data is probably not encoded")` if the data length is not a multiple of 16 bytes.
-    /// - Returns `KSMRError::CryptoError("Unpadding failed: <error message>")` if the unpadding process fails.
     ///
     /// # Example
     ///
@@ -1289,7 +1286,7 @@ impl CryptoUtils {
     /// ```
     ///
     /// In this example, `decrypt_aes_cbc` attempts to decrypt the `encrypted_data` using the provided AES-256 key.
-    /// The decrypted data is returned after removing the padding.
+    /// The decrypted data is returned with its padding still on. Callers remove it with `CryptoUtils::unpad_binary`.
     ///
     /// # Panics
     ///
@@ -1300,7 +1297,7 @@ impl CryptoUtils {
     /// - AES-256 in CBC mode requires the key to be exactly 32 bytes. The IV must be 16 bytes in length.
     /// - The first 16 bytes of the input data are interpreted as the IV, while the rest is treated as the ciphertext.
     /// - CBC mode requires the ciphertext length to be a multiple of the AES block size (16 bytes).
-    /// - The padding is removed from the decrypted data using a custom unpadding function (`unpad_data`), which will return an error if the padding is incorrect.
+    /// - This function does not remove the PKCS#7 padding. The caller must remove it with `CryptoUtils::unpad_binary`, which returns an error if the padding is incorrect.
     pub fn decrypt_aes_cbc(data: &[u8], key: &[u8]) -> Result<Vec<u8>, KSMRError> {
         // Validate key size (32 bytes for AES-256)
         if key.len() != 32 {

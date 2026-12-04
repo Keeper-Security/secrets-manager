@@ -153,7 +153,10 @@ mod pad_data_tests {
 
 #[cfg(test)]
 mod unpad_data_tests {
-    use crate::{crypto::unpad_data, custom_error::KSMRError};
+    use crate::{
+        crypto::{pad_data, unpad_data},
+        custom_error::KSMRError,
+    };
 
     #[test]
     fn test_unpad_data_valid() {
@@ -203,6 +206,37 @@ mod unpad_data_tests {
         let data = b"Hello, World!\x02\x02"; // Invalid padding bytes
         let result = unpad_data(data);
         assert!(!result.is_err());
+    }
+
+    #[test]
+    fn test_unpad_data_pad_length_larger_than_data_returns_error() {
+        let data = b"abc\x08"; // 4 bytes, pad 8 is within the block size but exceeds the data
+        assert!(matches!(unpad_data(data), Err(KSMRError::CryptoError(_))));
+    }
+
+    #[test]
+    fn test_unpad_data_pad_length_zero_returns_error() {
+        let data = b"abcdefghijklmno\x00";
+        assert!(matches!(unpad_data(data), Err(KSMRError::CryptoError(_))));
+    }
+
+    #[test]
+    fn test_unpad_data_accepts_pad_data_output_for_block_size_20() {
+        let padded = pad_data(b"abc", 20); // ends with 17 bytes of value 17
+        assert_eq!(unpad_data(&padded).unwrap(), b"abc".to_vec());
+    }
+
+    #[test]
+    fn test_unpad_data_only_padding_returns_empty() {
+        assert_eq!(unpad_data(&[0x10u8; 16]).unwrap(), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn test_unpad_data_length_error_does_not_carry_the_pad_byte() {
+        assert_eq!(
+            unpad_data(b"abc\x08").unwrap_err(),
+            KSMRError::CryptoError("Invalid padding length".to_string())
+        );
     }
 }
 
@@ -438,6 +472,22 @@ mod generate_ecc_keys_tests {
 
         // Verify that the signature is valid
         assert!(verifying_key.verify(message, &signature).is_ok());
+    }
+
+    /// A random 32-byte value that starts with a zero byte used to make `generate_ecc_keys`
+    /// panic, because the integer round trip dropped the leading zero.
+    ///
+    /// About 1 call in 256 draws such a value. 4096 calls make a pass without the fix
+    /// vanishingly unlikely (about e^-16).
+    ///
+    /// A pass proves 4096 calls all return `Ok`. A failure with a panic in `copy_from_slice`
+    /// means the leading-zero case panics again.
+    #[test]
+    fn test_generate_ecc_keys_never_panics_on_a_leading_zero_byte() {
+        for call in 0..4096 {
+            CryptoUtils::generate_ecc_keys()
+                .unwrap_or_else(|e| panic!("call {} returned an error: {}", call, e));
+        }
     }
 
     #[test]

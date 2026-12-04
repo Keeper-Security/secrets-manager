@@ -2,6 +2,24 @@
 
 All notable changes to this project will be documented in this file.
 
+## [18.0.0]
+
+### Security
+
+- Updated `quinn-udp`, `form_urlencoded`, `pin-project-lite`, and `rustix` in `Cargo.lock`.
+- **KSM-1962**: Set minimum versions for `url`, `tokio`, `rustls`, `rustls-webpki`, and `h2`. Follow the [resolver instructions](README.md#installation) before you run `cargo update` in an existing application. The minimum Rust version stays 1.87.
+
+### Fixed
+
+- **KSM-1779**: `CryptoUtils::generate_ecc_keys` no longer panics in about 1 call in 256. When the random value started with a zero byte, the copy into the key array failed on a length mismatch. The function now returns the same result as `generate_private_key_ecc`, and the doc comment describes a 32-byte key.
+- **KSM-1063**: `get_folders` now reads a subfolder whose key is wrapped with AES-GCM (60 bytes) as well as one wrapped with AES-CBC (64 bytes). `update_folder` writes the new name in the cipher that the folder already uses.
+- **KSM-1849**: `create_folder` in a classic shared folder writes AES-CBC for the folder key and the folder name, the same format as 17.4.0. Commander and earlier SDK versions can read a folder that this release creates.
+- **KSM-1074**: `PamSettingsConnection` now has a `db_connection_method` field. Before, `pamSettings.connection` on a `pamDatabase` record lost `dbConnectionMethod` when read through this type, with no error. `PamSettingsConnection::new` keeps its signature. Code that builds the struct with a struct literal must set the new field.
+- **KSM-1083**: `get_folders` now skips a folder that it cannot decrypt, logs the folder UID, and returns the other folders. Before, one such folder made the whole call return an error. `get_folders` also no longer panics when a folder entry has no string `folderUid` and the listing holds a child folder.
+- **KSM-1784**: `unpad_data` now returns an error when the padding length is 0 or larger than the data. Before, a padding length larger than the data made it panic, and a length of 0 passed. `get_folders` no longer panics on a folder whose name data has invalid padding. When `get_folders` cannot read a folder name (the decrypt fails, the padding length is above 16, or the name is not JSON), it returns the folder with an empty name and logs the folder UID once. The folder keeps its UID, key, and parent UID, so its readable subfolders are returned too. The docs of `decrypt_aes_cbc` now say that it returns the plaintext with the padding still on.
+- **KSM-1089 / KSM-1129**: `delete_secret` now returns full per-item detail (`recordUid`, `responseCode`, `errorMessage`) for every UID passed in, success or failure, matching `delete_folder`'s existing shape. Previously it collapsed the response down to a comma-joined `String` of only the *successful* UIDs; a failed UID's `responseCode`/`errorMessage` were logged but not returned, so callers had no programmatic way to detect a partial-delete failure. Both `delete_secret` and `delete_folder` now return an error when the response holds fewer results than the UIDs sent.
+  - **Note**: this is a breaking change. `delete_secret`'s return type changes from `Result<String, KSMRError>` to `Result<Vec<HashMap<String, Value>>, KSMRError>`. Callers that treated the return value as a joined string of successful UIDs must update to inspect the `Vec<HashMap>` instead (e.g. filter on `responseCode == "ok"` to recover the old "successful UIDs" list). The now-unused `calculate_successful_deletes` helper has been removed.
+
 ## [17.4.0]
 
 ### Security
@@ -26,7 +44,7 @@ All notable changes to this project will be documented in this file.
 - **KSM-882**: Automatic throttle retry with exponential backoff. On HTTP 403 `{"error":"throttled"}`, `post_query` now retries up to 5 times with exponentially increasing delays (11s, 22s, 44s, 88s, 176s) plus ±25% jitter, honoring `retry_after` from the response when present; returns the new `KSMRError::Throttled` once retries are exhausted. Existing key-rotation retry behavior is unchanged.
 - **KSM-904**: Connect to isolated deployments whose server uses a non-standard public key that is not built into the SDK. Supply the custom key in any of three ways: an extended one-time token in the 4-segment format `<region>:clientKey:keyId:serverPublicKeyBase64`, the `serverPublicKey` config field, or programmatically with `ClientOptions::set_server_public_key()` / `set_server_public_key_id()` (programmatic values take precedence). Region keywords for isolated deployments are now recognized server identifiers. While a custom key is in use, server-pushed key-rotation hints are ignored so the custom key is preserved.
 - **KSM-997 / KSM-1009**: Typed access to a record's linked PAM credentials through `Record::get_links()`, which returns `KeeperRecordLink` values; the raw `links` field remains available unchanged. Each link exposes permission flags (`allows_rotation`, `allows_connections`, `allows_port_forwards`, `allows_session_recording`, `allows_typescript_recording`, `allows_remote_browser_isolation`, `ai_enabled`, `ai_session_terminate`), credential flags (`is_admin_user`, `is_launch_credential`, `is_iam_user`, `belongs_to`, `no_update_services`, `rotates_on_termination`), and structured settings (`get_allowed_settings`, `get_rotation_settings`, `get_meta_data`, `get_ai_settings_data`, `get_jit_settings_data`, `get_link_data`). Encrypted AI/JIT settings are decrypted with the record key, and the complete original payload is preserved so fields newer than this release are never dropped.
-- **KSM-999**: `KeeperFile::save_to_file(path)` — downloads (if needed) and writes a decrypted file to disk in one call; accepts `&str`, `String`, `&Path`, or `PathBuf`.
+- **KSM-999**: `KeeperFile::save_to_file(path)` downloads (if needed) and writes a decrypted file to disk in one call; it accepts `&str`, `String`, `&Path`, or `PathBuf`.
 
 ### Fixed
 
@@ -35,23 +53,23 @@ All notable changes to this project will be documented in this file.
 ### Changed
 
 - **KSM-999**: Read-only string parameters now accept `impl AsRef<str>` (`get_notation`, `get_notation_result`, `create_secret`, `update_folder`) and `KeeperFile::save_file` accepts `impl AsRef<Path>`; constructors accept `impl Into<String>` (`ClientOptions::new`, `RecordCreate::new`, `KeeperField::new`, `complete_transaction`). You can now pass a `&str` where a `String` was previously required; existing `String` callers compile unchanged.
-- **KSM-891/892/893**: Optional functionality moved behind Cargo features — log initialization is now the `tracing-init` feature and blocking HTTP is the `blocking` feature (both still included in `default`). Building with `default-features = false` no longer pulls them in.
+- **KSM-891/892/893**: Optional functionality moved behind Cargo features: log initialization is now the `tracing-init` feature and blocking HTTP is the `blocking` feature (both still included in `default`). Building with `default-features = false` no longer pulls them in.
 - **KSM-1000**: The `totp` feature can now be turned off. It was previously impossible to disable because core functionality depended on it; that dependency has been removed.
 
 ### Documentation
 
-- **KSM-973**: `SecretsManager::new()` now documents the deferred bind contract — the one-time token is redeemed on the first network call, not in the constructor. Callers that persist config to external storage (OS keychain, AWS Secrets Manager, etc.) should call `get_secrets(vec![])` immediately after `new()` to force the bind before exporting.
+- **KSM-973**: `SecretsManager::new()` now documents the deferred bind contract: the one-time token is redeemed on the first network call, not in the constructor. Callers that persist config to external storage (OS keychain, AWS Secrets Manager, etc.) should call `get_secrets(vec![])` immediately after `new()` to force the bind before exporting.
 
 ## [17.2.0]
 
 ### Security
 
 - **reqwest 0.12 → 0.13.3** (KSM-922): resolves four `rustls-webpki` advisories
-  - GHSA-82J2-J2CH-GFR8 (High) — certificate validation bypass
+  - GHSA-82J2-J2CH-GFR8 (High): certificate validation bypass
   - GHSA-PWJX-7F5V-R8JG, GHSA-XGP8-6FX6-WHRG, GHSA-965H-77QH-FMWD (Low/Medium)
 - **openssl 0.10.75 → 0.10.78**: resolves four Critical CVEs
-  - CVE-2026-41676, CVE-2026-41677, CVE-2026-41678, CVE-2026-41681 (CVSS 9.1–9.8)
-- **TLS backend**: reqwest 0.13 switches from ring-backed rustls to `aws-lc-rs`-backed rustls — the required foundation for FIPS 140-3 compliance in the Rust SDK
+  - CVE-2026-41676, CVE-2026-41677, CVE-2026-41678, CVE-2026-41681 (CVSS 9.1-9.8)
+- **TLS backend**: reqwest 0.13 switches from ring-backed rustls to `aws-lc-rs`-backed rustls, the required foundation for FIPS 140-3 compliance in the Rust SDK
 
 ### Fixed
 
@@ -62,7 +80,7 @@ All notable changes to this project will be documented in this file.
 - **KSM-812**: `get_folders()` consumed `SecretsManager` by value, preventing any subsequent call on the same instance without cloning first
   - Signature changed from `self` to `&mut self` to match `get_secrets()`, `create_secret()`, and the rest of the API
   - **Note**: this is a breaking change for callers that relied on the consuming signature (e.g. via turbofish or trait bounds); the fix is to remove any `.clone()` added to work around the original bug
-- **KSM-925**: Three internal callsites (`update_folder`, `create_folder`, `create_secret`) were still calling `self.clone().get_folders()` after KSM-812 fixed the signature; each clone triggered a wasted extra network round-trip on a throwaway instance — removed
+- **KSM-925**: Three internal callsites (`update_folder`, `create_folder`, `create_secret`) were still calling `self.clone().get_folders()` after KSM-812 fixed the signature; each clone triggered a wasted extra network round-trip on a throwaway instance. The clones are removed.
 - **KSM-926**: `post_function` (every API call) and `upload_file_function` (multipart file upload) each built a new `reqwest::blocking::Client` per call, leaving the same nested-runtime panic risk under `tokio::spawn_blocking` that KSM-886 fixed for file downloads; both callsites now reuse the shared client built in `SecretsManager::new()`
 - **KSM-926**: Resolved a long-standing semantic inversion of `verify_ssl_certs`: the field was assigned with two opposite conventions (constructor option vs. env var) and read with two opposite conventions (API path vs. multipart upload). The field now uniformly means "do verify", and all `danger_accept_invalid_certs` calls route through a single `skip_ssl_verify()` accessor. Net behavior change: `insecure_skip_verify=true` and `KSM_SKIP_VERIFY=true` now both correctly relax TLS verification on every HTTP path; the default (neither set) is now strict on every HTTP path
 - Proxy configuration errors (malformed URL, unsupported scheme) now surface at `SecretsManager::new()` with a clear `SecretManagerCreationError` instead of silently bypassing the proxy and sending traffic direct
@@ -70,16 +88,16 @@ All notable changes to this project will be documented in this file.
 - TLS initialisation failures now surface at `SecretsManager::new()` instead of deferring to the first API call
 - **KSM-931**: `caching::caching_post_function` built a new `reqwest::blocking::Client` on every API call, leaving the same nested-runtime panic risk under `tokio::spawn_blocking` that KSM-886 / KSM-926 fixed for the standard paths
   - Fix: new `caching::make_caching_post_function(client)` factory captures a `reqwest::blocking::Client` built outside any async context and reuses it across all calls; the bare `caching_post_function` is retained for synchronous callers but its docs now warn against use under async runtimes
-  - **Note**: `CustomPostFunction` is now `Arc<dyn Fn(...) + Send + Sync>` instead of a bare `fn` pointer — minor breaking change for callers that stored the alias directly; existing `options.set_custom_post_function(my_fn)` call sites compile unchanged because bare `fn` implements `Fn + Send + Sync + 'static`
+  - **Note**: `CustomPostFunction` is now `Arc<dyn Fn(...) + Send + Sync>` instead of a bare `fn` pointer, a minor breaking change for callers that stored the alias directly; existing `options.set_custom_post_function(my_fn)` call sites compile unchanged because bare `fn` implements `Fn + Send + Sync + 'static`
   - See: [reqwest#1017](https://github.com/seanmonstar/reqwest/issues/1017)
-- **KSM-933**: `get_secrets()` was propagating `SecretsManager.verify_ssl_certs` (positive-sense: `true` = strict) directly into `KeeperFile.skip_ssl_verify` (negative-sense: `true` = skip); in strict mode, every file attachment received `skip_ssl_verify=true` — the opposite of intended. Fix: both propagation sites (standalone record path and shared folder record path) now use the `skip_ssl_verify()` accessor, which correctly returns `!verify_ssl_certs`. Currently masked by the shared `http_client` path, but would have become a silent security regression on any future refactor.
+- **KSM-933**: `get_secrets()` was propagating `SecretsManager.verify_ssl_certs` (positive-sense: `true` = strict) directly into `KeeperFile.skip_ssl_verify` (negative-sense: `true` = skip); in strict mode, every file attachment received `skip_ssl_verify=true`, the opposite of intended. Fix: both propagation sites (standalone record path and shared folder record path) now use the `skip_ssl_verify()` accessor, which correctly returns `!verify_ssl_certs`. Currently masked by the shared `http_client` path, but would have become a silent security regression on any future refactor.
 - **KSM-936**: `RecordField::new` unconditionally wrapped the supplied `Value` in a single-element array, so callers passing a `Value::Array` (the documented way to create multi-value fields like `phone` and `securityQuestion`) produced `[[obj1, obj2]]` on the wire instead of `[obj1, obj2]`. The server stored the wrong shape, causing `keeper://UID/field/phone[1]` to return "idx out of range: 1" and records to appear single-valued to all other SDKs. Fix: input arrays pass through unchanged; `null` becomes `[]`; scalars and objects are wrapped as before.
 - **KSM-937**: `examples/manual_tests/06_caching_function.rs` still used the deprecated bare `caching::caching_post_function` after KSM-934 updated the module doc and README. Users copying the example into a tokio app would intermittently hit the KSM-886 panic. Updated to build one `reqwest::blocking::Client` outside any async context and pass it to `caching::make_caching_post_function(client)`. Examples README updated to match.
 
 ### Changed
 
 - `KeeperFile::http_client` and `KeeperFile::skip_ssl_verify` are now `pub(crate)`; they are internal propagation fields and were never part of the public API contract
-- `hex` crate removed; hex encoding now uses `data-encoding` (already a direct dependency) — no public API change (KSM-924)
+- `hex` crate removed; hex encoding now uses `data-encoding` (already a direct dependency); no public API change (KSM-924)
 
 ## [17.1.0]
 

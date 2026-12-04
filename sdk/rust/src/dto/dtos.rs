@@ -13,7 +13,7 @@
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use chrono::DateTime;
 use data_encoding::HEXLOWER;
-use log::{error, info};
+use log::{error, info, warn};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -25,7 +25,7 @@ use std::{
 };
 
 use crate::{
-    crypto::{unpad_data, CryptoUtils},
+    crypto::{unpad_aes_cbc, CryptoUtils},
     custom_error::KSMRError,
     enums::ValueResult,
     utils::{self, json_to_dict},
@@ -1794,18 +1794,21 @@ pub struct KeeperFolder {
     pub folder_uid: String,
     pub parent_uid: String,
     pub name: String,
+    pub use_gcm: bool,
 }
 
 impl KeeperFolder {
     pub fn new(
         folder_map: &HashMap<String, serde_json::Value>,
         folder_key: Vec<u8>,
+        use_gcm: bool,
     ) -> Result<Self, KSMRError> {
         let mut folder = KeeperFolder {
             folder_key,
             folder_uid: String::new(),
             parent_uid: String::new(),
             name: String::new(),
+            use_gcm,
         };
 
         if let Some(serde_json::Value::String(val)) = folder_map.get("folderUid") {
@@ -1817,32 +1820,55 @@ impl KeeperFolder {
         }
 
         if let Some(serde_json::Value::String(val)) = folder_map.get("data") {
-            let data = match CryptoUtils::url_safe_str_to_bytes(val) {
-                Ok(data) => data,
-                Err(e) => {
-                    if e.to_string().contains("Invalid padding") {
-                        CryptoUtils::url_safe_str_to_bytes_trim_padding(val)?
+            match Self::read_name(val, &folder.folder_key, folder.use_gcm) {
+                Ok(name) => folder.name = name,
+                // The folder key is valid, so the folder and its subfolders stay usable.
+                // Returning an error here would make get_folders drop the folder, and the
+                // subfolders of a root with it, because their keys come from the root.
+                // Do not log the error text or the decrypted bytes: either can hold the
+                // pad byte or name data.
+                Err(()) => {
+                    let uid = if folder.folder_uid.is_empty() {
+                        "unknown"
                     } else {
-                        return Err(e);
-                    }
-                }
-            };
-            if let Ok(decrypted_data) = CryptoUtils::decrypt_aes_cbc(&data, &folder.folder_key) {
-                #[derive(Deserialize)]
-                struct FolderName {
-                    name: String,
-                }
-                let decrypted_data_unpadded = unpad_data(decrypted_data.as_slice()).unwrap();
-                if let Ok(folder_name) =
-                    serde_json::from_slice::<FolderName>(&decrypted_data_unpadded)
-                {
-                    folder.name = folder_name.name;
-                } else {
-                    error!("Error parsing folder name from decrypted data");
+                        folder.folder_uid.as_str()
+                    };
+                    warn!(
+                        "Folder {} returned with an empty name: the name cannot be read",
+                        uid
+                    );
                 }
             }
         }
         Ok(folder)
+    }
+
+    /// Decodes, decrypts, unpads, and parses the folder name. Every failure maps to `()`,
+    /// so no caller can echo the pad byte or the decrypted bytes.
+    fn read_name(data: &str, folder_key: &[u8], use_gcm: bool) -> Result<String, ()> {
+        #[derive(Deserialize)]
+        struct FolderName {
+            name: String,
+        }
+        let data = match CryptoUtils::url_safe_str_to_bytes(data) {
+            Ok(data) => data,
+            Err(e) if e.to_string().contains("Invalid padding") => {
+                CryptoUtils::url_safe_str_to_bytes_trim_padding(data).map_err(|_| ())?
+            }
+            Err(_) => return Err(()),
+        };
+        // Root folders keep the existing CBC path (use_gcm is always false there) -
+        // all current NSF roots have CBC-encrypted data. GCM plaintext needs no
+        // unpadding; CBC plaintext does (KSM-1063).
+        let name_bytes = if use_gcm {
+            CryptoUtils::decrypt_aes(&data, folder_key).map_err(|_| ())?
+        } else {
+            let decrypted = CryptoUtils::decrypt_aes_cbc(&data, folder_key).map_err(|_| ())?;
+            unpad_aes_cbc(decrypted.as_slice()).map_err(|_| ())?
+        };
+        serde_json::from_slice::<FolderName>(&name_bytes)
+            .map(|f| f.name)
+            .map_err(|_| ())
     }
 
     pub fn to_serialized_string(&self) -> String {

@@ -1,6 +1,6 @@
 [package]
 name = "keeper-secrets-manager-core"
-version = "17.4.0"
+version = "18.0.0"
 authors = ["Keeper Security <sm@keepersecurity.com>"]
 edition = "2021"
 rust-version = "1.87"
@@ -45,7 +45,7 @@ rand = "0.8"
 regex = "1.11"
 reqwest = { version = "0.13.3", features = ["json", "multipart"] }
 thiserror = "2"
-tokio = { version = "1.47", features = ["rt"] }
+tokio = { version = "1.54.1", features = ["rt"] }
 serde = { version = "1.0.219", features = ["derive"] }
 serde_json = { version = "1.0.142", features = ["preserve_order", "arbitrary_precision"] }
 sha2 = "0.10"
@@ -54,7 +54,13 @@ strum = "0.26"
 strum_macros = "0.26"
 tracing = "0.1"
 num-bigint = "0.4"
-url = "2.5"
+url = "2.5.9"
+
+[target.'cfg(not(all(target_arch = "wasm32", any(target_os = "unknown", target_os = "none"))))'.dependencies]
+# Use the same target condition as reqwest. Set minimum versions without enabling new features.
+h2 = { version = "0.4.16", default-features = false }
+rustls = { version = "0.23.46", default-features = false }
+rustls-webpki = { version = "0.103.16", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 winapi = { version = "0.3" ,features = ["securitybaseapi","winbase","winerror","errhandlingapi","winnt"]}
