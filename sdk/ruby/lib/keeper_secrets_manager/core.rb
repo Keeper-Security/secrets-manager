@@ -161,12 +161,7 @@ module KeeperSecretsManager
 
       # Fetch and decrypt folders from dedicated endpoint
       def fetch_and_decrypt_folders
-        # Prepare payload for get_folders endpoint (no filters)
-        payload = prepare_get_payload(nil)
-
-        # Make request to get_folders endpoint
-        response_json = post_query('get_folders', payload)
-        response_dict = JSON.parse(response_json)
+        response_dict = request_folders
 
         if response_dict['encryptedAppKey']
           encrypted_app_key = Utils.url_safe_str_to_bytes(response_dict['encryptedAppKey'])
@@ -178,6 +173,10 @@ module KeeperSecretsManager
             app_owner_public_key_bytes = Utils.url_safe_str_to_bytes(response_dict['appOwnerPublicKey'])
             @config.save_bytes(ConfigKeys::KEY_OWNER_PUBLIC_KEY, app_owner_public_key_bytes)
           end
+
+          # The bind reply is not the folder list. A second request finishes the bind on the
+          # server, so a write right after the first get_folders call works (same as get_secrets).
+          response_dict = request_folders
         end
 
         # Get app key for decryption
@@ -1243,6 +1242,10 @@ module KeeperSecretsManager
           'parent' => folder_parent,
           'records' => folder_records
         )
+      end
+
+      def request_folders
+        JSON.parse(post_query('get_folders', prepare_get_payload(nil)))
       end
 
       # Prepare get payload

@@ -2,6 +2,9 @@
 
 ## [18.0.0]
 
+### Fixed
+- **KSM-1046**: `get_folders` now works as the first call on a newly bound application. After the bind reply it sends one more request, so a write right after that first call (for example `create_secret` in a classic folder) succeeds.
+
 ## [17.2.1]
 
 ### Security
