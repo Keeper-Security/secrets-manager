@@ -20,15 +20,22 @@ namespace SecretsManager.Test
             public int Requests;
         }
 
-        private static Captured CreateRecord(KeeperFolder[] folders, CreateOptions createOptions)
+        private const string NsfHint = "To create a record in an NSF (Keeper Drive) folder, pass the folder list from GetFolders(options, true).";
+
+        private static Captured CreateRecordWithLegacyMethod(KeeperSecrets secrets, string folderUid)
+        {
+            var captured = new Captured();
+            var data = new KeeperRecordData { title = "t", type = "login", fields = new KeeperRecordField[0] };
+            SecretsManagerClient.CreateSecret(OptionsCapturing(captured), folderUid, data, secrets).GetAwaiter().GetResult();
+            return captured;
+        }
+
+        private static SecretsManagerOptions OptionsCapturing(Captured captured)
         {
             SecretsManagerClient.TransmissionKeyStub = null;
             var storage = new InMemoryStorage();
             SecretsManagerClient.InitializeStorage(storage, FakeToken, "fake.keepersecurity.com");
             storage.SaveBytes("appKey", new byte[32]);
-            // No owner public key in storage: a Drive create must not need it.
-
-            var captured = new Captured();
             QueryFunction query = (url, tk, payload, proxy) =>
             {
                 captured.Requests++;
@@ -37,8 +44,16 @@ namespace SecretsManager.Test
                 captured.Fields = JsonUtils.ParseJson<Dictionary<string, string>>(json);
                 return Task.FromResult(new KeeperHttpResponse(CryptoUtils.Encrypt(CryptoUtils.StringToBytes("{}"), tk.Key), false, 200));
             };
+            return new SecretsManagerOptions(storage, query);
+        }
+
+        private static Captured CreateRecord(KeeperFolder[] folders, CreateOptions createOptions)
+        {
+            // No owner public key in storage: a Drive create must not need it.
+            var captured = new Captured();
+            var options = OptionsCapturing(captured);
             var data = new KeeperRecordData { title = "t", type = "login", fields = new KeeperRecordField[0] };
-            SecretsManagerClient.CreateSecret2(new SecretsManagerOptions(storage, query), createOptions, data, folders).GetAwaiter().GetResult();
+            SecretsManagerClient.CreateSecret2(options, createOptions, data, folders).GetAwaiter().GetResult();
             return captured;
         }
 
@@ -83,7 +98,34 @@ namespace SecretsManager.Test
 
             var ex = Assert.Throws<Exception>(() => CreateRecord(new[] { nsf }, new CreateOptions(RootUid, SubUid)));
 
-            Assert.That(ex.Message, Is.EqualTo($"Unable to create record - folder key for {SubUid} not found"));
+            Assert.That(ex.Message, Is.EqualTo($"Unable to create record - folder key for {SubUid} not found. {NsfHint}"));
+        }
+
+        [Test]
+        public void CreateSecret2_FolderMissingFromTheList_Throws_AndNamesTheNsfListInTheHint()
+        {
+            // The default GetFolders() list holds no NSF folder, so the folder is not found.
+            var ex = Assert.Throws<Exception>(() => CreateRecord(new KeeperFolder[0], new CreateOptions(RootUid)));
+
+            Assert.That(ex.Message, Is.EqualTo($"Unable to create record - folder key for {RootUid} not found. {NsfHint}"));
+        }
+
+        [Test]
+        public void CreateSecret_InNsfFolder_SendsTheDriveBody()
+        {
+            var folderKey = CryptoUtils.GetRandomBytes(32);
+            var data = new KeeperRecordData { title = "t", type = "login", fields = new KeeperRecordField[0] };
+            // A record that GetSecrets read from the NSF folder carries the folder UID, the folder key, and IsDrive.
+            var existing = new KeeperRecord(CryptoUtils.GetRandomBytes(32), "existingRecordUid00000", RootUid, folderKey, null, data, 0, null, null) { IsDrive = true };
+            var secrets = new KeeperSecrets(null, null, new[] { existing });
+
+            var sent = CreateRecordWithLegacyMethod(secrets, RootUid);
+
+            var wrapped = CryptoUtils.Base64ToBytes(sent.Fields["recordKey"]);
+            Assert.That(wrapped.Length, Is.EqualTo(60));
+            var recordKey = CryptoUtils.Decrypt(wrapped, folderKey);
+            Assert.That(sent.Fields.ContainsKey("folderKey"), Is.False);
+            Assert.That(sent.Json, Does.Not.Contain(CryptoUtils.BytesToBase64(recordKey)));
         }
     }
 }
