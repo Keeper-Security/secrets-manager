@@ -2,6 +2,9 @@
 
 ## [18.0.0]
 
+### Added
+- **KSM-1054**: `create_secret` and the other record calls work in an NSF (Keeper Drive) folder that is shared directly to the application. `get_folders(include_nsf: true)` lists NSF folders, and `KeeperFolder` and `KeeperRecord` have an `is_drive` flag. `create_folder` and `update_folder` raise an error for an NSF folder and send no request. `delete_folder` sends a request only for a subfolder. It returns `access_denied` for a folder without a parent, such as a shared folder or an NSF folder, and `doesnt_exist` for a UID that `get_folders` does not list, with no request for either. `update_folder` raises for a folder without a parent.
+
 ### Changed
 - **KSM-1869**: **BREAKING**: The minimum Ruby version is now 3.3. Ruby 3.1 and 3.2 are end of life. The `json` gem is now a runtime dependency at version 2.21.2 or later, which removes the older versions with published advisories and limits how much input a parse error message quotes.
 

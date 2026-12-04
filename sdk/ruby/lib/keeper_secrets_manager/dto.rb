@@ -7,10 +7,11 @@ module KeeperSecretsManager
   module Dto
     # Base class for dynamic record handling
     class KeeperRecord
-      attr_accessor :uid, :title, :type, :fields, :custom, :notes, :folder_uid, :inner_folder_uid, :data, :revision, :files, :links, :is_editable
+      attr_accessor :uid, :title, :type, :fields, :custom, :notes, :folder_uid, :inner_folder_uid, :data, :revision, :files, :links, :is_editable, :is_drive
       attr_reader :record_key  # Internal - stores decrypted record key (bytes) for file upload operations
 
       def initialize(attrs = {})
+        @is_drive = false
         if attrs.is_a?(Hash)
           # Support both raw API response and user-friendly creation
           @uid = attrs['recordUid'] || attrs['uid'] || attrs[:uid]
@@ -459,9 +460,10 @@ module KeeperSecretsManager
 
     # Folder representation
     class KeeperFolder
-      attr_accessor :uid, :name, :parent_uid, :folder_type, :folder_key, :records, :use_gcm, :data
+      attr_accessor :uid, :name, :parent_uid, :folder_type, :folder_key, :records, :use_gcm, :data, :is_drive
 
       def initialize(attrs = {})
+        @is_drive = false
         @uid = attrs['folderUid'] || attrs['uid'] || attrs[:uid]
         @name = attrs['name'] || attrs[:name]
         @parent_uid = attrs['parentUid'] || attrs['parent_uid'] || attrs[:parent_uid] || attrs['parent']
