@@ -1447,10 +1447,11 @@ namespace SecretsManager
             var folderDataBytes = JsonUtils.SerializeJson(new KeeperFolderName { name = folderName });
             var folderKey = CryptoUtils.GetRandomBytes(32);
             var folderUid = CryptoUtils.GetUidBytes();
-            // Drive (NSF) folders require AES-GCM for both the folder key wrap and folder data
-            // (KSM-1060); CBC produces "invalid sharedFolderKey" against NSF-enabled endpoints.
-            var encryptedFolderData = CryptoUtils.Encrypt(folderDataBytes, folderKey);
-            var encryptedFolderKey = CryptoUtils.Encrypt(folderKey, sharedFolderKey);
+            // Classic subfolders stay AES-CBC (64-byte wrapped key) until AES-CBC is retired across
+            // the SDKs. Do not switch to GCM: .NET 17.x, Python 17.x, and Commander cannot read a
+            // 60-byte wrapped key, so the folder would be unreadable to them.
+            var encryptedFolderData = CryptoUtils.Encrypt(folderDataBytes, folderKey, true);
+            var encryptedFolderKey = CryptoUtils.Encrypt(folderKey, sharedFolderKey, true);
 
             return new CreateFolderPayload(GetClientVersion(), clientId,
                 CryptoUtils.WebSafe64FromBytes(folderUid), createOptions.FolderUid,
