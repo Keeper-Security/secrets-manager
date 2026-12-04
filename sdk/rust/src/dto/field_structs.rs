@@ -2383,7 +2383,7 @@ pub struct SftpConnection {
     pub sftp_server_alive_interval: Option<i32>,
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PamSettingsConnection {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2561,6 +2561,100 @@ pub struct PamSettingsConnection {
     pub use_ssl: Option<bool>,
     #[serde(flatten, default, skip_serializing_if = "UnmodeledKeys::is_empty")]
     pub extra: UnmodeledKeys,
+}
+
+// Written by hand so `client_key` stays out of Debug output and logs. A derive would print it.
+// Keep every field listed here when one is added to the struct.
+impl std::fmt::Debug for PamSettingsConnection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PamSettingsConnection")
+            .field("protocol", &self.protocol)
+            .field("user_records", &self.user_records)
+            .field("port", &self.port)
+            .field("allow_supply_user", &self.allow_supply_user)
+            .field("allow_supply_host", &self.allow_supply_host)
+            .field("recording_include_keys", &self.recording_include_keys)
+            .field("color_scheme", &self.color_scheme)
+            .field("resize_method", &self.resize_method)
+            .field("security", &self.security)
+            .field("ignore_cert", &self.ignore_cert)
+            .field("disable_copy", &self.disable_copy)
+            .field("disable_paste", &self.disable_paste)
+            .field("database", &self.database)
+            .field("db_connection_method", &self.db_connection_method)
+            .field("disable_csv_export", &self.disable_csv_export)
+            .field("disable_csv_import", &self.disable_csv_import)
+            .field("host_key", &self.host_key)
+            .field("command", &self.command)
+            .field("font_size", &self.font_size)
+            .field("font_name", &self.font_name)
+            .field("scrollback", &self.scrollback)
+            .field("backspace", &self.backspace)
+            .field("terminal_type", &self.terminal_type)
+            .field("clipboard_encoding", &self.clipboard_encoding)
+            .field("locale", &self.locale)
+            .field("timezone", &self.timezone)
+            .field("server_alive_interval", &self.server_alive_interval)
+            .field("dest_host", &self.dest_host)
+            .field("dest_port", &self.dest_port)
+            .field("enable_audio", &self.enable_audio)
+            .field("audio_servername", &self.audio_servername)
+            .field("swap_red_blue", &self.swap_red_blue)
+            .field("cursor", &self.cursor)
+            .field("force_lossless", &self.force_lossless)
+            .field("disable_auth", &self.disable_auth)
+            .field("load_balance_info", &self.load_balance_info)
+            .field("preconnection_id", &self.preconnection_id)
+            .field("preconnection_blob", &self.preconnection_blob)
+            .field("disable_audio", &self.disable_audio)
+            .field("enable_wallpaper", &self.enable_wallpaper)
+            .field("enable_full_window_drag", &self.enable_full_window_drag)
+            .field("sftp", &self.sftp)
+            .field("initial_program", &self.initial_program)
+            .field("normalize_clipboard", &self.normalize_clipboard)
+            .field("client_name", &self.client_name)
+            .field("server_layout", &self.server_layout)
+            .field("enable_touch", &self.enable_touch)
+            .field("console", &self.console)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("dpi", &self.dpi)
+            .field("color_depth", &self.color_depth)
+            .field("read_only", &self.read_only)
+            .field("console_audio", &self.console_audio)
+            .field("enable_audio_input", &self.enable_audio_input)
+            .field("enable_printing", &self.enable_printing)
+            .field("enable_theming", &self.enable_theming)
+            .field("enable_font_smoothing", &self.enable_font_smoothing)
+            .field(
+                "enable_desktop_composition",
+                &self.enable_desktop_composition,
+            )
+            .field("enable_menu_animations", &self.enable_menu_animations)
+            .field("disable_bitmap_caching", &self.disable_bitmap_caching)
+            .field("disable_offscreen_caching", &self.disable_offscreen_caching)
+            .field("disable_glyph_caching", &self.disable_glyph_caching)
+            .field("remote_app", &self.remote_app)
+            .field("remote_app_dir", &self.remote_app_dir)
+            .field("remote_app_args", &self.remote_app_args)
+            .field("redirected_printer_name", &self.redirected_printer_name)
+            .field("username_regex", &self.username_regex)
+            .field("password_regex", &self.password_regex)
+            .field("login_success_regex", &self.login_success_regex)
+            .field("login_failure_regex", &self.login_failure_regex)
+            .field("ca_cert", &self.ca_cert)
+            .field("namespace", &self.namespace)
+            .field("pod", &self.pod)
+            .field("container", &self.container)
+            .field("client_cert", &self.client_cert)
+            .field(
+                "client_key",
+                &self.client_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field("use_ssl", &self.use_ssl)
+            .field("extra", &self.extra)
+            .finish()
+    }
 }
 
 impl PamSettingsConnection {

@@ -283,3 +283,26 @@ fn unknown_port_forward_keys_survive_a_typed_edit() {
     expected["port"] = json!("5433");
     assert_eq!(serde_json::to_value(&parsed).unwrap(), expected);
 }
+
+// Debug output reaches logs when an application logs the struct, so the private
+// key must not appear in it. The other fields stay visible so a blanket redaction
+// of the whole struct would fail this test.
+#[test]
+fn connection_debug_output_hides_client_key() {
+    let dummy_key = "DUMMY-PRIVATE-KEY-DO-NOT-LEAK";
+    let connection: PamSettingsConnection = serde_json::from_value(json!({
+        "protocol": "ssh",
+        "clientCert": "public-cert",
+        "clientKey": dummy_key
+    }))
+    .expect("input parses");
+
+    for rendered in [format!("{:?}", connection), format!("{:#?}", connection)] {
+        assert!(
+            !rendered.contains(dummy_key),
+            "client key leaked: {rendered}"
+        );
+        assert!(rendered.contains("protocol"), "Debug lost other fields");
+        assert!(rendered.contains("public-cert"), "Debug lost other fields");
+    }
+}
