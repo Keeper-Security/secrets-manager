@@ -2,6 +2,9 @@
 
 ## [18.0.0]
 
+### Fixed
+- **KSM-1062**: `get_folders` reads subfolders whose keys use AES-GCM or AES-CBC, and `update_folder` writes the new name with the folder's own cipher. Debug logs no longer include folder names.
+
 ## [17.2.1]
 
 ### Security
