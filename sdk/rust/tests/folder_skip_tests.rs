@@ -280,11 +280,8 @@ fn unreadable_root_name_keeps_the_root_and_its_subfolders() {
     );
 }
 
-/// An unreadable folder name is logged once, with the folder UID and nothing else.
-///
-/// A pass proves exactly one captured line names `log-once-uid`, and no line holds the
-/// data marker. A failure means the UID is logged twice, as before this fix, or not at
-/// all, or the log echoes the data.
+/// Log the UID once for an unreadable name. Do not log the name data.
+/// A valid empty name does not get a warning.
 #[test]
 fn unreadable_name_is_logged_once_with_its_uid() {
     INSTALL_LOGGER.call_once(|| {
@@ -296,25 +293,44 @@ fn unreadable_name_is_logged_once_with_its_uid() {
     let root_key = CryptoUtils::generate_encryption_key_bytes();
     let wrapped = CryptoUtils::encrypt_aes_gcm(&root_key, &app_key, None).unwrap();
     let bad_data = bytes_to_base64(b"NAMEMARKER");
+    let encrypt_name = |data: &[u8]| {
+        let encrypted = CryptoUtils::encrypt_aes_cbc(data, &root_key, None).unwrap();
+        CryptoUtils::bytes_to_url_safe_str(&encrypted)
+    };
+    let cases = [
+        ("log-once-uid", bad_data.clone(), 1),
+        ("missing-name-uid", encrypt_name(b"{}"), 1),
+        ("non-string-name-uid", encrypt_name(br#"{"name":5}"#), 1),
+        ("empty-name-uid", encrypt_name(br#"{"name":""}"#), 0),
+    ];
 
     let mut sm = client_listing(
         &app_key,
-        vec![json!({
-            "folderUid": "log-once-uid",
-            "folderKey": bytes_to_base64(&wrapped),
-            "data": bad_data,
-        })],
+        cases
+            .iter()
+            .map(|(uid, data, _)| {
+                json!({
+                    "folderUid": uid,
+                    "folderKey": bytes_to_base64(&wrapped),
+                    "data": data,
+                })
+            })
+            .collect(),
     );
 
-    assert_eq!(uids(&mut sm), vec!["log-once-uid"]);
+    let folders = sm.get_folders().unwrap();
+    assert_eq!(folders.len(), cases.len());
 
     let lines = CAPTURED.lock().unwrap().clone();
-    let naming_uid = lines.iter().filter(|l| l.contains("log-once-uid")).count();
-    assert_eq!(
-        naming_uid, 1,
-        "expected one line naming the UID: {:?}",
-        lines
-    );
+    for (folder, (uid, _, count)) in folders.iter().zip(cases) {
+        assert_eq!(folder.folder_uid, uid);
+        assert!(folder.name.is_empty(), "expected an empty name for {uid}");
+        assert_eq!(
+            lines.iter().filter(|line| line.contains(uid)).count(),
+            count,
+            "incorrect log count for {uid}"
+        );
+    }
     for line in &lines {
         assert!(!line.contains("NAMEMARKER"), "log holds data: {}", line);
         assert!(

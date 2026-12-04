@@ -1889,12 +1889,11 @@ impl KeeperFolder {
                 read_cbc(&data)?
             };
             match serde_json::from_slice::<Value>(&name_bytes) {
-                // A name that is missing or not a string stays empty. A Rust `String` cannot
-                // hold another type.
-                Ok(Value::Object(map)) => Ok(match map.get("name") {
-                    Some(Value::String(name)) => name.clone(),
-                    _ => String::new(),
-                }),
+                Ok(Value::Object(map)) => map
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .ok_or(()),
                 _ => Err(()),
             }
         })();
