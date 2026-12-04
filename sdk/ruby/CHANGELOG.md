@@ -2,6 +2,9 @@
 
 ## [18.0.0]
 
+### Fixed
+- **KSM-1892**: `update_folder` keeps the other folder data, such as the color, when it renames a classic subfolder. It reads the folders again when the data is missing, and raises an error without sending an update if the data stays missing.
+
 ## [17.2.1]
 
 ### Security
