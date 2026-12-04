@@ -1071,7 +1071,7 @@ namespace SecretsManager
                 : Array.Empty<DeleteFolderResult>();
             var serverByUid = server.GroupBy(x => x.FolderUid).ToDictionary(g => g.Key, g => g.First());
             var results = folderUids.Distinct()
-                .Select(uid => local.TryGetValue(uid, out var item) ? item : serverByUid.GetValueOrDefault(uid))
+                .Select(uid => local.TryGetValue(uid, out var item) ? item : serverByUid.TryGetValue(uid, out var fromServer) ? fromServer : null)
                 .Where(item => item != null)
                 .ToList();
             results.AddRange(server.Where(x => !results.Contains(x)));
@@ -1816,7 +1816,10 @@ namespace SecretsManager
             var paddedLength = Math.Max(384, recordBytes.Length);
             paddedLength += (16 - paddedLength % 16) % 16;
             var padded = new byte[paddedLength];
-            Array.Fill(padded, (byte)' ');
+            for (var i = 0; i < padded.Length; i++)
+            {
+                padded[i] = (byte)' ';
+            }
             Array.Copy(recordBytes, padded, recordBytes.Length);
 
             var recordKey = CryptoUtils.GetRandomBytes(32);
