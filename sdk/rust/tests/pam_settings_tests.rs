@@ -5,8 +5,9 @@
 // The full-connection json! literal below has about 90 keys and exceeds the default limit.
 #![recursion_limit = "512"]
 
-use keeper_secrets_manager_core::dto::field_structs::{
-    PamSetting, PamSettingsConnection, PamSettingsPortForward,
+use keeper_secrets_manager_core::dto::{
+    dtos::Record,
+    field_structs::{PamSetting, PamSettingsConnection, PamSettingsPortForward},
 };
 use serde_json::{json, Value};
 
@@ -215,6 +216,81 @@ fn port_forward_reads_the_17_4_0_snake_case_names() {
     );
 }
 
+// Commander can add `portForward` and keep an unset `port_forward` key.
+#[test]
+fn port_forward_reads_a_commander_edit_of_legacy_settings() {
+    let input = json!({
+        "port_forward": [],
+        "connection": {},
+        "portForward": {"port": 3306},
+        "allowSupplyHost": ""
+    });
+    assert_eq!(
+        round_trip::<PamSetting>(&input),
+        json!({"connection": {}, "portForward": {"port": "3306"}})
+    );
+}
+
+#[test]
+fn port_forward_ignores_unset_spellings() {
+    for (input, expected) in [
+        (
+            r#"{"portForward":{"port":3306},"port_forward":[]}"#,
+            json!({"portForward": {"port": "3306"}}),
+        ),
+        (
+            r#"{"portForward":"","port_forward":[{"port":"5432"}]}"#,
+            json!({"portForward": {"port": "5432"}}),
+        ),
+        (
+            r#"{"port_forward":[{"port":"5432"}],"portForward":null}"#,
+            json!({"portForward": {"port": "5432"}}),
+        ),
+        (
+            r#"{"portForward":{},"port_forward":[{"port":"5432"}]}"#,
+            json!({"portForward": {"port": "5432"}}),
+        ),
+        (
+            r#"{"port_forward":[{}],"portForward":{"port":3306}}"#,
+            json!({"portForward": {"port": "3306"}}),
+        ),
+        (r#"{"portForward":{}}"#, json!({"portForward": {}})),
+        (r#"{"port_forward":[],"portForward":""}"#, json!({})),
+    ] {
+        let setting: PamSetting = serde_json::from_str(input).unwrap();
+        assert_eq!(serde_json::to_value(setting).unwrap(), expected, "{input}");
+    }
+}
+
+#[test]
+fn port_forward_rejects_two_set_spellings() {
+    for input in [
+        r#"{"portForward":{"port":"1"},"port_forward":[{"port":"2"}]}"#,
+        r#"{"port_forward":[{"port":"2"}],"portForward":{"port":"1"}}"#,
+        r#"{"portForward":{"reusePort":false},"port_forward":[{"futureKey":null}]}"#,
+    ] {
+        let err = serde_json::from_str::<PamSetting>(input).unwrap_err();
+        assert!(
+            err.to_string().contains("duplicate field `portForward`"),
+            "error was: {err}"
+        );
+    }
+}
+
+#[test]
+fn port_forward_rejects_repeated_keys_when_the_first_is_unset() {
+    for input in [
+        r#"{"portForward":null,"portForward":{"port":"1"}}"#,
+        r#"{"port_forward":[],"port_forward":[{"port":"1"}]}"#,
+    ] {
+        let err = serde_json::from_str::<PamSetting>(input).unwrap_err();
+        assert!(
+            err.to_string().contains("duplicate field"),
+            "error was: {err}"
+        );
+    }
+}
+
 #[test]
 fn a_record_with_both_spellings_is_a_duplicate_field_error() {
     let both = json!({"ignoreCert": true, "ignore_cert": false});
@@ -282,6 +358,44 @@ fn unknown_port_forward_keys_survive_a_typed_edit() {
     let mut expected = input;
     expected["port"] = json!("5433");
     assert_eq!(serde_json::to_value(&parsed).unwrap(), expected);
+}
+
+#[test]
+fn unknown_setting_and_sftp_keys_survive_a_typed_record_edit() {
+    let dummy_setting_value = "DUMMY-SETTING-VALUE";
+    let dummy_sftp_value = "DUMMY-SFTP-VALUE";
+    let input = json!({
+        "recordExtension": {"value": dummy_setting_value},
+        "connection": {
+            "protocol": "rdp",
+            "sftp": {"enableSftp": true, "sftpExtension": [dummy_sftp_value]}
+        }
+    });
+    let mut record = Record::default();
+    record.record_dict.insert(
+        "fields".into(),
+        json!([{"type": "pamSettings", "value": [input]}]),
+    );
+    let value = record
+        .get_standard_field_value("pamSettings", true)
+        .unwrap();
+    let mut setting: PamSetting = serde_json::from_value(value).unwrap();
+    setting.connection.as_mut().unwrap().port = Some("3389".into());
+
+    record
+        .set_standard_field_value_mut("pamSettings", serde_json::to_value(&setting).unwrap())
+        .unwrap();
+    let saved: Value = serde_json::from_str(&record.raw_json).unwrap();
+    let mut expected = input;
+    expected["connection"]["port"] = json!("3389");
+    assert_eq!(saved["fields"][0]["value"][0], expected);
+
+    for rendered in [format!("{setting:?}"), format!("{setting:#?}")] {
+        assert!(rendered.contains("recordExtension"));
+        assert!(rendered.contains("sftpExtension"));
+        assert!(!rendered.contains(dummy_setting_value));
+        assert!(!rendered.contains(dummy_sftp_value));
+    }
 }
 
 // Debug output reaches logs when an application logs the struct, so the private

@@ -2252,9 +2252,8 @@ impl PamRemoteBrowserSettings {
     }
 }
 
-/// Keys the Web Vault writes that a typed `pamSettings` struct does not model. They are
-/// kept so a typed edit does not drop them. `Debug` prints the key names only, because a
-/// value under an unknown key can hold a secret.
+/// Keys that a typed `pamSettings` struct does not model.
+/// The SDK keeps these keys during a typed edit. `Debug` shows key names, not values.
 #[derive(Serialize, Deserialize, Default, Clone, PartialEq)]
 #[serde(transparent)]
 pub struct UnmodeledKeys(serde_json::Map<String, Value>);
@@ -2403,6 +2402,19 @@ impl PamSettingsPortForward {
     pub fn new_pam_settings_port_forward(port: String) -> Self {
         PamSettingsPortForward::new(port, false)
     }
+
+    fn is_empty(&self) -> bool {
+        matches!(
+            self,
+            Self {
+                reuse_port: None,
+                port: None,
+                use_specified_local_port: None,
+                local_port: None,
+                extra,
+            } if extra.is_empty()
+        )
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Default)]
@@ -2420,6 +2432,8 @@ pub struct SftpConnection {
     pub sftp_directory: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sftp_server_alive_interval: Option<i32>,
+    #[serde(flatten, default, skip_serializing_if = "UnmodeledKeys::is_empty")]
+    pub extra: UnmodeledKeys,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -2797,28 +2811,63 @@ impl PamSettingsConnection {
     }
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct PamSetting {
-    #[serde(
-        default,
-        alias = "port_forward",
-        deserialize_with = "deserialize_port_forward",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub port_forward: Option<PamSettingsPortForward>,
-    #[serde(
-        default,
-        deserialize_with = "deserialize_connection",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub connection: Option<PamSettingsConnection>,
-    #[serde(
-        default,
-        deserialize_with = "deserialize_optional_bool",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub allow_supply_host: Option<bool>,
+    #[serde(flatten, skip_serializing_if = "UnmodeledKeys::is_empty")]
+    pub extra: UnmodeledKeys,
+}
+
+impl<'de> Deserialize<'de> for PamSetting {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Wire {
+            #[serde(default, deserialize_with = "deserialize_port_forward")]
+            port_forward: Option<PamSettingsPortForward>,
+            #[serde(
+                rename = "port_forward",
+                default,
+                deserialize_with = "deserialize_port_forward"
+            )]
+            legacy_port_forward: Option<PamSettingsPortForward>,
+            #[serde(default, deserialize_with = "deserialize_connection")]
+            connection: Option<PamSettingsConnection>,
+            #[serde(default, deserialize_with = "deserialize_optional_bool")]
+            allow_supply_host: Option<bool>,
+            #[serde(flatten, default)]
+            extra: UnmodeledKeys,
+        }
+
+        // Commander can add portForward without removing port_forward.
+        // Keep an existing empty object if neither spelling has settings.
+        let wire = Wire::deserialize(deserializer)?;
+        let port_forward = match (wire.port_forward, wire.legacy_port_forward) {
+            (Some(current), Some(legacy)) if !legacy.is_empty() => {
+                if !current.is_empty() {
+                    return Err(serde::de::Error::duplicate_field("portForward"));
+                }
+                Some(legacy)
+            }
+            (current, legacy) => current.or(legacy),
+        };
+
+        Ok(Self {
+            port_forward,
+            connection: wire.connection,
+            allow_supply_host: wire.allow_supply_host,
+            extra: wire.extra,
+        })
+    }
 }
 
 impl PamSetting {
@@ -2830,6 +2879,7 @@ impl PamSetting {
             port_forward,
             connection,
             allow_supply_host: None,
+            extra: UnmodeledKeys::default(),
         }
     }
 }
