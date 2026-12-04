@@ -2,6 +2,9 @@
 
 ## [18.0.0]
 
+### Security
+- **KSM-1872**: The error log for a record, file or folder that fails to decrypt now shows the UID and the exception class only. It no longer includes the exception message, which for a JSON parse error quotes part of the decrypted text.
+
 ## [17.2.1]
 
 ### Security
