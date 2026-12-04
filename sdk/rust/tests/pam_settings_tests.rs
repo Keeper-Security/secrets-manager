@@ -118,23 +118,168 @@ fn port_forward_keeps_every_field_that_the_java_type_holds() {
     assert_eq!(round_trip::<PamSettingsPortForward>(&input), input);
 }
 
+// The Web Vault and the Java model write `connection` and `portForward` as one object each.
+// The outer and inner `allowSupplyHost` carry different values so a key that moves
+// between levels shows as a diff.
 #[test]
-fn pam_setting_parses_and_writes_camel_case_port_forward() {
+fn pam_setting_round_trips_the_object_form() {
     let input = json!({
-        "portForward": [{
+        "portForward": {
             "reusePort": true,
             "port": "8080",
             "useSpecifiedLocalPort": false,
             "localPort": "9090"
-        }],
-        "connection": [{
+        },
+        "connection": {
             "protocol": "ssh",
             "userRecords": ["UID1"],
+            "allowSupplyHost": false,
             "security": "any",
             "ignoreCert": false,
             "resizeMethod": "display-update",
             "colorScheme": "gray-black"
-        }]
+        },
+        "allowSupplyHost": true
     });
     assert_eq!(round_trip::<PamSetting>(&input), input);
+}
+
+// Rust 17.4.0 and .NET wrote one-element arrays. Reads accept them, writes use the object.
+#[test]
+fn pam_setting_reads_the_array_form_and_writes_the_object_form() {
+    let old = json!({
+        "portForward": [{"reusePort": true, "port": "8080"}],
+        "connection": [{"protocol": "ssh", "port": "22"}]
+    });
+    let expected = json!({
+        "portForward": {"reusePort": true, "port": "8080"},
+        "connection": {"protocol": "ssh", "port": "22"}
+    });
+    assert_eq!(round_trip::<PamSetting>(&old), expected);
+
+    let empty = json!({"portForward": [], "connection": []});
+    assert_eq!(round_trip::<PamSetting>(&empty), json!({}));
+}
+
+#[test]
+fn pam_setting_rejects_an_array_with_more_than_one_element() {
+    let two_connections = json!({"connection": [{"protocol": "ssh"}, {"protocol": "rdp"}]});
+    let err = serde_json::from_value::<PamSetting>(two_connections).unwrap_err();
+    assert!(err.to_string().contains("connection"), "error was: {err}");
+
+    let two_forwards = json!({"portForward": [{"port": "1"}, {"port": "2"}]});
+    let err = serde_json::from_value::<PamSetting>(two_forwards).unwrap_err();
+    assert!(err.to_string().contains("portForward"), "error was: {err}");
+}
+
+// The Web Vault writes colorDepth as a string for VNC and as a number for RDP.
+#[test]
+fn color_depth_keeps_its_json_type() {
+    let vnc = json!({"protocol": "vnc", "colorDepth": "24"});
+    assert_eq!(round_trip::<PamSettingsConnection>(&vnc), vnc);
+    let rdp = json!({"protocol": "rdp", "colorDepth": 24});
+    assert_eq!(round_trip::<PamSettingsConnection>(&rdp), rdp);
+}
+
+// Rust 17.4.0 wrote snake_case names. Reads accept them, writes use camelCase only.
+#[test]
+fn connection_reads_the_17_4_0_snake_case_names() {
+    let old = json!({
+        "protocol": "ssh",
+        "user_records": ["UID1"],
+        "ignore_cert": true,
+        "resize_method": "display-update",
+        "color_scheme": "gray-black"
+    });
+    let expected = json!({
+        "protocol": "ssh",
+        "userRecords": ["UID1"],
+        "ignoreCert": true,
+        "resizeMethod": "display-update",
+        "colorScheme": "gray-black"
+    });
+    assert_eq!(round_trip::<PamSettingsConnection>(&old), expected);
+}
+
+#[test]
+fn port_forward_reads_the_17_4_0_snake_case_names() {
+    let old = json!({"reuse_port": true, "port": "8080"});
+    assert_eq!(
+        round_trip::<PamSettingsPortForward>(&old),
+        json!({"reusePort": true, "port": "8080"})
+    );
+    let old_setting = json!({"port_forward": [{"reuse_port": true, "port": "1"}]});
+    assert_eq!(
+        round_trip::<PamSetting>(&old_setting),
+        json!({"portForward": {"reusePort": true, "port": "1"}})
+    );
+}
+
+#[test]
+fn a_record_with_both_spellings_is_a_duplicate_field_error() {
+    let both = json!({"ignoreCert": true, "ignore_cert": false});
+    let err = serde_json::from_value::<PamSettingsConnection>(both).unwrap_err();
+    assert!(
+        err.to_string().contains("duplicate field"),
+        "error was: {err}"
+    );
+}
+
+// The Java model accepts null for these keys, so null reads and writes back as absent.
+#[test]
+fn null_user_records_ignore_cert_and_reuse_port_read_as_absent() {
+    assert_eq!(
+        round_trip::<PamSettingsConnection>(
+            &json!({"protocol": "rdp", "userRecords": null, "ignoreCert": null})
+        ),
+        json!({"protocol": "rdp"})
+    );
+    assert_eq!(
+        round_trip::<PamSettingsPortForward>(&json!({"port": "1", "reusePort": null})),
+        json!({"port": "1"})
+    );
+}
+
+// The Web Vault RDP editor treats an absent ignoreCert as true, so a typed edit must not add false.
+#[test]
+fn absent_ignore_cert_stays_absent_and_false_stays_false() {
+    let absent = json!({"protocol": "rdp"});
+    assert_eq!(round_trip::<PamSettingsConnection>(&absent), absent);
+    let explicit = json!({"protocol": "rdp", "ignoreCert": false});
+    assert_eq!(round_trip::<PamSettingsConnection>(&explicit), explicit);
+}
+
+#[test]
+fn empty_user_records_stays_an_empty_array() {
+    let input = json!({"protocol": "ssh", "userRecords": []});
+    assert_eq!(round_trip::<PamSettingsConnection>(&input), input);
+}
+
+// Web Vault keys that the Java model and these types do not hold must survive a typed edit.
+#[test]
+fn unknown_connection_keys_survive_a_typed_edit() {
+    let input = json!({
+        "protocol": "rdp",
+        "port": "3389",
+        "driveRedirectionPath": "/mnt/share",
+        "compressionLevel": "5",
+        "displayQuality": "high",
+        "displayEncodings": ["zrle", "tight"],
+        "rbiSettings": {"sessionPersistence": true}
+    });
+    let mut parsed: PamSettingsConnection = serde_json::from_value(input.clone()).unwrap();
+    parsed.port = Some("2222".to_string());
+    let mut expected = input;
+    expected["port"] = json!("2222");
+    assert_eq!(serde_json::to_value(&parsed).unwrap(), expected);
+}
+
+#[test]
+fn unknown_port_forward_keys_survive_a_typed_edit() {
+    let input = json!({"port": "5432", "reusePort": false, "allowKeeperDBProxy": true});
+    let mut parsed: PamSettingsPortForward = serde_json::from_value(input.clone()).unwrap();
+    parsed.port = "5433".to_string();
+    let mut expected = input;
+    expected["port"] = json!("5433");
+    assert_eq!(serde_json::to_value(&parsed).unwrap(), expected);
 }

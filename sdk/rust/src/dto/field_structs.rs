@@ -2252,26 +2252,112 @@ impl PamRemoteBrowserSettings {
     }
 }
 
+/// Keys the Web Vault writes that a typed `pamSettings` struct does not model. They are
+/// kept so a typed edit does not drop them. `Debug` prints the key names only, because a
+/// value under an unknown key can hold a secret.
+#[derive(Serialize, Deserialize, Default, Clone, PartialEq)]
+#[serde(transparent)]
+pub struct UnmodeledKeys(serde_json::Map<String, Value>);
+
+impl UnmodeledKeys {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn get(&self, key: &str) -> Option<&Value> {
+        self.0.get(key)
+    }
+
+    pub fn insert(&mut self, key: String, value: Value) -> Option<Value> {
+        self.0.insert(key, value)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&String, &Value)> {
+        self.0.iter()
+    }
+}
+
+impl std::fmt::Debug for UnmodeledKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.0.keys()).finish()
+    }
+}
+
+/// `colorDepth` as the Web Vault writes it: a number for RDP and a string for VNC.
+/// The variant read is the variant written.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(untagged)]
+pub enum ColorDepth {
+    Number(i32),
+    Text(String),
+}
+
+// Rust 17.4.0 and .NET wrote `connection` and `portForward` as one-element arrays. The
+// Web Vault and the Java model write one object. Reads accept both and writes use the
+// object. More than one element returns an error because a single field cannot hold them.
+fn deserialize_one_or_array<'de, D, T>(
+    deserializer: D,
+    field: &'static str,
+) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    use serde::de::Error;
+    match Value::deserialize(deserializer)? {
+        Value::Null => Ok(None),
+        Value::Array(mut items) => match items.len() {
+            0 => Ok(None),
+            1 => serde_json::from_value(items.remove(0))
+                .map(Some)
+                .map_err(D::Error::custom),
+            n => Err(D::Error::custom(format!(
+                "`{field}` has {n} array elements, expected at most 1"
+            ))),
+        },
+        other => serde_json::from_value(other)
+            .map(Some)
+            .map_err(D::Error::custom),
+    }
+}
+
+fn deserialize_port_forward<'de, D>(d: D) -> Result<Option<PamSettingsPortForward>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_one_or_array(d, "portForward")
+}
+
+fn deserialize_connection<'de, D>(d: D) -> Result<Option<PamSettingsConnection>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_one_or_array(d, "connection")
+}
+
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct PamSettingsPortForward {
-    #[serde(default = "default_boolean")]
-    pub reuse_port: bool,
+    #[serde(default, alias = "reuse_port", skip_serializing_if = "Option::is_none")]
+    pub reuse_port: Option<bool>,
     #[serde(default = "default_empty_string")]
     pub port: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub use_specified_local_port: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_port: Option<String>,
+    #[serde(flatten, default, skip_serializing_if = "UnmodeledKeys::is_empty")]
+    pub extra: UnmodeledKeys,
 }
 
 impl PamSettingsPortForward {
     pub fn new(port: String, reuse_port: bool) -> Self {
         PamSettingsPortForward {
-            reuse_port,
+            reuse_port: Some(reuse_port),
             port,
             use_specified_local_port: None,
             local_port: None,
+            extra: UnmodeledKeys::default(),
         }
     }
 
@@ -2302,8 +2388,12 @@ pub struct SftpConnection {
 pub struct PamSettingsConnection {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub user_records: Vec<String>,
+    #[serde(
+        default,
+        alias = "user_records",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub user_records: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2312,14 +2402,27 @@ pub struct PamSettingsConnection {
     pub allow_supply_host: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recording_include_keys: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "color_scheme",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub color_scheme: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "resize_method",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub resize_method: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub security: Option<String>,
-    #[serde(default)]
-    pub ignore_cert: bool,
+    // The Web Vault RDP editor treats an absent key as true, so None must stay absent.
+    #[serde(
+        default,
+        alias = "ignore_cert",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ignore_cert: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disable_copy: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2403,7 +2506,7 @@ pub struct PamSettingsConnection {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dpi: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub color_depth: Option<i32>,
+    pub color_depth: Option<ColorDepth>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_only: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2456,6 +2559,8 @@ pub struct PamSettingsConnection {
     pub client_key: Option<String>,
     #[serde(rename = "useSSL", default, skip_serializing_if = "Option::is_none")]
     pub use_ssl: Option<bool>,
+    #[serde(flatten, default, skip_serializing_if = "UnmodeledKeys::is_empty")]
+    pub extra: UnmodeledKeys,
 }
 
 impl PamSettingsConnection {
@@ -2469,9 +2574,9 @@ impl PamSettingsConnection {
     ) -> Self {
         PamSettingsConnection {
             protocol,
-            user_records,
+            user_records: Some(user_records).filter(|records| !records.is_empty()),
             security,
-            ignore_cert,
+            ignore_cert: Some(ignore_cert),
             resize_method,
             color_scheme,
             port: None,
@@ -2546,6 +2651,7 @@ impl PamSettingsConnection {
             client_cert: None,
             client_key: None,
             use_ssl: None,
+            extra: UnmodeledKeys::default(),
         }
     }
 }
@@ -2553,18 +2659,27 @@ impl PamSettingsConnection {
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct PamSetting {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub port_forward: Vec<PamSettingsPortForward>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub connection: Vec<PamSettingsConnection>,
+    #[serde(
+        default,
+        alias = "port_forward",
+        deserialize_with = "deserialize_port_forward",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub port_forward: Option<PamSettingsPortForward>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_connection",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub connection: Option<PamSettingsConnection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_supply_host: Option<bool>,
 }
 
 impl PamSetting {
     pub fn new(
-        port_forward: Vec<PamSettingsPortForward>,
-        connection: Vec<PamSettingsConnection>,
+        port_forward: Option<PamSettingsPortForward>,
+        connection: Option<PamSettingsConnection>,
     ) -> Self {
         PamSetting {
             port_forward,
