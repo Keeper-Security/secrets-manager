@@ -13,6 +13,7 @@
 pub mod dtos;
 pub mod field_structs;
 pub mod payload;
+pub mod secret_bytes;
 
 pub use crate::dto::dtos::{
     AppData, Folder, KeeperFile, KeeperRecordLink, Record, SecretsManagerResponse,
@@ -23,4 +24,5 @@ pub use crate::dto::payload::{
     GetPayload, KsmHttpResponse, Payload, QueryOptions, TransmissionKey, UpdateFolderPayload,
     UpdateOptions, UpdatePayload, UpdateTransactionType,
 };
+pub use crate::dto::secret_bytes::SecretBytes;
 pub use field_structs::KeeperField;

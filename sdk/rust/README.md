@@ -20,10 +20,12 @@ Add this to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-keeper-secrets-manager-core = "17.4.0"
+keeper-secrets-manager-core = "18.0.0"
 ```
 
 Version 17.4.0 changes the `p256` and `ecdsa` types in the public API. See the [CHANGELOG](CHANGELOG.md) for the upgrade steps.
+
+Version 18.0.0 removes `Serialize` and `Deserialize` from `Record`, `SecretsManagerResponse`, `Context` and `TransmissionKey`. The key bytes on these types and on `KeeperFolder`, `Folder` and `KeeperFile` now use `SecretBytes`, and `Debug` on the record, file, folder and transmission key types prints identifiers only. See the [CHANGELOG](CHANGELOG.md) for the upgrade steps.
 
 Projects that build with Rust 1.87 on edition 2021 must set `incompatible-rust-versions = "fallback"` in the `[resolver]` table of `.cargo/config.toml`, then run `cargo update`. Edition 2024 projects use this setting by default.
 
@@ -703,7 +705,7 @@ See `examples/manual_tests/README.md` for detailed setup instructions.
 - `KSM_CONFIG` - Base64-encoded JSON configuration (overrides file storage)
 - `KSM_CACHE_DIR` - Cache directory for disaster recovery caching (default: current directory)
 - `KSM_SKIP_VERIFY` - Skip SSL certificate verification (`true`/`false`)
-- `KSM_PROXY_URL` - Proxy URL used by the bare `caching_post_function` (not used by `make_caching_post_function` — configure proxy on the `reqwest::Client` builder instead)
+- `KSM_PROXY_URL` - Proxy URL used by the bare `caching_post_function` (not used by `make_caching_post_function`; configure proxy on the `reqwest::Client` builder instead)
 - `HTTP_PROXY` - HTTP proxy URL (automatically used if `proxy_url` not set)
 - `HTTPS_PROXY` - HTTPS proxy URL (automatically used if `proxy_url` not set)
 - `NO_PROXY` - Comma-separated list of hosts to exclude from proxying

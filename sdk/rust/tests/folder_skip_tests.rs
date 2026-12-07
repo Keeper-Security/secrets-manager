@@ -215,3 +215,128 @@ fn skipped_folder_log_names_the_uid_and_holds_no_key_or_data() {
         );
     }
 }
+
+/// A root whose key unwraps but whose name data is unreadable (too short for an IV).
+fn root_with_unreadable_name(uid: &str, app_key: &[u8], root_key: &[u8]) -> Value {
+    let wrapped = CryptoUtils::encrypt_aes_gcm(root_key, app_key, None).unwrap();
+    json!({
+        "folderUid": uid,
+        "folderKey": bytes_to_base64(&wrapped),
+        "data": CryptoUtils::bytes_to_url_safe_str(&[1u8; 8]),
+    })
+}
+
+/// A root with an unreadable name comes back with an empty name, and its readable
+/// subfolders come back too.
+///
+/// The child and grandchild keys unwrap with the root key, so `get_folders` can only
+/// return them when the root stays in the list of accepted folders. A pass proves the
+/// root keeps its UID and key and the descendants keep their names and parents. A
+/// failure means a name error removes the root, and the subtree goes with it.
+#[test]
+fn unreadable_root_name_keeps_the_root_and_its_subfolders() {
+    let app_key = CryptoUtils::generate_encryption_key_bytes();
+    let root_key = CryptoUtils::generate_encryption_key_bytes();
+    let child_key = CryptoUtils::generate_encryption_key_bytes();
+    let grandchild_key = CryptoUtils::generate_encryption_key_bytes();
+
+    let wrapped = CryptoUtils::encrypt_aes_cbc(&grandchild_key, &root_key, None).unwrap();
+    let data =
+        CryptoUtils::encrypt_aes_cbc(&name_json("Grandchild"), &grandchild_key, None).unwrap();
+    let grandchild = json!({
+        "folderUid": "grandchild-uid",
+        "parent": CHILD_UID,
+        "folderKey": bytes_to_base64(&wrapped),
+        "data": CryptoUtils::bytes_to_url_safe_str(&data),
+    });
+
+    let mut sm = client_listing(
+        &app_key,
+        vec![
+            root_with_unreadable_name(ROOT_UID, &app_key, &root_key),
+            child_folder(&root_key, &child_key),
+            grandchild,
+        ],
+    );
+
+    let folders = sm.get_folders().expect("get_folders() must not fail");
+    let summary: Vec<(&str, &str, &str)> = folders
+        .iter()
+        .map(|f| {
+            (
+                f.folder_uid.as_str(),
+                f.parent_uid.as_str(),
+                f.name.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            (ROOT_UID, "", ""),
+            (CHILD_UID, ROOT_UID, "Child"),
+            ("grandchild-uid", CHILD_UID, "Grandchild"),
+        ]
+    );
+}
+
+/// Log the UID once for an unreadable name. Do not log the name data.
+/// A valid empty name does not get a warning.
+#[test]
+fn unreadable_name_is_logged_once_with_its_uid() {
+    INSTALL_LOGGER.call_once(|| {
+        log::set_boxed_logger(Box::new(Capture)).unwrap();
+        log::set_max_level(log::LevelFilter::Trace);
+    });
+
+    let app_key = CryptoUtils::generate_encryption_key_bytes();
+    let root_key = CryptoUtils::generate_encryption_key_bytes();
+    let wrapped = CryptoUtils::encrypt_aes_gcm(&root_key, &app_key, None).unwrap();
+    let bad_data = bytes_to_base64(b"NAMEMARKER");
+    let encrypt_name = |data: &[u8]| {
+        let encrypted = CryptoUtils::encrypt_aes_cbc(data, &root_key, None).unwrap();
+        CryptoUtils::bytes_to_url_safe_str(&encrypted)
+    };
+    let cases = [
+        ("log-once-uid", bad_data.clone(), 1),
+        ("missing-name-uid", encrypt_name(b"{}"), 1),
+        ("non-string-name-uid", encrypt_name(br#"{"name":5}"#), 1),
+        ("empty-name-uid", encrypt_name(br#"{"name":""}"#), 0),
+    ];
+
+    let mut sm = client_listing(
+        &app_key,
+        cases
+            .iter()
+            .map(|(uid, data, _)| {
+                json!({
+                    "folderUid": uid,
+                    "folderKey": bytes_to_base64(&wrapped),
+                    "data": data,
+                })
+            })
+            .collect(),
+    );
+
+    let folders = sm.get_folders().unwrap();
+    assert_eq!(folders.len(), cases.len());
+
+    let lines = CAPTURED.lock().unwrap().clone();
+    for (folder, (uid, _, count)) in folders.iter().zip(cases) {
+        assert_eq!(folder.folder_uid, uid);
+        assert!(folder.name.is_empty(), "expected an empty name for {uid}");
+        assert_eq!(
+            lines.iter().filter(|line| line.contains(uid)).count(),
+            count,
+            "incorrect log count for {uid}"
+        );
+    }
+    for line in &lines {
+        assert!(!line.contains("NAMEMARKER"), "log holds data: {}", line);
+        assert!(
+            !line.contains(&bad_data),
+            "log holds the data string: {}",
+            line
+        );
+    }
+}

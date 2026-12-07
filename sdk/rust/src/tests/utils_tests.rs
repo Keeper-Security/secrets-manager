@@ -647,9 +647,9 @@ mod set_config_mode_tests {
     use crate::utils::set_config_mode;
     use serial_test::serial;
     use std::env;
-    use std::fs::{self, File};
-    #[cfg(target_os = "windows")]
-    use std::io;
+    use std::fs;
+    #[cfg(not(target_os = "windows"))]
+    use std::fs::File;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
@@ -663,7 +663,7 @@ mod set_config_mode_tests {
         let file_path = "C:\\path\\to\\config_file.txt";
 
         // If `KSM_CONFIG_SKIP_MODE` is true, function should return Ok without setting mode.
-        assert!(set_config_mode(file_path, None).is_ok());
+        assert!(set_config_mode(file_path).is_ok());
 
         env::remove_var("KSM_CONFIG_SKIP_MODE");
     }
@@ -672,24 +672,12 @@ mod set_config_mode_tests {
     #[cfg(target_os = "windows")]
     #[test]
     fn test_set_config_mode_windows_with_icacls() {
-        // Mock file path
-        let file_path = "C:\\path\\to\\config_file.txt";
+        let temp_dir = tempfile::tempdir().expect("Cannot create a temporary directory");
+        let file_path = temp_dir.path().join("config_file.txt");
+        fs::write(&file_path, b"").expect("Cannot create the test file");
 
-        // Mock SID retrieval function, mock command execution to simulate success/failure
-        let _mock_get_windows_user_sid_and_name = || {
-            // Return a mock SID and username
-            (
-                Some("S-1-5-21-3623811015-3361044348-30300820-1013".to_string()),
-                Some("Username".to_string()),
-            )
-        };
-
-        // Ensure permissions are correctly set and check error cases
-        // Simulate the command's output and responses
-
-        let result = set_config_mode(file_path, None);
-        // Based on the mock, add assertions for expected outcomes
-        assert!(result.is_ok());
+        set_config_mode(file_path.to_str().expect("The test path is not UTF-8"))
+            .expect("Cannot set the test file permissions");
     }
 
     #[serial]

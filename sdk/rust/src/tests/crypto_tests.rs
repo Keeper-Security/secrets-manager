@@ -153,7 +153,10 @@ mod pad_data_tests {
 
 #[cfg(test)]
 mod unpad_data_tests {
-    use crate::{crypto::unpad_data, custom_error::KSMRError};
+    use crate::{
+        crypto::{pad_data, unpad_data},
+        custom_error::KSMRError,
+    };
 
     #[test]
     fn test_unpad_data_valid() {
@@ -203,6 +206,37 @@ mod unpad_data_tests {
         let data = b"Hello, World!\x02\x02"; // Invalid padding bytes
         let result = unpad_data(data);
         assert!(!result.is_err());
+    }
+
+    #[test]
+    fn test_unpad_data_pad_length_larger_than_data_returns_error() {
+        let data = b"abc\x08"; // 4 bytes, pad 8 is within the block size but exceeds the data
+        assert!(matches!(unpad_data(data), Err(KSMRError::CryptoError(_))));
+    }
+
+    #[test]
+    fn test_unpad_data_pad_length_zero_returns_error() {
+        let data = b"abcdefghijklmno\x00";
+        assert!(matches!(unpad_data(data), Err(KSMRError::CryptoError(_))));
+    }
+
+    #[test]
+    fn test_unpad_data_accepts_pad_data_output_for_block_size_20() {
+        let padded = pad_data(b"abc", 20); // ends with 17 bytes of value 17
+        assert_eq!(unpad_data(&padded).unwrap(), b"abc".to_vec());
+    }
+
+    #[test]
+    fn test_unpad_data_only_padding_returns_empty() {
+        assert_eq!(unpad_data(&[0x10u8; 16]).unwrap(), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn test_unpad_data_length_error_does_not_carry_the_pad_byte() {
+        assert_eq!(
+            unpad_data(b"abc\x08").unwrap_err(),
+            KSMRError::CryptoError("Invalid padding length".to_string())
+        );
     }
 }
 
@@ -1813,5 +1847,32 @@ mod fill_random_tests {
             Err(KSMRError::CryptoError(ref message))
                 if message.starts_with("AES encryption failed") && message.contains("Failed to generate nonce")
         ));
+    }
+}
+
+#[cfg(test)]
+mod padded_gcm_search_tests {
+    use crate::crypto::CryptoUtils;
+
+    fn attempts(data: &[u8]) -> usize {
+        CryptoUtils::padded_search_lengths(data).count()
+    }
+
+    /// The zero-tail search tries a fixed number of lengths, so its cost does not grow
+    /// with the input. A long run of zeros made the unbounded search run one full decrypt
+    /// for each length from 0 to the input length.
+    #[test]
+    fn search_attempts_do_not_grow_with_input_length() {
+        let at_1k = attempts(&vec![0u8; 1_000]);
+        assert_eq!(attempts(&vec![0u8; 16_000]), at_1k);
+        assert!(at_1k <= 256, "{at_1k} attempts");
+    }
+
+    /// The search never tries a length under 28 bytes (12-byte nonce plus 16-byte tag),
+    /// which cannot authenticate, and an input shorter than that has no attempt at all.
+    #[test]
+    fn search_starts_at_the_smallest_length_that_can_authenticate() {
+        assert_eq!(*CryptoUtils::padded_search_lengths(&[0u8; 100]).start(), 28);
+        assert_eq!(attempts(&[1u8; 20]), 0);
     }
 }

@@ -23,7 +23,7 @@ use crate::storage::KeyValueStorage;
 
 use crate::config_keys::ConfigKeys;
 use crate::constants::{get_keeper_public_keys, get_keeper_servers};
-use crate::crypto::{unpad_data, CryptoUtils};
+use crate::crypto::{unpad_aes_cbc, CryptoUtils};
 use crate::utils::{
     self, bytes_to_string, dict_to_json, generate_random_bytes, generate_uid, generate_uid_bytes,
     url_safe_str_to_bytes,
@@ -1311,7 +1311,7 @@ impl SecretsManager {
                     // (ignore current request's transmission key - it's for a different encryption context)
                     // Decryption only uses transmission_key.key (the 32-byte symmetric key)
                     transmission_key.public_key_id = String::new();         // Not used for decryption
-                    transmission_key.key = cached_data_transmission_key;    // The actual 32-byte key from cache
+                    transmission_key.key = cached_data_transmission_key.into();     // The actual 32-byte key from cache
                     transmission_key.encrypted_key = Vec::new();            // Not used for decryption
 
                     let ksp = KsmHttpResponse{
@@ -1739,7 +1739,7 @@ impl SecretsManager {
                 // use_gcm there) - only the key needs fixing up here before we hand it off.
                 _folder_key = match _folder_key.len() {
                     32 => _folder_key,
-                    _ => unpad_data(&_folder_key)?,
+                    _ => unpad_aes_cbc(&_folder_key)?,
                 };
                 let folder_ = KeeperFolder::new(&folder_obj, _folder_key, use_gcm)?;
                 Ok(folder_)
@@ -1797,7 +1797,7 @@ impl SecretsManager {
                 if shared_folder.is_empty() {
                     return None;
                 } else {
-                    return Some(shared_folder.first().unwrap().folder_key.clone());
+                    return Some(shared_folder.first().unwrap().folder_key.to_vec());
                 }
             }
         }
@@ -2340,7 +2340,7 @@ impl SecretsManager {
         let mut use_gcm = false;
         for folder in folders_copy {
             if folder.folder_uid == folder_uid {
-                folder_key = folder.folder_key;
+                folder_key = folder.folder_key.to_vec();
                 use_gcm = folder.use_gcm;
                 break;
             }
@@ -2460,7 +2460,7 @@ impl SecretsManager {
         let payload = self.prepare_create_folder_payload(
             create_options,
             folder_name,
-            shared_folder.folder_key.clone(),
+            shared_folder.folder_key.to_vec(),
         )?;
         let _resp = self.post_query("create_folder".to_string(), &payload)?;
         Ok(payload.folder_uid)
@@ -3225,7 +3225,7 @@ impl SecretsManager {
             self.config.clone(),
             create_options,
             record_json_str,
-            shared_folder.folder_key.clone(),
+            shared_folder.folder_key.to_vec(),
         )?;
 
         self.post_query("create_secret".to_string(), &payload)?;

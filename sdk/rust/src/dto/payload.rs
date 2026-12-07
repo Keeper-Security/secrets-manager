@@ -14,6 +14,9 @@ use crate::custom_error::KSMRError;
 use log::debug;
 use serde::{Deserialize, Serialize};
 use std::any::Any;
+use std::fmt;
+
+use super::secret_bytes::SecretBytes;
 
 fn custom_pretty_json<T: Serialize>(
     value: &T,
@@ -76,11 +79,31 @@ fn format_json(value: &serde_json::Value, result: &mut String, level: usize, ind
     }
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+// client_id and client_key were only read by the removed Serialize impl.
+// They stay so Context::new keeps its signature.
+#[allow(dead_code)]
 pub struct Context {
     transmission_key: TransmissionKey,
     client_id: String,
     client_key: String,
+}
+
+// Hand-written allowlist: a field added later stays out of the output until
+// someone adds it here on purpose. Do not switch these back to derive(Debug).
+impl fmt::Debug for Context {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Context")
+            .field("transmission_key", &self.transmission_key)
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for TransmissionKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TransmissionKey")
+            .field("public_key_id", &self.public_key_id)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Context {
@@ -93,10 +116,9 @@ impl Context {
     }
 }
 
-#[derive(Serialize, Deserialize, Debug)]
 pub struct TransmissionKey {
     pub public_key_id: String,
-    pub key: Vec<u8>,
+    pub key: SecretBytes,
     pub encrypted_key: Vec<u8>,
 }
 
@@ -104,7 +126,7 @@ impl TransmissionKey {
     pub fn new(public_key_id: String, key: Vec<u8>, encrypted_key: Vec<u8>) -> Self {
         TransmissionKey {
             public_key_id,
-            key,
+            key: key.into(),
             encrypted_key,
         }
     }
@@ -894,5 +916,41 @@ impl FileUploadFunctionResult {
 
     pub fn get_payload(&self) -> FileUploadPayload {
         self.payload.clone()
+    }
+}
+
+#[cfg(test)]
+mod debug_redaction_tests {
+    use super::*;
+
+    const KEY: [u8; 4] = [241, 242, 243, 244];
+
+    #[test]
+    fn transmission_key_debug_prints_key_id_only() {
+        let key = TransmissionKey::new("7".to_string(), KEY.to_vec().into(), vec![251, 252, 253]);
+        for out in [format!("{key:?}"), format!("{key:#?}")] {
+            assert!(out.contains('7'));
+            assert!(
+                !out.contains("241") && !out.contains("251"),
+                "leaked: {out}"
+            );
+        }
+    }
+
+    #[test]
+    fn context_debug_prints_no_key_material() {
+        let key = TransmissionKey::new("7".to_string(), KEY.to_vec().into(), vec![251, 252, 253]);
+        let ctx = Context::new(
+            key,
+            "client-id-marker".to_string(),
+            "client-key-marker".to_string(),
+        );
+        for out in [format!("{ctx:?}"), format!("{ctx:#?}")] {
+            assert!(
+                !out.contains("241") && !out.contains("251"),
+                "leaked: {out}"
+            );
+            assert!(!out.contains("client-key-marker"), "leaked: {out}");
+        }
     }
 }
