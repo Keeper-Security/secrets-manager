@@ -10,9 +10,7 @@
 // Contact: sm@keepersecurity.com
 //
 
-//! `update_folder` must replace the folder name and keep every other field of the
-//! decrypted folder data. The server stores the encrypted data as one blob, so a payload
-//! that carries only `name` erases the color and any field the SDK does not know about.
+//! Tests that `update_folder` changes the folder name and keeps the other fields.
 
 use keeper_secrets_manager_core::config_keys::ConfigKeys;
 use keeper_secrets_manager_core::core::{ClientOptions, SecretsManager};
@@ -23,12 +21,15 @@ use keeper_secrets_manager_core::dto::{EncryptedPayload, KsmHttpResponse, Transm
 use keeper_secrets_manager_core::enums::KvStoreType;
 use keeper_secrets_manager_core::storage::{InMemoryKeyValueStorage, KeyValueStorage};
 use keeper_secrets_manager_core::utils::bytes_to_base64;
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 const ROOT_UID: &str = "root-uid";
+const PARENT_UID: &str = "parent-uid";
 const SUB_UID: &str = "sub-uid";
+const PADDED_ROOT_DATA_LEN: usize = 255;
 
 fn test_storage(app_key: &[u8]) -> KvStoreType {
     let mut kv_store = KvStoreType::InMemory(InMemoryKeyValueStorage::new(None).unwrap());
@@ -127,9 +128,14 @@ fn root_entry(app_key: &[u8], root_key: &[u8]) -> Value {
     })
 }
 
-/// A subfolder whose key is 60 bytes (AES-GCM) or 64 bytes (AES-CBC), the length the
-/// reader uses to pick the cipher.
-fn sub_entry(root_key: &[u8], sub_key: &[u8], gcm: bool, data_plain: &[u8]) -> Value {
+fn sub_entry(
+    folder_uid: &str,
+    parent_uid: &str,
+    root_key: &[u8],
+    sub_key: &[u8],
+    gcm: bool,
+    data_plain: &[u8],
+) -> Value {
     let (wrapped, data) = if gcm {
         (
             CryptoUtils::encrypt_aes_gcm(sub_key, root_key, None).unwrap(),
@@ -142,19 +148,37 @@ fn sub_entry(root_key: &[u8], sub_key: &[u8], gcm: bool, data_plain: &[u8]) -> V
         )
     };
     json!({
-        "folderUid": SUB_UID,
-        "parent": ROOT_UID,
+        "folderUid": folder_uid,
+        "parent": parent_uid,
         "folderKey": bytes_to_base64(&wrapped),
         "data": data,
     })
 }
 
-/// Decrypts the `data` of a recorded `update_folder` request with the folder's own
-/// cipher. The wrong cipher must fail, so a payload in the other format is caught.
-fn decrypt_update_data(request: &Value, folder_key: &[u8], gcm: bool) -> Value {
+fn subfolder_vault(data: &[u8], gcm: bool) -> (MockVault, Vec<u8>) {
+    let [app_key, root_key, sub_key] =
+        std::array::from_fn(|_| CryptoUtils::generate_encryption_key_bytes());
+    let vault = mock_vault(
+        &app_key,
+        vec![
+            root_entry(&app_key, &root_key),
+            sub_entry(SUB_UID, ROOT_UID, &root_key, &sub_key, gcm, data),
+        ],
+    );
+    (vault, sub_key)
+}
+
+fn only_update_request(vault: &MockVault, folder_uid: &str) -> Value {
+    let requests = vault.update_requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["folderUid"], folder_uid);
+    requests[0].clone()
+}
+
+fn decrypt_update_bytes(request: &Value, folder_key: &[u8], gcm: bool) -> Vec<u8> {
     let encrypted = CryptoUtils::url_safe_str_to_bytes(request["data"].as_str().expect("data"))
         .expect("data is not url-safe base64");
-    let plain = if gcm {
+    if gcm {
         CryptoUtils::decrypt_aes(&encrypted, folder_key)
             .expect("update data must decrypt with AES-GCM")
     } else {
@@ -167,8 +191,17 @@ fn decrypt_update_data(request: &Value, folder_key: &[u8], gcm: bool) -> Value {
                 .expect("update data must decrypt with AES-CBC"),
         )
         .expect("update data padding")
-    };
-    serde_json::from_slice(&plain).expect("update data is not JSON")
+    }
+}
+
+fn rename_gcm_folder(data: &[u8], name: &str) -> Vec<u8> {
+    let (mut vault, sub_key) = subfolder_vault(data, true);
+    vault
+        .sm
+        .update_folder(SUB_UID, name.to_string(), Vec::new())
+        .expect("update_folder");
+    let request = only_update_request(&vault, SUB_UID);
+    decrypt_update_bytes(&request, &sub_key, true)
 }
 
 /// Folder data with the shapes a rename must not lose: a color, an unknown nested
@@ -185,110 +218,198 @@ fn folder_data(name: &str) -> Value {
     })
 }
 
+fn assert_renamed(vault: &MockVault, folder_uid: &str, folder_key: &[u8], gcm: bool) {
+    let request = only_update_request(vault, folder_uid);
+    let sent: Value = serde_json::from_slice(&decrypt_update_bytes(&request, folder_key, gcm))
+        .expect("update data is not JSON");
+    assert_eq!(sent, folder_data("New Name"));
+}
+
 fn assert_rename_keeps_every_other_field(gcm: bool) {
-    let app_key = CryptoUtils::generate_encryption_key_bytes();
-    let root_key = CryptoUtils::generate_encryption_key_bytes();
-    let sub_key = CryptoUtils::generate_encryption_key_bytes();
-    let original = folder_data("Old Name");
-    let mut vault = mock_vault(
-        &app_key,
-        vec![
-            root_entry(&app_key, &root_key),
-            sub_entry(&root_key, &sub_key, gcm, original.to_string().as_bytes()),
-        ],
-    );
+    let original = folder_data("Old Name").to_string();
+    let (mut vault, sub_key) = subfolder_vault(original.as_bytes(), gcm);
 
     let folders = vault.sm.get_folders().expect("get_folders");
+    let folder = folders.iter().find(|f| f.folder_uid == SUB_UID).unwrap();
+    assert_eq!(
+        serde_json::to_value(folder).unwrap(),
+        json!({
+            "folder_key": sub_key,
+            "folder_uid": SUB_UID,
+            "parent_uid": ROOT_UID,
+            "name": "Old Name",
+            "use_gcm": gcm
+        })
+    );
     vault
         .sm
         .update_folder(SUB_UID, "New Name".to_string(), folders)
         .expect("update_folder");
 
-    let requests = vault.update_requests.lock().unwrap();
-    assert_eq!(requests.len(), 1, "exactly one update_folder request");
-    let sent = decrypt_update_data(&requests[0], &sub_key, gcm);
-    assert_eq!(
-        sent,
-        folder_data("New Name"),
-        "rename must change only the name; a payload with just the name erases the other fields"
-    );
+    assert_eq!(vault.get_folders_calls.load(Ordering::SeqCst), 2);
+    assert_renamed(&vault, SUB_UID, &sub_key, gcm);
 }
 
-/// Rename of an AES-CBC subfolder. A failure means the payload lost a field
-/// (a payload with only `name` erases the other fields) or was written in the wrong cipher.
 #[test]
 fn test_rename_keeps_other_fields_cbc_folder() {
     assert_rename_keeps_every_other_field(false);
 }
 
-/// Same check for an AES-GCM subfolder.
 #[test]
 fn test_rename_keeps_other_fields_gcm_folder() {
     assert_rename_keeps_every_other_field(true);
 }
 
-/// A `KeeperFolder` built by hand has no data. `update_folder` must read the
-/// folders again once and send the full data from that read. A failure on the call
-/// count means no refresh happened. A failure on the payload means a name-only send.
 #[test]
-fn test_update_folder_refreshes_when_data_is_missing() {
-    let app_key = CryptoUtils::generate_encryption_key_bytes();
-    let root_key = CryptoUtils::generate_encryption_key_bytes();
-    let sub_key = CryptoUtils::generate_encryption_key_bytes();
-    let mut vault = mock_vault(
-        &app_key,
-        vec![
-            root_entry(&app_key, &root_key),
-            sub_entry(
-                &root_key,
-                &sub_key,
-                true,
-                folder_data("Old Name").to_string().as_bytes(),
-            ),
-        ],
-    );
-    let hand_built = KeeperFolder {
-        folder_key: sub_key.clone().into(),
+fn test_update_folder_uses_refreshed_key_and_cipher() {
+    let original = folder_data("Old Name").to_string();
+    let (mut vault, sub_key) = subfolder_vault(original.as_bytes(), true);
+    let stale_folder = KeeperFolder {
+        folder_key: vec![0xab; 32].into(),
         folder_uid: SUB_UID.to_string(),
         parent_uid: ROOT_UID.to_string(),
-        name: "Old Name".to_string(),
-        use_gcm: true,
+        name: "Stale Name".to_string(),
+        use_gcm: false,
     };
 
     vault
         .sm
-        .update_folder(SUB_UID, "New Name".to_string(), vec![hand_built])
+        .update_folder(SUB_UID, "New Name".to_string(), vec![stale_folder])
         .expect("update_folder");
 
     assert_eq!(
         vault.get_folders_calls.load(Ordering::SeqCst),
         1,
-        "a folder without data must trigger exactly one refresh"
+        "update_folder must read the current folder once"
     );
-    let requests = vault.update_requests.lock().unwrap();
-    assert_eq!(requests.len(), 1);
-    assert_eq!(
-        decrypt_update_data(&requests[0], &sub_key, true),
-        folder_data("New Name")
-    );
+    assert_renamed(&vault, SUB_UID, &sub_key, true);
 }
 
-/// If the refreshed folder still has no readable data, `update_folder` must
-/// return an error and send nothing. Sending a name-only payload would erase the
-/// fields it could not read. The refreshed folder here decrypts to a JSON array, which
-/// is not a folder data object.
 #[test]
-fn test_update_folder_errors_and_sends_nothing_when_data_stays_missing() {
-    let app_key = CryptoUtils::generate_encryption_key_bytes();
-    let root_key = CryptoUtils::generate_encryption_key_bytes();
-    let sub_key = CryptoUtils::generate_encryption_key_bytes();
+fn test_update_folder_fetches_nested_cbc_folder_when_no_list_is_supplied() {
+    let [app_key, root_key, parent_key, sub_key] =
+        std::array::from_fn(|_| CryptoUtils::generate_encryption_key_bytes());
     let mut vault = mock_vault(
         &app_key,
         vec![
             root_entry(&app_key, &root_key),
-            sub_entry(&root_key, &sub_key, false, b"[1,2,3]"),
+            sub_entry(
+                PARENT_UID,
+                ROOT_UID,
+                &root_key,
+                &parent_key,
+                false,
+                br#"{"name":"Parent"}"#,
+            ),
+            sub_entry(
+                SUB_UID,
+                PARENT_UID,
+                &root_key,
+                &sub_key,
+                false,
+                folder_data("Old Name").to_string().as_bytes(),
+            ),
         ],
     );
+
+    vault
+        .sm
+        .update_folder(SUB_UID, "New Name".to_string(), Vec::new())
+        .expect("update_folder");
+
+    assert_eq!(vault.get_folders_calls.load(Ordering::SeqCst), 1);
+    assert_renamed(&vault, SUB_UID, &sub_key, false);
+}
+
+#[test]
+fn test_rename_keeps_other_fields_in_padded_gcm_root_folder() {
+    let app_key = CryptoUtils::generate_encryption_key_bytes();
+    let root_key = CryptoUtils::generate_encryption_key_bytes();
+    let mut root = root_entry(&app_key, &root_key);
+    let original = folder_data("Old Name").to_string();
+    let mut encrypted = CryptoUtils::encrypt_aes_gcm(original.as_bytes(), &root_key, None).unwrap();
+    assert!(encrypted.len() < PADDED_ROOT_DATA_LEN);
+    encrypted.resize(PADDED_ROOT_DATA_LEN, 0);
+    root["data"] = json!(url_safe(&encrypted));
+    let mut vault = mock_vault(&app_key, vec![root]);
+
+    vault
+        .sm
+        .update_folder(ROOT_UID, "New Name".to_string(), Vec::new())
+        .expect("update_folder");
+
+    assert_eq!(vault.get_folders_calls.load(Ordering::SeqCst), 1);
+    assert_renamed(&vault, ROOT_UID, &root_key, true);
+}
+
+#[test]
+fn test_rename_keeps_unknown_json_bytes() {
+    const UNKNOWN: &str = concat!(
+        r#"{ "object": { "$serde_json::private::Number": "123456789012345678901234567890" },"#,
+        r#" "number": 1.2300E+004, "text": "\u0061\/\uD83D\uDE00" }"#,
+    );
+    let data = |name| format!(r#" {{"unknownNested":{UNKNOWN}, "name": "{name}"}} "#);
+    let sent = rename_gcm_folder(data("Old Name").as_bytes(), "New Name");
+
+    assert_eq!(sent, data("New Name").as_bytes());
+}
+
+#[test]
+fn test_rename_replaces_escaped_name_key() {
+    #[derive(Deserialize)]
+    struct RenamedFolder {
+        name: String,
+        color: String,
+    }
+
+    let original = br#"{"color":"red","n\u0061me":"Old Name"}"#;
+    let name = r#"New "Name" \ notes"#;
+    let sent = rename_gcm_folder(original, name);
+
+    let renamed: RenamedFolder =
+        serde_json::from_slice(&sent).expect("update data must have one name field");
+    assert_eq!(renamed.name, name);
+    assert_eq!(renamed.color, "red");
+}
+
+#[test]
+fn test_rename_replaces_each_name_value() {
+    let original = br#"{"name":"First","name":"Last","nested":{"name":"Keep"}}"#;
+    let sent = rename_gcm_folder(original, "New Name");
+
+    assert_eq!(
+        sent.as_slice(),
+        br#"{"name":"New Name","name":"New Name","nested":{"name":"Keep"}}"#
+    );
+}
+
+#[test]
+fn test_rename_adds_name_when_missing() {
+    for (original, expected) in [
+        (
+            r#" {"unknownNested":{"name":"Keep"},"flag":false } "#,
+            json!({"name":"New Name","unknownNested":{"name":"Keep"},"flag":false}),
+        ),
+        (" { \t\r\n } ", json!({"name":"New Name"})),
+    ] {
+        let sent = rename_gcm_folder(original.as_bytes(), "New Name");
+        let sent: Value = serde_json::from_slice(&sent).expect("update data is not JSON");
+        assert_eq!(sent, expected);
+    }
+}
+
+fn assert_update_rejected(vault: &MockVault, result: Result<String, KSMRError>) {
+    assert!(
+        matches!(&result, Err(KSMRError::RecordDataError(message)) if message.contains(SUB_UID)),
+        "expected a folder data error for {SUB_UID}, got {result:?}"
+    );
+    assert_eq!(vault.get_folders_calls.load(Ordering::SeqCst), 1);
+    assert!(vault.update_requests.lock().unwrap().is_empty());
+}
+
+#[test]
+fn test_update_folder_rejects_non_object_data_after_refresh() {
+    let (mut vault, sub_key) = subfolder_vault(b"[1,2,3]", false);
     let hand_built = KeeperFolder {
         folder_key: sub_key.into(),
         folder_uid: SUB_UID.to_string(),
@@ -297,17 +418,19 @@ fn test_update_folder_errors_and_sends_nothing_when_data_stays_missing() {
         use_gcm: false,
     };
 
-    let result: Result<String, KSMRError> =
-        vault
-            .sm
-            .update_folder(SUB_UID, "New Name".to_string(), vec![hand_built]);
+    let result = vault
+        .sm
+        .update_folder(SUB_UID, "New Name".to_string(), vec![hand_built]);
+    assert_update_rejected(&vault, result);
+}
 
-    assert!(
-        result.is_err(),
-        "update_folder must fail when the folder data cannot be read"
-    );
-    assert!(
-        vault.update_requests.lock().unwrap().is_empty(),
-        "no update_folder request may be sent when the folder data is unknown"
-    );
+#[test]
+fn test_update_folder_does_not_retry_after_reading_invalid_json() {
+    for invalid in ["not JSON", r#"{"name":"Old Name",}"#, "{} extra"] {
+        let (mut vault, _) = subfolder_vault(invalid.as_bytes(), true);
+        let result = vault
+            .sm
+            .update_folder(SUB_UID, "New Name".to_string(), Vec::new());
+        assert_update_rejected(&vault, result);
+    }
 }
