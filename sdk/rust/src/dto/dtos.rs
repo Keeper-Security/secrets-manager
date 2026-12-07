@@ -13,7 +13,7 @@
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use chrono::DateTime;
 use data_encoding::HEXLOWER;
-use log::{error, info};
+use log::{error, info, warn};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -25,7 +25,7 @@ use std::{
 };
 
 use crate::{
-    crypto::{unpad_data, CryptoUtils},
+    crypto::{unpad_aes_cbc, CryptoUtils},
     custom_error::KSMRError,
     enums::ValueResult,
     utils::{self, json_to_dict},
@@ -1829,42 +1829,84 @@ impl KeeperFolder {
         }
 
         if let Some(serde_json::Value::String(val)) = folder_map.get("data") {
-            let data = match CryptoUtils::url_safe_str_to_bytes(val) {
-                Ok(data) => data,
-                Err(e) => {
-                    if e.to_string().contains("Invalid padding") {
-                        CryptoUtils::url_safe_str_to_bytes_trim_padding(val)?
+            let is_root = folder.parent_uid.is_empty();
+            let (name, use_gcm) = Self::read_name(val, &folder.folder_key, folder.use_gcm, is_root);
+            folder.use_gcm = use_gcm;
+            match name {
+                Ok(name) => folder.name = name,
+                // The folder key is valid, so the folder and its subfolders stay usable.
+                // Returning an error here would make get_folders drop the folder, and the
+                // subfolders of a root with it, because their keys come from the root.
+                // Do not log the error text or the decrypted bytes: either can hold the
+                // pad byte or name data.
+                Err(()) => {
+                    let uid = if folder.folder_uid.is_empty() {
+                        "unknown"
                     } else {
-                        return Err(e);
-                    }
-                }
-            };
-            // Root folders keep the existing CBC path (use_gcm is always false there) -
-            // all current NSF roots have CBC-encrypted data. GCM plaintext needs no
-            // unpadding; CBC plaintext does (KSM-1063).
-            let decrypted = if folder.use_gcm {
-                CryptoUtils::decrypt_aes(&data, &folder.folder_key)
-            } else {
-                CryptoUtils::decrypt_aes_cbc(&data, &folder.folder_key)
-            };
-            if let Ok(decrypted_data) = decrypted {
-                #[derive(Deserialize)]
-                struct FolderName {
-                    name: String,
-                }
-                let name_bytes: Vec<u8> = if folder.use_gcm {
-                    decrypted_data
-                } else {
-                    unpad_data(decrypted_data.as_slice()).unwrap()
-                };
-                if let Ok(folder_name) = serde_json::from_slice::<FolderName>(&name_bytes) {
-                    folder.name = folder_name.name;
-                } else {
-                    error!("Error parsing folder name from decrypted data");
+                        folder.folder_uid.as_str()
+                    };
+                    warn!(
+                        "Folder {} returned with an empty name: the name cannot be read",
+                        uid
+                    );
                 }
             }
         }
         Ok(folder)
+    }
+
+    /// Decodes, decrypts, unpads, and parses the folder name. Every failure maps to `()`,
+    /// so no caller can echo the pad byte or the decrypted bytes. The second value is the
+    /// cipher that read the data, which the folder keeps for a later rename.
+    ///
+    /// The server sends no folder-type field, so a root is told apart by whether its data
+    /// authenticates as AES-GCM (NSF) or reads as AES-CBC (classic). Never pick the cipher
+    /// from the data length. For a root the `use_gcm` argument is ignored. GCM plaintext
+    /// needs no unpadding. CBC plaintext does, and CBC has no authentication, so a wrong
+    /// key can still end in a valid pad byte. A result that is not a JSON object is not a
+    /// folder name.
+    fn read_name(
+        data: &str,
+        folder_key: &[u8],
+        use_gcm: bool,
+        is_root: bool,
+    ) -> (Result<String, ()>, bool) {
+        let mut gcm = use_gcm && !is_root;
+        let result = (|| {
+            let data = match CryptoUtils::url_safe_str_to_bytes(data) {
+                Ok(data) => data,
+                Err(e) if e.to_string().contains("Invalid padding") => {
+                    CryptoUtils::url_safe_str_to_bytes_trim_padding(data).map_err(|_| ())?
+                }
+                Err(_) => return Err(()),
+            };
+            let read_cbc = |data: &[u8]| -> Result<Vec<u8>, ()> {
+                let decrypted = CryptoUtils::decrypt_aes_cbc(data, folder_key).map_err(|_| ())?;
+                unpad_aes_cbc(decrypted.as_slice()).map_err(|_| ())
+            };
+            let name_bytes = if is_root {
+                match CryptoUtils::decrypt_aes_gcm_padded(&data, folder_key) {
+                    Ok(plain) => {
+                        gcm = true;
+                        plain
+                    }
+                    Err(_) => read_cbc(&data)?,
+                }
+            } else if use_gcm {
+                CryptoUtils::decrypt_aes(&data, folder_key).map_err(|_| ())?
+            } else {
+                read_cbc(&data)?
+            };
+            match serde_json::from_slice::<Value>(&name_bytes) {
+                Ok(Value::Object(map)) => map
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .ok_or(()),
+                _ => Err(()),
+            }
+        })();
+        (result, gcm)
     }
 
     pub fn to_serialized_string(&self) -> String {

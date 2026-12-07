@@ -65,6 +65,7 @@ jobs:
           cargo test --all-features --test crypto_tests
           cargo test --all-features --test delete_secret_tests
           cargo test --all-features --test feature_validation_tests
+          cargo test --all-features --test folder_skip_tests
           cargo test --all-features --test get_secrets_tests
           cargo test --all-features --test integration_tests
           cargo test --all-features --test notation_tests
@@ -81,12 +82,41 @@ jobs:
           cargo test --all-features --test keeper_record_link_tests
           cargo test --all-features --test str_ownership_tests
           cargo test --all-features --test throttle_tests
+          cargo test --all-features --test pam_settings_tests
+          cargo test --all-features --test root_folder_gcm_tests
 
       - name: Run caching tests (serial execution required)
         run: cargo test --all-features --test caching_tests -- --test-threads=1
 
       - name: Build release
         run: cargo build --release
+
+  check-windows:
+    name: Build Rust SDK on Windows (Rust 1.87)
+    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+    runs-on: windows-latest
+    timeout-minutes: 20
+
+    defaults:
+      run:
+        working-directory: ./sdk/rust
+
+    steps:
+      - name: Get the source code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@150fca883cd4034361b621bd4e6a9d34e5143606 # v1
+        with:
+          toolchain: '1.87'
+          cache-workspaces: sdk/rust
+
+      - name: Build the library tests
+        run: cargo test --locked --all-features --lib --no-run
 
   resolve-without-lockfile:
     name: Resolve without Cargo.lock (Rust 1.87)

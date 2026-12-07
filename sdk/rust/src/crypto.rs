@@ -125,6 +125,10 @@ pub fn pad_data(data: &[u8], block_size_var: usize) -> Vec<u8> {
 /// - `Ok(Vec<u8>)` contains the unpadded data if the padding is valid.
 /// - `Err(KSMRError)` provides an error message if the padding is invalid or if the data is empty.
 ///
+/// The padding length must be at least 1 and not larger than the data. This function does not
+/// limit it to a block size, because `pad_data` accepts any block size. For AES-CBC plaintext
+/// from `CryptoUtils::decrypt_aes_cbc`, use `CryptoUtils::unpad_binary`.
+///
 /// # Examples
 ///
 /// ```
@@ -144,7 +148,7 @@ pub fn pad_data(data: &[u8], block_size_var: usize) -> Vec<u8> {
 ///
 /// This function will return the following errors:
 /// - `KSMRError::CryptoError("Data is empty")`: If the input data is an empty slice.
-/// - `KSMRError::CryptoError("Invalid padding length: ...")`: If the padding length is out of the valid range.
+/// - `KSMRError::CryptoError("Invalid padding length")`: If the padding length is 0 or larger than the data.
 /// - `KSMRError::CryptoError("Invalid padding bytes")`: If the padding bytes are not consistent.
 pub fn unpad_data(data: &[u8]) -> Result<Vec<u8>, KSMRError> {
     let data_len = data.len();
@@ -156,6 +160,15 @@ pub fn unpad_data(data: &[u8]) -> Result<Vec<u8>, KSMRError> {
 
     let pad_len = data[data_len - 1] as usize;
 
+    // The pad length comes from decrypted bytes, so a wrong key or a cipher mismatch
+    // can make it anything. Check it before slicing; do not slice first. The message is
+    // fixed on purpose: the pad byte is decrypted data and must not reach a log.
+    // Do not add a block-size limit here: pad_data takes any block size, and this check
+    // would reject its valid output. The AES-CBC limit lives in unpad_aes_cbc.
+    if pad_len == 0 || pad_len > data_len {
+        return Err(KSMRError::CryptoError("Invalid padding length".to_string()));
+    }
+
     if !data[data_len - pad_len..]
         .iter()
         .all(|&b| b == pad_len as u8)
@@ -165,6 +178,15 @@ pub fn unpad_data(data: &[u8]) -> Result<Vec<u8>, KSMRError> {
 
     // Return the unpadded data
     Ok(data[..data_len - pad_len].to_vec())
+}
+
+/// Removes PKCS#7 padding from AES-CBC plaintext, where the pad length cannot exceed the
+/// 16-byte AES block. A larger pad byte means the key or the cipher was wrong.
+pub(crate) fn unpad_aes_cbc(data: &[u8]) -> Result<Vec<u8>, KSMRError> {
+    if data.last().is_some_and(|&b| b as usize > BLOCK_SIZE) {
+        return Err(KSMRError::CryptoError("Invalid padding length".to_string()));
+    }
+    unpad_data(data)
 }
 
 impl CryptoUtils {
@@ -1111,6 +1133,40 @@ impl CryptoUtils {
         Ok(decrypted_plaintext)
     }
 
+    /// The lengths that `decrypt_aes_gcm_padded` tries, in order. Each one costs a full
+    /// AES-GCM decrypt, so the size of this range is the cost of the search.
+    pub(crate) fn padded_search_lengths(data: &[u8]) -> std::ops::RangeInclusive<usize> {
+        const MIN_GCM_LEN: usize = 12 + 16;
+        const MAX_RESTORED_ZEROS: usize = 255;
+
+        let stripped_len = data.iter().rposition(|b| *b != 0).map_or(0, |i| i + 1);
+        let first_len = stripped_len.max(MIN_GCM_LEN);
+        let last_len = (stripped_len + MAX_RESTORED_ZEROS).min(data.len());
+        first_len..=last_len
+    }
+
+    /// Decrypts AES-GCM data that the server may have zero-padded (an NSF folder name is
+    /// padded to 255 bytes).
+    ///
+    /// A GCM tag can end in 0x00, so stripping every trailing zero can cut into the real
+    /// ciphertext. The tag authenticates only at the true length, so this tries the
+    /// stripped length and adds one zero back at a time. The first length that
+    /// authenticates is the result.
+    ///
+    /// The search starts at 28 bytes (12-byte nonce plus 16-byte tag, the smallest value
+    /// that can authenticate) and adds back at most 255 zero bytes, the same bounds as the
+    /// JavaScript SDK. Without them, a long input of zeros costs one full decrypt for each
+    /// length.
+    pub fn decrypt_aes_gcm_padded(data: &[u8], key_bytes: &[u8]) -> Result<Vec<u8>, KSMRError> {
+        Self::padded_search_lengths(data)
+            .find_map(|len| Self::decrypt_aes(&data[..len], key_bytes).ok())
+            .ok_or_else(|| {
+                KSMRError::CryptoError(
+                    "AES-GCM data did not authenticate at any length".to_string(),
+                )
+            })
+    }
+
     /// Encrypts data using AES-256 in CBC (Cipher Block Chaining) mode.
     ///
     /// This function encrypts the provided plaintext data using AES-256 in CBC mode with a 32-byte key.
@@ -1226,8 +1282,9 @@ impl CryptoUtils {
     ///
     /// This function decrypts the provided encrypted data using AES-256 in CBC mode with a 32-byte key.
     /// The first 16 bytes of the input data are treated as the Initialization Vector (IV), and the remaining
-    /// bytes are treated as the ciphertext. After decryption, the padding is removed from the data to obtain the
-    /// original plaintext.
+    /// bytes are treated as the ciphertext. This function does not remove the padding. The decrypted data still
+    /// ends with the PKCS#7 padding, and the caller must remove it. For AES-CBC data, use
+    /// `CryptoUtils::unpad_binary`.
     ///
     /// # Parameters
     ///
@@ -1238,7 +1295,7 @@ impl CryptoUtils {
     /// # Returns
     ///
     /// This function returns a `Result`:
-    /// - `Ok(Vec<u8>)`: A vector containing the decrypted and unpadded plaintext data.
+    /// - `Ok(Vec<u8>)`: A vector containing the decrypted plaintext data, with the padding still on.
     /// - `Err(KSMRError)`: An error if the key size is invalid, the data is too short to contain an IV, or the
     ///   data length is not a multiple of 16 bytes (indicating possible encoding issues).
     ///
@@ -1247,7 +1304,6 @@ impl CryptoUtils {
     /// - Returns `KSMRError::CryptoError("Invalid key size")` if the provided `key` is not 32 bytes long.
     /// - Returns `KSMRError::CryptoError("Data too short to contain IV")` if the provided `data` is less than 16 bytes long.
     /// - Returns `KSMRError::CryptoError("Data is probably not encoded")` if the data length is not a multiple of 16 bytes.
-    /// - Returns `KSMRError::CryptoError("Unpadding failed: <error message>")` if the unpadding process fails.
     ///
     /// # Example
     ///
@@ -1264,7 +1320,7 @@ impl CryptoUtils {
     /// ```
     ///
     /// In this example, `decrypt_aes_cbc` attempts to decrypt the `encrypted_data` using the provided AES-256 key.
-    /// The decrypted data is returned after removing the padding.
+    /// The decrypted data is returned with its padding still on. Callers remove it with `CryptoUtils::unpad_binary`.
     ///
     /// # Panics
     ///
@@ -1275,7 +1331,7 @@ impl CryptoUtils {
     /// - AES-256 in CBC mode requires the key to be exactly 32 bytes. The IV must be 16 bytes in length.
     /// - The first 16 bytes of the input data are interpreted as the IV, while the rest is treated as the ciphertext.
     /// - CBC mode requires the ciphertext length to be a multiple of the AES block size (16 bytes).
-    /// - The padding is removed from the decrypted data using a custom unpadding function (`unpad_data`), which will return an error if the padding is incorrect.
+    /// - This function does not remove the PKCS#7 padding. The caller must remove it with `CryptoUtils::unpad_binary`, which returns an error if the padding is incorrect.
     pub fn decrypt_aes_cbc(data: &[u8], key: &[u8]) -> Result<Vec<u8>, KSMRError> {
         // Validate key size (32 bytes for AES-256)
         if key.len() != 32 {
