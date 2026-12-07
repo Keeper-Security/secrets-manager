@@ -978,7 +978,8 @@ impl SecretsManager {
         // Keep proxy_url out of the message. It can hold the proxy password.
         let url = reqwest::Url::parse(proxy_url).map_err(|e| {
             KSMRError::ConfigurationError(format!(
-                "Invalid proxy_url, expected the form http://user:pass@host:port: {}",
+                "Invalid proxy_url: {}. Use an HTTP or HTTPS proxy URL. \
+                 Credentials are optional. Example: http://user:pass@host:port",
                 e
             ))
         })?;
@@ -4298,6 +4299,10 @@ mod proxy_error_tests {
                 Err(err) => err.to_string(),
             };
             assert!(msg.contains("proxy_url"), "message: {msg}");
+            assert!(
+                msg.contains("Example: http://user:pass@host:port"),
+                "message: {msg}"
+            );
             assert!(!msg.contains("Zq9xK"), "message leaks the password: {msg}");
             assert!(!msg.contains("usr"), "message leaks the user name: {msg}");
         }
