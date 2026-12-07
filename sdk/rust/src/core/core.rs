@@ -59,6 +59,12 @@ struct FetchedFolder {
     data: Option<FolderData>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CachePolicy {
+    AllowFallback,
+    RequireLive,
+}
+
 /// Custom post function type for HTTP request injection (used for testing and mocking).
 ///
 /// Changed in v17.2.0 from `fn(...)` to `Arc<dyn Fn(...) + Send + Sync>` to allow
@@ -1275,6 +1281,7 @@ impl SecretsManager {
         transmission_key: &mut TransmissionKey,
         encrypted_payload: EncryptedPayload,
         verify: bool,
+        cache_policy: CachePolicy,
     ) -> Result<KsmHttpResponse, KSMRError> {
         let keeper_response = self
             .clone()
@@ -1285,7 +1292,7 @@ impl SecretsManager {
                 verify,
             )
             .map_err(|e| KSMRError::SecretManagerCreationError(e.to_string()));
-        if !url.contains("get_secret") {
+        if cache_policy == CachePolicy::RequireLive || !url.contains("get_secret") {
             return keeper_response;
         }
         if self.cache.is_none() {
@@ -1344,6 +1351,15 @@ impl SecretsManager {
     }
 
     fn post_query(&mut self, path: String, payload: &dyn Payload) -> Result<Vec<u8>, KSMRError> {
+        self.post_query_with_cache_policy(&path, payload, CachePolicy::AllowFallback)
+    }
+
+    fn post_query_with_cache_policy(
+        &mut self,
+        path: &str,
+        payload: &dyn Payload,
+        cache_policy: CachePolicy,
+    ) -> Result<Vec<u8>, KSMRError> {
         let keeper_server = get_servers(self.hostname.clone(), self.config.clone())
             .map_err(|e| KSMRError::StorageError(e.to_string()))?;
 
@@ -1396,10 +1412,19 @@ impl SecretsManager {
                     &mut transmission_key,
                     encrypted_payload_and_signature.clone(),
                     true,
+                    cache_policy,
                 )?
             };
 
             if keeper_response.status_code == 200 {
+                if cache_policy == CachePolicy::RequireLive
+                    && keeper_response.http_response.as_deref()
+                        == Some(KsmHttpResponse::CACHED_RESPONSE_MARKER)
+                {
+                    return Err(KSMRError::HTTPError(format!(
+                        "A live response is required for {path}"
+                    )));
+                }
                 info!("Successfully Made API call to {}", path);
                 // let keeper_result;
                 let keeper_result = if keeper_response.data.is_empty() {
@@ -1652,11 +1677,13 @@ impl SecretsManager {
     fn fetch_and_decrypt_folders(
         &mut self,
         data_for: Option<&str>,
+        cache_policy: CachePolicy,
     ) -> Result<Vec<FetchedFolder>, KSMRError> {
         let payload = self
             .clone()
             .prepare_get_payload(self.config.clone(), None)?;
-        let decrypted_response_bytes = self.post_query("get_folders".to_string(), &payload)?;
+        let decrypted_response_bytes =
+            self.post_query_with_cache_policy("get_folders", &payload, cache_policy)?;
         let decrypted_response_string = bytes_to_string(&decrypted_response_bytes)?;
 
         let decrypted_response_dict =
@@ -1797,7 +1824,7 @@ impl SecretsManager {
     /// * `HTTPError` - If the API request fails
     /// * `CryptoError` - If folder decryption fails
     pub fn get_folders(&mut self) -> Result<Vec<KeeperFolder>, KSMRError> {
-        let folders = self.fetch_and_decrypt_folders(None)?;
+        let folders = self.fetch_and_decrypt_folders(None, CachePolicy::AllowFallback)?;
         Ok(folders.into_iter().map(|entry| entry.folder).collect())
     }
 
@@ -2292,6 +2319,7 @@ impl SecretsManager {
     /// Updates a folder's name in the Keeper vault.
     ///
     /// Reads current folder data before it sends the update. The update keeps the other fields.
+    /// Both requests require a live response.
     ///
     /// # Arguments
     ///
@@ -2305,7 +2333,7 @@ impl SecretsManager {
     ///
     /// # Errors
     ///
-    /// * `HTTPError` - If the API request fails
+    /// * `HTTPError` - If the API request fails or returns a cached response
     /// * `CryptoError` - If encryption fails
     /// * `RecordDataError` - If the folder key or data is not available
     pub fn update_folder(
@@ -2330,7 +2358,7 @@ impl SecretsManager {
         }
 
         let FetchedFolder { folder, data } = self
-            .fetch_and_decrypt_folders(Some(folder_uid))?
+            .fetch_and_decrypt_folders(Some(folder_uid), CachePolicy::RequireLive)?
             .into_iter()
             .find(|entry| entry.folder.folder_uid == folder_uid)
             .filter(|entry| !entry.folder.folder_key.is_empty())
@@ -2350,7 +2378,11 @@ impl SecretsManager {
             folder_data,
         )?;
 
-        let _resp = self.post_query("update_folder".to_string(), &update_payload)?;
+        self.post_query_with_cache_policy(
+            "update_folder",
+            &update_payload,
+            CachePolicy::RequireLive,
+        )?;
         Ok("updated folder".to_string())
     }
 

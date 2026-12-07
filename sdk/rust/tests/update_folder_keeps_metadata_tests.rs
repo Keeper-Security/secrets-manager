@@ -68,8 +68,12 @@ struct MockVault {
 }
 
 /// Serves `folders` for `get_folders` and records the decrypted body of every
-/// `update_folder` request.
-fn mock_vault(app_key: &[u8], folders: Vec<Value>) -> MockVault {
+/// `update_folder` request. A cached reply contains the folder list.
+fn mock_vault(
+    app_key: &[u8],
+    folders: Vec<Value>,
+    cached_endpoint: Option<&'static str>,
+) -> MockVault {
     let update_requests = Arc::new(Mutex::new(Vec::new()));
     let get_folders_calls = Arc::new(AtomicUsize::new(0));
     let sink = update_requests.clone();
@@ -78,19 +82,22 @@ fn mock_vault(app_key: &[u8], folders: Vec<Value>) -> MockVault {
     let mut client_options = ClientOptions::new_client_options(test_storage(app_key));
     client_options.set_custom_post_function(
         move |url: String, transmission_key: TransmissionKey, payload: EncryptedPayload| {
-            let body = if url.ends_with("/get_folders") {
+            let is_folder_read = url.ends_with("/get_folders");
+            let cached = cached_endpoint.is_some_and(|endpoint| url.ends_with(endpoint));
+            if is_folder_read {
                 calls.fetch_add(1, Ordering::SeqCst);
+            }
+            if url.ends_with("/update_folder") {
+                let plain =
+                    CryptoUtils::decrypt_aes(&payload.encrypted_payload, &transmission_key.key)?;
+                sink.lock()
+                    .unwrap()
+                    .push(serde_json::from_slice(&plain).unwrap());
+            }
+
+            let body = if is_folder_read || cached {
                 json!({"folders": folders, "records": [], "expiresOn": 0, "warnings": []})
             } else {
-                if url.ends_with("/update_folder") {
-                    let plain = CryptoUtils::decrypt_aes(
-                        &payload.encrypted_payload,
-                        &transmission_key.key,
-                    )?;
-                    sink.lock()
-                        .unwrap()
-                        .push(serde_json::from_slice(&plain).unwrap());
-                }
                 json!({"status": "success"})
             };
             Ok(KsmHttpResponse {
@@ -100,7 +107,7 @@ fn mock_vault(app_key: &[u8], folders: Vec<Value>) -> MockVault {
                     &transmission_key.key,
                     None,
                 )?,
-                http_response: None,
+                http_response: cached.then(|| "Cached response (re-encrypted)".to_string()),
             })
         },
     );
@@ -156,6 +163,14 @@ fn sub_entry(
 }
 
 fn subfolder_vault(data: &[u8], gcm: bool) -> (MockVault, Vec<u8>) {
+    subfolder_vault_with_cache(data, gcm, None)
+}
+
+fn subfolder_vault_with_cache(
+    data: &[u8],
+    gcm: bool,
+    cached_endpoint: Option<&'static str>,
+) -> (MockVault, Vec<u8>) {
     let [app_key, root_key, sub_key] =
         std::array::from_fn(|_| CryptoUtils::generate_encryption_key_bytes());
     let vault = mock_vault(
@@ -164,6 +179,7 @@ fn subfolder_vault(data: &[u8], gcm: bool) -> (MockVault, Vec<u8>) {
             root_entry(&app_key, &root_key),
             sub_entry(SUB_UID, ROOT_UID, &root_key, &sub_key, gcm, data),
         ],
+        cached_endpoint,
     );
     (vault, sub_key)
 }
@@ -285,6 +301,52 @@ fn test_update_folder_uses_refreshed_key_and_cipher() {
     assert_renamed(&vault, SUB_UID, &sub_key, true);
 }
 
+fn assert_live_response_required(result: Result<String, KSMRError>, endpoint: &str) {
+    let expected = format!("A live response is required for {endpoint}");
+    assert!(
+        matches!(&result, Err(KSMRError::HTTPError(message)) if message == &expected),
+        "expected a live response error for {endpoint}, got {result:?}"
+    );
+}
+
+#[test]
+fn test_update_folder_rejects_cached_read() {
+    let original = folder_data("Old Name").to_string();
+    let (mut vault, _) =
+        subfolder_vault_with_cache(original.as_bytes(), true, Some("/get_folders"));
+
+    let folders = vault
+        .sm
+        .get_folders()
+        .expect("get_folders can use the cache");
+    assert!(folders
+        .iter()
+        .any(|folder| folder.folder_uid == SUB_UID && folder.name == "Old Name"));
+
+    let result = vault
+        .sm
+        .update_folder(SUB_UID, "New Name".to_string(), folders);
+
+    assert_live_response_required(result, "get_folders");
+    assert_eq!(vault.get_folders_calls.load(Ordering::SeqCst), 2);
+    assert!(vault.update_requests.lock().unwrap().is_empty());
+}
+
+#[test]
+fn test_update_folder_rejects_cached_write_response() {
+    let original = folder_data("Old Name").to_string();
+    let (mut vault, sub_key) =
+        subfolder_vault_with_cache(original.as_bytes(), true, Some("/update_folder"));
+
+    let result = vault
+        .sm
+        .update_folder(SUB_UID, "New Name".to_string(), Vec::new());
+
+    assert_live_response_required(result, "update_folder");
+    assert_eq!(vault.get_folders_calls.load(Ordering::SeqCst), 1);
+    assert_renamed(&vault, SUB_UID, &sub_key, true);
+}
+
 #[test]
 fn test_update_folder_fetches_nested_cbc_folder_when_no_list_is_supplied() {
     let [app_key, root_key, parent_key, sub_key] =
@@ -310,6 +372,7 @@ fn test_update_folder_fetches_nested_cbc_folder_when_no_list_is_supplied() {
                 folder_data("Old Name").to_string().as_bytes(),
             ),
         ],
+        None,
     );
 
     vault
@@ -331,7 +394,7 @@ fn test_rename_keeps_other_fields_in_padded_gcm_root_folder() {
     assert!(encrypted.len() < PADDED_ROOT_DATA_LEN);
     encrypted.resize(PADDED_ROOT_DATA_LEN, 0);
     root["data"] = json!(url_safe(&encrypted));
-    let mut vault = mock_vault(&app_key, vec![root]);
+    let mut vault = mock_vault(&app_key, vec![root], None);
 
     vault
         .sm

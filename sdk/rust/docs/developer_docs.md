@@ -854,7 +854,7 @@ Requires `CreateOptions` and folder name to be provided. The folder UID paramete
 
 ### Update a Folder
 
-Renames a folder and keeps its other data. The SDK reads current folder data before it sends the update.
+Renames a folder and keeps its other data. The SDK reads current folder data before it sends the update. Both requests require a live response.
 
 > `secrets_manager.update_folder(folder_uid, folder_name, folders)`
 

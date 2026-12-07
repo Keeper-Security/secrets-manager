@@ -249,7 +249,7 @@ fn run_caching_logic(
                     return Ok(KsmHttpResponse {
                         status_code: 200,
                         data: re_encrypted_data,
-                        http_response: Some("Cached response (re-encrypted)".to_string()),
+                        http_response: Some(KsmHttpResponse::CACHED_RESPONSE_MARKER.to_string()),
                     });
                 }
             }
