@@ -1048,11 +1048,15 @@ namespace SecretsManager
                 .ToArray();
         }
 
-        // The SDK deletes only a subfolder of a shared folder. It reads get_folders first and sends only the UIDs
-        // that this response lists with a parent. For any other UID it sends nothing and gives the result that
-        // the server gives for a shared folder or for an unknown folder. An NSF (Keeper Drive) folder is not in
-        // get_folders, so it gets doesnt_exist: a server delete would move the folder and its subtree to the
-        // trash for every member, and KSM has no restore. The parent comes from the raw response, so a
+        // The SDK deletes only a subfolder of a classic shared folder. A delete on an NSF (Keeper Drive) folder
+        // would move it and its subtree to the trash for every member, and KSM has no restore. get_folders
+        // cannot tell the two apart by itself (an NSF folder can be listed, and may carry a parent), so the SDK
+        // follows each requested UID up to its root and sends the UID only when that root is a confirmed classic
+        // shared folder. A root is classic when its key opens with the app key and its data is AES-CBC. Any
+        // other root gets one get_secret scoped to those roots: an entry with data is NSF, an entry without
+        // data is classic, and no entry leaves the root unconfirmed. Conflicting parents for one UID, a parent
+        // cycle or an unconfirmed root fail closed. Every UID that is not sent gets the result that the server
+        // gives for a shared folder or for an unknown folder. The parent comes from the raw response, so a
         // subfolder that the SDK cannot decrypt can still be deleted.
         public static async Task<DeleteFolderResult[]> DeleteFolder(SecretsManagerOptions options, string[] folderUids, bool forceDeletion = false)
         {
@@ -1061,14 +1065,29 @@ namespace SecretsManager
                 return await PostDeleteFolder(options, folderUids, forceDeletion, log: true);
             }
 
-            var (listing, _, _) = await FetchFoldersResponse(options);
-            var parents = new Dictionary<string, string>();
+            var (listing, appKey, _) = await FetchFoldersResponse(options);
+            var entries = new Dictionary<string, SecretsManagerResponseFolder>();
+            var conflicted = new HashSet<string>();
             foreach (var f in listing.folders ?? Array.Empty<SecretsManagerResponseFolder>())
             {
-                parents[f.folderUid] = f.parent;
+                var parent = string.IsNullOrEmpty(f.parent) ? null : f.parent;
+                if (entries.TryGetValue(f.folderUid, out var seen) && (string.IsNullOrEmpty(seen.parent) ? null : seen.parent) != parent)
+                {
+                    conflicted.Add(f.folderUid);
+                }
+                entries[f.folderUid] = f;
             }
 
-            var allowed = folderUids.Where(x => parents.TryGetValue(x, out var parent) && !string.IsNullOrEmpty(parent)).ToArray();
+            var rootOf = new Dictionary<string, string>();
+            foreach (var uid in folderUids.Distinct())
+            {
+                rootOf[uid] = FindRoot(uid, entries, conflicted);
+            }
+
+            var roots = rootOf.Values.Where(r => r != null).Distinct().ToArray();
+            var confirmed = await ConfirmClassicRoots(options, entries, appKey, roots);
+
+            var allowed = folderUids.Where(uid => rootOf[uid] != null && rootOf[uid] != uid && confirmed.Contains(rootOf[uid])).ToArray();
             if (allowed.Length == folderUids.Length)
             {
                 return await PostDeleteFolder(options, folderUids, forceDeletion, log: true);
@@ -1077,7 +1096,7 @@ namespace SecretsManager
             var local = new Dictionary<string, DeleteFolderResult>();
             foreach (var uid in folderUids.Except(allowed))
             {
-                local[uid] = parents.ContainsKey(uid)
+                local[uid] = rootOf[uid] == uid && confirmed.Contains(uid)
                     ? new DeleteFolderResult(uid, "access_denied", $"Folder [{uid}] is a shared folder and cannot be deleted")
                     : new DeleteFolderResult(uid, "doesnt_exist", $"Folder [{uid}] is either not associated with this device, has already been deleted, or doesn't exist");
             }
@@ -1096,6 +1115,80 @@ namespace SecretsManager
                 Console.Error.WriteLine($"Failed to delete folder {r.FolderUid}: {r.ResponseCode} {r.ErrorMessage}");
             }
             return results.ToArray();
+        }
+
+        // Returns the root UID of a listed folder, or null when the UID is not listed, has conflicting parent
+        // entries, or sits in a parent cycle or a chain with a missing parent.
+        private static string FindRoot(string uid, Dictionary<string, SecretsManagerResponseFolder> entries, HashSet<string> conflicted)
+        {
+            var seen = new HashSet<string>();
+            var current = uid;
+            while (true)
+            {
+                if (!entries.TryGetValue(current, out var entry) || conflicted.Contains(current) || !seen.Add(current))
+                {
+                    return null;
+                }
+                if (string.IsNullOrEmpty(entry.parent))
+                {
+                    return current;
+                }
+                current = entry.parent;
+            }
+        }
+
+        private static async Task<HashSet<string>> ConfirmClassicRoots(SecretsManagerOptions options, Dictionary<string, SecretsManagerResponseFolder> entries, byte[] appKey, string[] rootUids)
+        {
+            var classic = new HashSet<string>();
+            var unsure = new List<string>();
+            foreach (var uid in rootUids)
+            {
+                if (IsCbcReadableRoot(entries[uid], appKey))
+                {
+                    classic.Add(uid);
+                }
+                else
+                {
+                    unsure.Add(uid);
+                }
+            }
+
+            if (unsure.Count == 0)
+            {
+                return classic;
+            }
+
+            var payload = PrepareGetPayload(options.Storage, new QueryOptions(null, unsure.ToArray()));
+            var responseData = await PostQuery(options, "get_secret", payload);
+            var response = JsonUtils.ParseJson<SecretsManagerResponse>(responseData);
+            var scoped = (response?.folders ?? Array.Empty<SecretsManagerResponseFolder>()).ToLookup(f => f.folderUid);
+            foreach (var uid in unsure)
+            {
+                var found = scoped[uid].ToArray();
+                if (found.Length > 0 && found.All(f => string.IsNullOrEmpty(f.data)))
+                {
+                    classic.Add(uid);
+                }
+            }
+            return classic;
+        }
+
+        private static bool IsCbcReadableRoot(SecretsManagerResponseFolder root, byte[] appKey)
+        {
+            try
+            {
+                var folderKey = CryptoUtils.Decrypt(root.folderKey, appKey);
+                var (json, useGcm) = DecryptRootFolderData(CryptoUtils.Base64ToBytes(root.data), folderKey);
+                if (useGcm)
+                {
+                    return false;
+                }
+                return JsonUtils.ParseJson<KeeperFolderName>(json) != null;
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         private static async Task<DeleteFolderResult[]> PostDeleteFolder(SecretsManagerOptions options, string[] folderUids, bool forceDeletion, bool log)

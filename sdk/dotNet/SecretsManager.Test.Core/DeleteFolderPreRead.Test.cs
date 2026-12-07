@@ -29,9 +29,35 @@ namespace SecretsManager.Test
             public string[] SentUids;
         }
 
-        // get_folders lists a shared folder and one subfolder (with a key that does not decrypt, on purpose:
-        // the SDK reads only the parent of each entry). The NSF folder is not listed, as in a real response.
-        private static Run Delete(string[] uids)
+        private static readonly byte[] RootKey = Enumerable.Range(51, 32).Select(i => (byte)i).ToArray();
+
+        // A classic shared folder: key wrapped by the app key, data AES-CBC.
+        private static object ClassicRoot(string uid) => new
+        {
+            folderUid = uid,
+            folderKey = CryptoUtils.BytesToBase64(CryptoUtils.Encrypt(RootKey, new byte[32])),
+            data = CryptoUtils.BytesToBase64(CryptoUtils.Encrypt(CryptoUtils.StringToBytes("{\"name\":\"Root\"}"), RootKey, true)),
+        };
+
+        // An NSF-shaped root: AES-GCM data, zero-padded to 255 bytes.
+        private static object GcmRoot(string uid)
+        {
+            var gcm = CryptoUtils.Encrypt(CryptoUtils.StringToBytes("{\"name\":\"Root\"}"), RootKey);
+            var padded = new byte[255];
+            Array.Copy(gcm, padded, gcm.Length);
+            return new
+            {
+                folderUid = uid,
+                folderKey = CryptoUtils.BytesToBase64(CryptoUtils.Encrypt(RootKey, new byte[32])),
+                data = CryptoUtils.BytesToBase64(padded),
+            };
+        }
+
+        // The subfolder has a key that does not decrypt, on purpose: the SDK reads only its parent.
+        private static object Sub(string uid, string parent) => new { folderUid = uid, folderKey = "AAAA", data = "AAAA", parent };
+
+        // By default get_folders lists a classic shared folder and one subfolder. The NSF folder is not listed.
+        private static Run Delete(string[] uids, object[] listing = null, object getSecretBody = null)
         {
             SecretsManagerClient.TransmissionKeyStub = null;
             var storage = new InMemoryStorage();
@@ -48,12 +74,12 @@ namespace SecretsManager.Test
                 {
                     body = new
                     {
-                        folders = new object[]
-                        {
-                            new { folderUid = SharedUid, folderKey = "AAAA", data = "AAAA" },
-                            new { folderUid = SubUid, folderKey = "AAAA", data = "AAAA", parent = SharedUid },
-                        }
+                        folders = listing ?? new object[] { ClassicRoot(SharedUid), Sub(SubUid, SharedUid) }
                     };
+                }
+                else if (path == "get_secret")
+                {
+                    body = getSecretBody ?? new { folders = new object[0] };
                 }
                 else
                 {
@@ -76,7 +102,7 @@ namespace SecretsManager.Test
         [Test]
         public void DeleteFolder_OnAFolderGetFoldersDoesNotList_ReturnsDoesntExistAndSendsNoDeleteRequest()
         {
-            // An NSF folder is not in get_folders. The server would move it and its subtree to the trash.
+            // An unlisted folder is refused. The server would move an NSF folder and its subtree to the trash.
             var run = Delete(new[] { NsfUid });
 
             Assert.That(run.Paths, Is.EqualTo(new[] { "get_folders" }));
@@ -109,6 +135,66 @@ namespace SecretsManager.Test
             Assert.That(run.Result.Select(r => r.ResponseCode), Is.EqualTo(new[] { "doesnt_exist", "ok", "access_denied" }));
             Assert.That(run.Stderr.Split('\n', StringSplitOptions.RemoveEmptyEntries).Length, Is.EqualTo(2));
             Assert.That(run.Stderr, Does.Not.Contain(SubUid));
+        }
+
+        private const string RootUid = "gcmRootFolderUid00000";
+        private const string NsfChildUid = "nsfChildFolderUid000";
+
+        [Test]
+        public void DeleteFolder_OnAChildWhoseListedRootIsNsf_SendsNoDeleteRequest()
+        {
+            // get_folders lists an NSF-shaped root and a child with a parent. get_secret returns the root with data.
+            var listing = new object[] { GcmRoot(RootUid), Sub(NsfChildUid, RootUid) };
+            var scoped = new { folders = new object[] { new { folderUid = RootUid, data = "AAAA", folderKey = "AAAA" } } };
+
+            var run = Delete(new[] { NsfChildUid }, listing, scoped);
+
+            Assert.That(run.Paths, Is.EqualTo(new[] { "get_folders", "get_secret" }));
+            Assert.That(run.SentUids, Is.Null);
+            Assert.That(run.Result.Single().ResponseCode, Is.EqualTo("doesnt_exist"));
+        }
+
+        [Test]
+        public void DeleteFolder_OnAChildWhoseRootCannotBeConfirmed_SendsNoDeleteRequest()
+        {
+            var listing = new object[] { GcmRoot(RootUid), Sub(NsfChildUid, RootUid) };
+
+            var run = Delete(new[] { NsfChildUid }, listing);
+
+            Assert.That(run.SentUids, Is.Null);
+            Assert.That(run.Result.Single().ResponseCode, Is.EqualTo("doesnt_exist"));
+        }
+
+        [Test]
+        public void DeleteFolder_OnAChildWhoseGcmRootIsClassicPerGetSecret_SendsTheDelete()
+        {
+            var listing = new object[] { GcmRoot(RootUid), Sub(SubUid, RootUid) };
+            var scoped = new { folders = new object[] { new { folderUid = RootUid, folderKey = "AAAA" } } };
+
+            var run = Delete(new[] { SubUid }, listing, scoped);
+
+            Assert.That(run.SentUids, Is.EqualTo(new[] { SubUid }));
+        }
+
+        [Test]
+        public void DeleteFolder_WithConflictingParentEntries_SendsNoDeleteRequest()
+        {
+            var listing = new object[] { ClassicRoot(SharedUid), Sub(SubUid, SharedUid), Sub(SubUid, NsfUid) };
+
+            var run = Delete(new[] { SubUid }, listing);
+
+            Assert.That(run.SentUids, Is.Null);
+            Assert.That(run.Result.Single().ResponseCode, Is.EqualTo("doesnt_exist"));
+        }
+
+        [Test]
+        public void DeleteFolder_WithAParentCycle_SendsNoDeleteRequest()
+        {
+            var listing = new object[] { Sub(SubUid, NsfUid), Sub(NsfUid, SubUid) };
+
+            var run = Delete(new[] { SubUid }, listing);
+
+            Assert.That(run.SentUids, Is.Null);
         }
     }
 }

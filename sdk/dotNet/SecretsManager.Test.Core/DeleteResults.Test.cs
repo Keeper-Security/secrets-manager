@@ -28,10 +28,19 @@ namespace SecretsManager.Test
         }
 
         // Runs the call with stderr captured and returns what it wrote.
+        private static readonly byte[] SharedKey = Enumerable.Range(51, 32).Select(i => (byte)i).ToArray();
+
+        // The shared folder is a classic root: key wrapped by the app key, data AES-CBC.
         private static readonly object TwoSubfolders = new
         {
-            folders = new[]
+            folders = new object[]
             {
+                new
+                {
+                    folderUid = "sharedFolderUid000000",
+                    folderKey = CryptoUtils.BytesToBase64(CryptoUtils.Encrypt(SharedKey, new byte[32])),
+                    data = CryptoUtils.BytesToBase64(CryptoUtils.Encrypt(CryptoUtils.StringToBytes("{\"name\":\"Root\"}"), SharedKey, true)),
+                },
                 new { folderUid = "fldA", parent = "sharedFolderUid000000" },
                 new { folderUid = "fldB", parent = "sharedFolderUid000000" },
             }
