@@ -17,7 +17,7 @@ use std::time::Duration;
 use crate::cache::{self, KSMCache};
 use crate::dto::dtos::{KeeperFileUpload, KeeperFolder, RecordCreate};
 use crate::dto::folder_data::FolderData;
-use crate::dto::payload::FileUploadFunctionResult;
+use crate::dto::payload::{CreateNsfRecordPayload, FileUploadFunctionResult};
 use crate::enums::{KvStoreType, StandardFieldTypeEnum};
 use crate::storage::InMemoryKeyValueStorage;
 use crate::storage::KeyValueStorage;
@@ -41,8 +41,9 @@ use crate::custom_error::KSMRError;
 use crate::dto::{
     validate_payload, AppData, CompleteTransactionPayload, CreateFolderPayload, CreateOptions,
     CreatePayload, DeleteFolderPayload, DeletePayload, EncryptedPayload, FileUploadPayload, Folder,
-    GetPayload, KsmHttpResponse, Payload, QueryOptions, Record, SecretsManagerResponse,
-    TransmissionKey, UpdateFolderPayload, UpdatePayload, UpdateTransactionType,
+    FolderListing, FolderOptions, GetPayload, KsmHttpResponse, NsfFolder, Payload, QueryOptions,
+    Record, SecretsManagerResponse, TransmissionKey, UpdateFolderPayload, UpdatePayload,
+    UpdateTransactionType,
 };
 use crate::helpers::get_servers;
 use crate::keeper_globals::{
@@ -370,6 +371,8 @@ pub struct SecretsManager {
     pub cache: KSMCache,
     pub proxy_url: Option<String>,
     custom_post_function: Option<CustomPostFunction>,
+    #[cfg(test)]
+    default_post_for_test: Option<CustomPostFunction>,
     /// Optional sleep override for throttle backoff (defaults to `std::thread::sleep`); tests
     /// inject a no-op/recording sleeper via [`SecretsManager::set_custom_sleep_function`].
     custom_sleep_function: Option<CustomSleepFunction>,
@@ -391,6 +394,8 @@ impl Clone for SecretsManager {
             cache: self.cache.clone(),
             proxy_url: self.proxy_url.clone(),
             custom_post_function: self.custom_post_function.clone(),
+            #[cfg(test)]
+            default_post_for_test: self.default_post_for_test.clone(),
             custom_sleep_function: self.custom_sleep_function.clone(),
             http_client: self.http_client.clone(),
         }
@@ -461,6 +466,8 @@ impl SecretsManager {
             cache: KSMCache::None,
             proxy_url: client_options.proxy_url.clone(),
             custom_post_function: client_options.custom_post_function,
+            #[cfg(test)]
+            default_post_for_test: None,
             custom_sleep_function: None,
             http_client: None, // built after SSL/proxy config is resolved
         };
@@ -1011,6 +1018,11 @@ impl SecretsManager {
         Ok(proxy)
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_default_post_for_test(&mut self, post: CustomPostFunction) {
+        self.default_post_for_test = Some(post);
+    }
+
     /// `_verify_ssl_certificates` is accepted for API compatibility but ignored;
     /// TLS verification is controlled by `verify_ssl_certs` set in `SecretsManager::new()`.
     pub fn post_function(
@@ -1020,6 +1032,11 @@ impl SecretsManager {
         encrypted_payload_and_signature: EncryptedPayload,
         _verify_ssl_certificates: bool,
     ) -> Result<KsmHttpResponse, KSMRError> {
+        #[cfg(test)]
+        if let Some(post) = &self.default_post_for_test {
+            return post(url, transmission_key, encrypted_payload_and_signature);
+        }
+
         let authorization_signature_string = format!(
             "Signature {}",
             bytes_to_base64(encrypted_payload_and_signature.signature.as_bytes())
@@ -1492,11 +1509,13 @@ impl SecretsManager {
     fn fetch_and_decrypt_secrets(
         &mut self,
         query_options: QueryOptions,
+        cache_policy: CachePolicy,
     ) -> Result<SecretsManagerResponse, KSMRError> {
         let payload = self
             .clone()
             .prepare_get_payload(self.config.clone(), Some(query_options))?;
-        let decrypted_response_bytes = self.post_query("get_secret".to_string(), &payload)?;
+        let decrypted_response_bytes =
+            self.post_query_with_cache_policy("get_secret", &payload, cache_policy)?;
         let decrypted_response_string = bytes_to_string(&decrypted_response_bytes)?;
 
         let decrypted_response_dict =
@@ -1841,16 +1860,73 @@ impl SecretsManager {
         Ok(folders.into_iter().map(|entry| entry.folder).collect())
     }
 
+    /// Lists classic folders and, if requested, NSF (Keeper Drive) folders.
+    ///
+    /// Use `classic_folders` with the classic folder write methods.
+    /// `nsf_folders` is empty unless `include_nsf` is set. NSF folders are read-only.
+    ///
+    /// With `include_nsf`, the SDK also sends one `get_secret` request with no filter and
+    /// lists each NSF folder that is shared directly to the application and holds at least
+    /// one record. The request downloads all records that the application can access.
+    /// It fails if the number of records exceeds the server limit. If a UID is in both
+    /// responses, the result keeps only the NSF entry.
+    ///
+    /// # Errors
+    ///
+    /// * `HTTPError` - If an API request fails
+    /// * `CryptoError` - If folder decryption fails
+    pub fn get_folders_with_options(
+        &mut self,
+        options: FolderOptions,
+    ) -> Result<FolderListing, KSMRError> {
+        let mut listing = FolderListing {
+            classic_folders: self.get_folders()?,
+            ..FolderListing::default()
+        };
+        if !options.include_nsf {
+            return Ok(listing);
+        }
+
+        let response = self.get_secrets_full_response(Vec::new())?;
+        for folder in response.folders.iter().filter(|f| f.is_drive()) {
+            let nsf_folder = NsfFolder {
+                folder_key: folder.get_folder_key(),
+                folder_uid: folder.uid.clone(),
+                name: folder.name().to_string(),
+            };
+            // Keep the last entry for each UID at its original position.
+            match listing
+                .nsf_folders
+                .iter()
+                .position(|f| f.folder_uid == nsf_folder.folder_uid)
+            {
+                Some(index) => listing.nsf_folders[index] = nsf_folder,
+                None => listing.nsf_folders.push(nsf_folder),
+            }
+        }
+
+        let nsf_uids: HashSet<&str> = listing
+            .nsf_folders
+            .iter()
+            .map(|folder| folder.folder_uid.as_str())
+            .collect();
+        listing
+            .classic_folders
+            .retain(|folder| !nsf_uids.contains(folder.folder_uid.as_str()));
+        Ok(listing)
+    }
+
     fn get_secrets_full_response_with_options(
         &mut self,
         query_options: QueryOptions,
+        cache_policy: CachePolicy,
     ) -> Result<SecretsManagerResponse, KSMRError> {
-        let query_options_clone = query_options.clone();
         let mut secrets_manager_response =
-            self.fetch_and_decrypt_secrets(query_options_clone.clone())?;
+            self.fetch_and_decrypt_secrets(query_options.clone(), cache_policy)?;
 
         if secrets_manager_response.just_bound {
-            secrets_manager_response = self.fetch_and_decrypt_secrets(query_options_clone)?;
+            secrets_manager_response =
+                self.fetch_and_decrypt_secrets(query_options, cache_policy)?;
         }
 
         if let Some(warnings) = &secrets_manager_response.warnings {
@@ -1889,7 +1965,7 @@ impl SecretsManager {
         query_options: QueryOptions,
     ) -> Result<Vec<Record>, KSMRError> {
         let secrets_manager_response =
-            self.get_secrets_full_response_with_options(query_options)?;
+            self.get_secrets_full_response_with_options(query_options, CachePolicy::AllowFallback)?;
 
         let mut records = secrets_manager_response.records;
 
@@ -1917,9 +1993,7 @@ impl SecretsManager {
         uid_array: Vec<String>,
     ) -> Result<SecretsManagerResponse, KSMRError> {
         let query_options = QueryOptions::new(uid_array, Vec::new());
-        let secrets_manager_response =
-            self.get_secrets_full_response_with_options(query_options)?;
-        Ok(secrets_manager_response)
+        self.get_secrets_full_response_with_options(query_options, CachePolicy::AllowFallback)
     }
 
     /// Retrieves secrets from the Keeper vault.
@@ -2183,6 +2257,15 @@ impl SecretsManager {
 
     /// Deletes one or more folders from the Keeper vault.
     ///
+    /// The SDK deletes only a subfolder of a shared folder. It sends a `get_folders` request
+    /// first and sends only the UIDs that the response lists with a parent. It does not delete
+    /// a shared folder or an NSF (Keeper Drive) folder. For each other UID the SDK sends
+    /// nothing and returns a
+    /// local item: `access_denied` for a shared folder, `doesnt_exist` for a UID that
+    /// `get_folders` does not list. If the `get_folders` request fails, the error returns and
+    /// nothing is deleted. An empty list goes straight to the server. The extra request is
+    /// sent once per call, so pass all UIDs in one call.
+    ///
     /// # Arguments
     ///
     /// * `folder_uids` - Vector of folder UIDs to delete
@@ -2190,13 +2273,116 @@ impl SecretsManager {
     ///
     /// # Returns
     ///
-    /// * `Result<Vec<HashMap<String, Value>>, KSMRError>` - Server response for each folder deletion
+    /// * `Result<Vec<HashMap<String, Value>>, KSMRError>` - One item per folder with `folderUid`,
+    ///   `responseCode`, and `errorMessage`. A refusal is an item, not an error, so check each
+    ///   `responseCode`.
     ///
     /// # Errors
     ///
-    /// * `HTTPError` - If the API request fails
+    /// * `HTTPError` - If an API request fails
     /// * Server error if `force_delete=false` and folder is not empty
     pub fn delete_folder(
+        &mut self,
+        folder_uids: Vec<String>,
+        force_delete: bool,
+    ) -> Result<Vec<HashMap<String, Value>>, KSMRError> {
+        if folder_uids.is_empty() {
+            return self.post_delete_folder(folder_uids, force_delete);
+        }
+
+        let parents = self.get_folder_parents()?;
+        let has_parent = |uid: &String| parents.get(uid).is_some_and(|parent| !parent.is_empty());
+        let allowed: Vec<String> = folder_uids
+            .iter()
+            .filter(|uid| has_parent(uid))
+            .cloned()
+            .collect();
+        if allowed.len() == folder_uids.len() {
+            let results = self.post_delete_folder(folder_uids, force_delete)?;
+            Self::log_refused_folder_deletes(&results);
+            return Ok(results);
+        }
+
+        let mut local_items: Vec<HashMap<String, Value>> = Vec::new();
+        for uid in folder_uids.iter().filter(|uid| !has_parent(uid)) {
+            if local_items
+                .iter()
+                .any(|item| item["folderUid"] == uid.as_str())
+            {
+                continue;
+            }
+            let (code, message) = if parents.contains_key(uid) {
+                (
+                    "access_denied",
+                    format!("Folder [{}] is a shared folder and cannot be deleted", uid),
+                )
+            } else {
+                (
+                    "doesnt_exist",
+                    format!(
+                        "Folder [{}] is either not associated with this device, has already been deleted, or doesn't exist",
+                        uid
+                    ),
+                )
+            };
+            debug!("Folder {} not sent: get_folders does not list it as a subfolder of a shared folder", uid);
+            local_items.push(HashMap::from([
+                ("folderUid".to_string(), Value::String(uid.clone())),
+                ("errorMessage".to_string(), Value::String(message)),
+                ("responseCode".to_string(), Value::String(code.to_string())),
+            ]));
+        }
+
+        let server_items = if allowed.is_empty() {
+            Vec::new()
+        } else {
+            self.post_delete_folder(allowed, force_delete)?
+        };
+        let results = Self::merge_folder_results(&folder_uids, server_items, local_items);
+        Self::log_refused_folder_deletes(&results);
+        Ok(results)
+    }
+
+    /// Returns one item per UID in the order of `folder_uids`.
+    ///
+    /// A UID with a local item gets it. Any other UID gets the first server item for it. A
+    /// server item that gets no position, such as a second item for one UID, stays at the end.
+    fn merge_folder_results(
+        folder_uids: &[String],
+        server_items: Vec<HashMap<String, Value>>,
+        local_items: Vec<HashMap<String, Value>>,
+    ) -> Vec<HashMap<String, Value>> {
+        let uid_of = |item: &HashMap<String, Value>| {
+            item.get("folderUid")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        };
+        let mut server: Vec<Option<HashMap<String, Value>>> =
+            server_items.into_iter().map(Some).collect();
+        let mut seen = std::collections::HashSet::new();
+        let mut results = Vec::new();
+        for uid in folder_uids {
+            if !seen.insert(uid.as_str()) {
+                continue;
+            }
+            if let Some(item) = local_items
+                .iter()
+                .find(|item| uid_of(item).as_deref() == Some(uid.as_str()))
+            {
+                results.push(item.clone());
+            } else if let Some(slot) = server.iter_mut().find(|slot| {
+                slot.as_ref()
+                    .and_then(uid_of)
+                    .is_some_and(|server_uid| server_uid == *uid)
+            }) {
+                results.extend(slot.take());
+            }
+        }
+        results.extend(server.into_iter().flatten());
+        results
+    }
+
+    fn post_delete_folder(
         &mut self,
         folder_uids: Vec<String>,
         force_delete: bool,
@@ -2225,7 +2411,11 @@ impl SecretsManager {
                 )
             })?;
         Self::check_result_count(&sent_uids, folders.len())?;
-        for folder in &folders {
+        Ok(folders)
+    }
+
+    fn log_refused_folder_deletes(folders: &[HashMap<String, Value>]) {
+        for folder in folders {
             let response_code = folder
                 .get("responseCode")
                 .and_then(|v| v.as_str())
@@ -2245,7 +2435,44 @@ impl SecretsManager {
                 );
             }
         }
-        Ok(folders)
+    }
+
+    /// Returns `{folderUid: parent}` for each folder entry of a `get_folders` response.
+    ///
+    /// The map also holds a folder that `get_folders()` skips because it cannot decrypt it.
+    /// The server sends a parent only for a subfolder of a shared folder. A shared folder and
+    /// an NSF folder have none. If two entries for one UID have different parents, the
+    /// parent is empty.
+    fn get_folder_parents(&mut self) -> Result<HashMap<String, String>, KSMRError> {
+        let payload = self
+            .clone()
+            .prepare_get_payload(self.config.clone(), None)?;
+        let response = self.post_query("get_folders".to_string(), &payload)?;
+        let response_dict =
+            json_to_dict(utils::bytes_to_string(&response)?.as_str()).unwrap_or_default();
+
+        let mut parents: HashMap<String, String> = HashMap::new();
+        for entry in response_dict
+            .get("folders")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let Some(uid) = entry.get("folderUid").and_then(Value::as_str) else {
+                continue;
+            };
+            let parent = entry.get("parent").and_then(Value::as_str).unwrap_or("");
+            let differs = parents.get(uid).is_some_and(|known| known != parent);
+            parents.insert(
+                uid.to_string(),
+                if differs {
+                    String::new()
+                } else {
+                    parent.to_string()
+                },
+            );
+        }
+        Ok(parents)
     }
 
     fn set_app_key_if_absent(
@@ -2331,6 +2558,7 @@ impl SecretsManager {
 
     /// Updates a folder's name in the Keeper vault.
     ///
+    /// This method supports only classic folders.
     /// Reads current folder data before each update attempt. Changes only the name in that data.
     /// The read and the update require live responses.
     ///
@@ -2338,7 +2566,7 @@ impl SecretsManager {
     ///
     /// * `folder_uid` - UID of the folder to update
     /// * `folder_name` - New name for the folder
-    /// * `folders` - A list from `get_folders()` to check the target, or an empty vector
+    /// * `folders` - A classic folder list from `get_folders()`, or an empty vector
     ///
     /// # Returns
     ///
@@ -2448,11 +2676,13 @@ impl SecretsManager {
 
     /// Creates a new folder in the Keeper vault.
     ///
+    /// The parent must be a classic folder.
+    ///
     /// # Arguments
     ///
     /// * `create_options` - Options specifying parent folder and optional subfolder
     /// * `folder_name` - Name for the new folder
-    /// * `folders` - Current list of folders (typically from `get_folders()`)
+    /// * `folders` - A classic folder list from `get_folders()`, or an empty vector
     ///
     /// # Returns
     ///
@@ -3193,6 +3423,75 @@ impl SecretsManager {
         Ok(result)
     }
 
+    /// Returns the `get_secret` options for a lookup of the folders `folder_uids` before a write.
+    ///
+    /// A custom post function such as the caching one stores each `get_secret` response, so a
+    /// filtered response would replace the full one in its offline fallback. With a custom post
+    /// function the lookup stays unfiltered. The server cannot take an empty UID in the filter.
+    pub(crate) fn write_lookup_options(&self, folder_uids: &[String]) -> QueryOptions {
+        let mut folders_filter: Vec<String> = Vec::new();
+        if self.custom_post_function.is_none() {
+            for uid in folder_uids {
+                if !uid.is_empty() && !folders_filter.contains(uid) {
+                    folders_filter.push(uid.clone());
+                }
+            }
+        }
+        QueryOptions::new(Vec::new(), folders_filter)
+    }
+
+    /// Creates a record in an NSF (Keeper Drive) folder, which `get_folders` does not list.
+    ///
+    /// The folder key comes from a `get_secret` response that lists the folder with data.
+    fn create_secret_in_drive_folder(
+        &mut self,
+        folder_uid: &str,
+        record_data_json_str: String,
+    ) -> Result<String, KSMRError> {
+        let options = self.write_lookup_options(&[folder_uid.to_string()]);
+        // Keep this lookup out of the offline cache and require the current folder key.
+        let response =
+            self.get_secrets_full_response_with_options(options, CachePolicy::RequireLive)?;
+        let folder_key = response
+            .folders
+            .iter()
+            .find(|folder| folder.is_drive() && folder.uid == folder_uid)
+            .map(|folder| folder.get_folder_key())
+            .filter(|key| !key.is_empty())
+            .ok_or_else(|| {
+                KSMRError::SecretManagerCreationError(format!(
+                    "Could not find a shared folder in the ancestry of folder uid '{}'. An NSF (Keeper Drive) folder must be shared directly to the application and hold at least one record.",
+                    folder_uid
+                ))
+            })?;
+
+        let client_id = self.config.get(ConfigKeys::KeyClientId)?.ok_or_else(|| {
+            KSMRError::CustomError("Unable to create secret - client id is missing.".to_string())
+        })?;
+        // The server keeps the record key wrapped with the folder key, and it rejects record
+        // data under 412 encrypted bytes. No owner public key and no folderKey field.
+        let record_key = utils::generate_random_bytes(32);
+        let record_data = utils::pad_aes_gcm(&utils::string_to_bytes(&record_data_json_str));
+        let payload = CreateNsfRecordPayload {
+            client_version: KEEPER_SECRETS_MANAGER_SDK_CLIENT_ID.to_string(),
+            client_id,
+            record_uid: CryptoUtils::bytes_to_url_safe_str(&generate_uid_bytes()),
+            record_key: bytes_to_base64(&CryptoUtils::encrypt_aes_gcm(
+                &record_key,
+                &folder_key,
+                None,
+            )?),
+            folder_uid: folder_uid.to_string(),
+            data: bytes_to_base64(&CryptoUtils::encrypt_aes_gcm(
+                &record_data,
+                &record_key,
+                None,
+            )?),
+        };
+        self.post_query("create_secret".to_string(), &payload)?;
+        Ok(payload.record_uid)
+    }
+
     /// Creates a new secret record in the Keeper vault.
     ///
     /// # Arguments
@@ -3241,10 +3540,8 @@ impl SecretsManager {
         let shared_folder = match shared_folder {
             Some(folder) => folder,
             None => {
-                return Err(KSMRError::SecretManagerCreationError(format!(
-                    "Could not find a shared folder in the ancestry of folder uid '{}'.",
-                    parent_folder_uid.as_ref()
-                )))
+                return self
+                    .create_secret_in_drive_folder(parent_folder_uid.as_ref(), record_json_str)
             }
         };
 

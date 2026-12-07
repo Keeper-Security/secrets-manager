@@ -475,6 +475,29 @@ impl CreatePayload {
     }
 }
 
+/// Creates a record in an NSF folder. This request has no `folderKey` or `subFolderUid`.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CreateNsfRecordPayload {
+    pub(crate) client_version: String,
+    pub(crate) client_id: String,
+    pub(crate) record_uid: String,
+    pub(crate) record_key: String,
+    pub(crate) folder_uid: String,
+    pub(crate) data: String,
+}
+
+impl CreateNsfRecordPayload {
+    fn to_json(&self) -> Result<String, KSMRError> {
+        serde_json::to_string(self).map_err(|err| {
+            KSMRError::SerializationError(format!(
+                "Error serializing CreateNsfRecordPayload to JSON: {}",
+                err
+            ))
+        })
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct DeletePayload {
@@ -781,6 +804,21 @@ impl KsmHttpResponse {
     }
 }
 
+/// Options for [`SecretsManager::get_folders_with_options`](crate::core::SecretsManager::get_folders_with_options).
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct FolderOptions {
+    /// Also list NSF (Keeper Drive) folders. See `get_folders_with_options`.
+    pub include_nsf: bool,
+}
+
+impl FolderOptions {
+    pub fn include_nsf(mut self, include_nsf: bool) -> Self {
+        self.include_nsf = include_nsf;
+        self
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct QueryOptions {
     pub records_filter: Vec<String>,
@@ -864,6 +902,7 @@ impl_payload!(
     GetPayload,
     UpdatePayload,
     CreatePayload,
+    CreateNsfRecordPayload,
     FileUploadPayload,
     CompleteTransactionPayload,
     DeletePayload,
@@ -882,6 +921,7 @@ pub fn validate_payload(payload: &dyn Payload) -> Result<(), KSMRError> {
     if is_instance_of::<GetPayload>(payload)
         || is_instance_of::<UpdatePayload>(payload)
         || is_instance_of::<CreatePayload>(payload)
+        || is_instance_of::<CreateNsfRecordPayload>(payload)
         || is_instance_of::<FileUploadPayload>(payload)
         || is_instance_of::<CompleteTransactionPayload>(payload)
         || is_instance_of::<DeletePayload>(payload)
