@@ -96,7 +96,10 @@ fn root_folder(app_key: &[u8], root_key: &[u8]) -> Value {
 
 fn gcm_subfolder(root_key: &[u8], sub_key: &[u8]) -> Value {
     let wrapped = CryptoUtils::encrypt_aes_gcm(sub_key, root_key, None).unwrap();
-    let data = CryptoUtils::encrypt_aes_gcm(&name_json("Gcm Sub"), sub_key, None).unwrap();
+    let data = CryptoUtils::encrypt_aes_gcm(&name_json("Gcm Child"), sub_key, None).unwrap();
+    assert_eq!(wrapped.len(), 60);
+    // Match the encrypted CBC name length to test dispatch by key length.
+    assert_eq!(data.len(), 48);
     json!({
         "folderUid": GCM_UID,
         "parent": ROOT_UID,
@@ -108,6 +111,8 @@ fn gcm_subfolder(root_key: &[u8], sub_key: &[u8]) -> Value {
 fn cbc_subfolder(root_key: &[u8], sub_key: &[u8]) -> Value {
     let wrapped = CryptoUtils::encrypt_aes_cbc(sub_key, root_key, None).unwrap();
     let data = CryptoUtils::encrypt_aes_cbc(&name_json("Cbc Sub"), sub_key, None).unwrap();
+    assert_eq!(wrapped.len(), 64);
+    assert_eq!(data.len(), 48);
     json!({
         "folderUid": CBC_UID,
         "parent": ROOT_UID,
@@ -159,7 +164,7 @@ fn get_folders_reads_gcm_and_cbc_subfolders() {
     let by_uid = |uid: &str| folders.iter().find(|f| f.folder_uid == uid).unwrap();
 
     assert_eq!(folders.len(), 3);
-    assert_eq!(by_uid(GCM_UID).name, "Gcm Sub");
+    assert_eq!(by_uid(GCM_UID).name, "Gcm Child");
     assert!(by_uid(GCM_UID).use_gcm);
     assert_eq!(by_uid(GCM_UID).folder_key, gcm_key);
     assert_eq!(by_uid(CBC_UID).name, "Cbc Sub");
