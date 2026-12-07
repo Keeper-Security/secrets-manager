@@ -490,11 +490,30 @@ let folders = secrets_manager.get_folders()?;
 
 for folder in folders {
     println!("Folder: {} (UID: {})", folder.name, folder.folder_uid);
-    if let Some(parent_uid) = &folder.parent_uid {
-        println!("  Parent: {}", parent_uid);
+    if !folder.parent_uid.is_empty() {
+        println!("  Parent: {}", folder.parent_uid);
     }
 }
 ```
+
+### List NSF (Keeper Drive) Folders
+
+`get_folders()` returns classic folders only. To list NSF folders as well, use `get_folders_with_options`. The call sends one unfiltered `get_secret` request, so the server record limit applies.
+
+```rust
+use keeper_secrets_manager_core::dto::FolderOptions;
+
+let listing = secrets_manager.get_folders_with_options(FolderOptions::default().include_nsf(true))?;
+
+for folder in &listing.classic_folders {
+    println!("Classic folder: {} ({})", folder.name, folder.folder_uid);
+}
+for folder in &listing.nsf_folders {
+    println!("NSF folder: {} ({})", folder.name, folder.folder_uid);
+}
+```
+
+NSF folders are read-only. Pass `listing.classic_folders` to the folder write methods. `delete_folder` returns `access_denied` for a classic shared root and `doesnt_exist` for a UID that it cannot see, including an NSF folder. Use `Folder::is_drive()` and `SecretsManagerResponse::is_drive_record(uid)` to identify NSF folders and records in a secrets response. `create_secret` can create a record in an NSF folder that is shared directly to the application and contains at least one record.
 
 ### Create Folder
 

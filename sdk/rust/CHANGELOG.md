@@ -17,7 +17,7 @@ All notable changes to this project will be documented in this file.
 - **KSM-1063**: `get_folders` now reads a subfolder whose key is wrapped with AES-GCM (60 bytes) as well as one wrapped with AES-CBC (64 bytes). `update_folder` writes the new name in the cipher that the folder already uses.
   - **Note**: this is a breaking change. `KeeperFolder::new` takes a third argument, `use_gcm: bool`, and `KeeperFolder` has a new public field `use_gcm`. Pass `false` to keep the previous behavior (AES-CBC folder data). Code that builds `KeeperFolder` with a struct literal must set `use_gcm`.
 - **KSM-1893**: `update_folder` keeps other folder data, such as the folder color, when it changes the name. It reads current folder data before it sends the update. If it cannot read the data, it returns an error without sending an update.
-- The disaster recovery cache stores responses only for `get_secret` requests.
+- The disaster recovery cache stores responses only for `get_secret` requests. A `get_folders` call no longer falls back to the cache when the network is down, and a cached response is no longer written for other endpoints.
 - **KSM-1849**: `create_folder` in a classic shared folder writes AES-CBC for the folder key and the folder name, the same format as 17.4.0. Commander and earlier SDK versions can read a folder that this release creates.
 - **KSM-1687**: `get_folders` now reads the name of a top-level folder that is encrypted with AES-GCM, and sets `use_gcm` to true on it. Before, the name came back empty. The server zero-pads the encrypted name, so the SDK finds the length at which the value authenticates. A top-level folder with an AES-CBC name reads as before. A top-level folder whose name cannot be read as either is returned with an empty name, so its subfolders are returned too.
 - **KSM-1074**: `PamSettingsConnection` now has a `db_connection_method` field. Before, `pamSettings.connection` on a `pamDatabase` record lost `dbConnectionMethod` when read through this type, with no error. `PamSettingsConnection::new` keeps its signature. Code that builds the struct with a struct literal must set the new field.
@@ -38,6 +38,9 @@ All notable changes to this project will be documented in this file.
 - **KSM-1055**: `get_folders_with_options(FolderOptions::default().include_nsf(true))` returns separate lists of classic and NSF (Keeper Drive) folders. It sends one unfiltered `get_secret` request, which is subject to the server record limit. `get_folders()` is unchanged.
 - **KSM-1055**: Use `Folder::is_drive()` and `SecretsManagerResponse::is_drive_record()` to identify NSF folders and records in a secrets response.
 - **KSM-1055**: `create_secret` can create a record in an NSF folder that is shared directly to the application and contains at least one record. The live folder lookup does not replace the built-in offline cache.
+  - When the parent folder UID is not in the `get_folders` result, `create_secret` now sends a live `get_secret` request to look for an NSF folder before it returns an error.
+- `SecretBytes` is a new public type that holds key bytes. It dereferences to `&[u8]`, and its `Debug` output hides the bytes.
+- `CryptoUtils::decrypt_aes_gcm_padded` decrypts AES-GCM data that the server zero-pads, and `utils::pad_aes_gcm` pads record data to the size that the server requires for NSF records.
 
 ### Changed
 
