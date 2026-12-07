@@ -2453,12 +2453,16 @@ mod debug_redaction_tests {
     }
 
     #[test]
-    fn keeper_file_debug_prints_uid_only() {
+    fn keeper_file_debug_prints_uid_and_type_only() {
         let file = sample_file();
-        for out in [format!("{file:?}"), format!("{file:#?}")] {
-            assert!(out.contains("FILE_UID"));
-            assert_no_secret_text(&out);
-        }
+        assert_eq!(
+            format!("{file:?}"),
+            r#"KeeperFile { uid: "FILE_UID", file_type: "text/plain", .. }"#
+        );
+        assert_eq!(
+            format!("{file:#?}"),
+            "KeeperFile {\n    uid: \"FILE_UID\",\n    file_type: \"text/plain\",\n    ..\n}"
+        );
     }
 
     #[test]
