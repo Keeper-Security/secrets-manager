@@ -105,6 +105,7 @@ jobs:
           cargo test --all-features --test bind_lifecycle_tests
           cargo test --all-features --test il5_tests
           cargo test --all-features --test throttle_tests
+          cargo test --all-features --test pam_settings_tests
           cargo test --all-features --test root_folder_gcm_tests
 
       - name: Run caching tests (serial execution required)
