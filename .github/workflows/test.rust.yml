@@ -68,6 +68,7 @@ jobs:
           cargo test --all-features --test folder_skip_tests
           cargo test --all-features --test get_secrets_tests
           cargo test --all-features --test integration_tests
+          cargo test --all-features --test json_to_dict_log_tests
           cargo test --all-features --test notation_tests
           cargo test --all-features --test payload_test
           cargo test --all-features --test proxy_test
