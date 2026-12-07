@@ -1999,18 +1999,18 @@ impl Folder {
         let mut records = vec![];
         for record_map in &self.folder_records {
             let record_result =
-                Record::new_from_json(record_map.clone(), &self.key, Some(self.uid.to_string()));
-
-            // if record_result.is_err() {
-            //     log::error!("Error parsing folder record: {:?}", record_map);
-            // } else {
-            //     records.push(record_result.unwrap());
-            // }
+                Record::new_from_json(record_map.clone(), &self.key, Some(self.uid.clone()));
 
             if let Ok(record) = record_result {
                 records.push(record);
             } else {
-                log::error!("Error parsing folder record: {:?}", record_map);
+                let record_uid = record_map
+                    .get("recordUid")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|uid| !uid.is_empty())
+                    .unwrap_or("unknown");
+                log::error!("Cannot read folder record. Record UID: {}", record_uid);
             }
         }
         Ok(records)
