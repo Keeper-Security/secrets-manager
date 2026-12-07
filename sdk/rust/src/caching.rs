@@ -12,9 +12,8 @@
 
 //! Caching post function for disaster recovery
 //!
-//! This module provides a drop-in replacement for the default HTTP post function
-//! that automatically caches successful API responses. On network failure, it falls
-//! back to cached data to enable offline operation.
+//! This module caches successful `get_secret` responses for offline access.
+//! Other requests do not read or write the cache.
 //!
 //! # Usage
 //!
@@ -125,6 +124,8 @@ pub fn cache_exists() -> bool {
 
 /// Build a caching post function that captures a pre-built HTTP client.
 ///
+/// The cache applies only to `get_secret` requests.
+///
 /// Returns a closure suitable for use with `ClientOptions::set_custom_post_function`.
 /// The returned closure reuses the provided `reqwest::blocking::Client` on every call,
 /// so it is safe to invoke from inside `tokio::task::spawn_blocking`. Construct the
@@ -157,7 +158,7 @@ pub fn make_caching_post_function(
     }
 }
 
-/// Caching post function for disaster recovery.
+/// Caching post function for `get_secret` requests.
 ///
 /// **Warning**: This bare function builds a new `reqwest::blocking::Client` on every
 /// call. Calling it from inside `tokio::task::spawn_blocking` will panic with
@@ -195,8 +196,20 @@ fn run_caching_logic(
     encrypted_payload: EncryptedPayload,
     client: &Client,
 ) -> Result<KsmHttpResponse, KSMRError> {
-    // Try network request first
-    match make_http_request(client, url, transmission_key.clone(), encrypted_payload) {
+    let response = make_http_request(client, &url, &transmission_key, encrypted_payload);
+    apply_secrets_cache(&url, &transmission_key, response)
+}
+
+fn apply_secrets_cache(
+    url: &str,
+    transmission_key: &TransmissionKey,
+    response: Result<KsmHttpResponse, KSMRError>,
+) -> Result<KsmHttpResponse, KSMRError> {
+    if !reqwest::Url::parse(url).is_ok_and(|url| url.path() == "/api/rest/sm/v1/get_secret") {
+        return response;
+    }
+
+    match response {
         Ok(response) if response.status_code == 200 => {
             // On success, save to cache (transmission key + encrypted response body)
             let mut cache_data = transmission_key.key.to_vec();
@@ -262,8 +275,8 @@ fn run_caching_logic(
 
 fn make_http_request(
     client: &Client,
-    url: String,
-    transmission_key: TransmissionKey,
+    url: &str,
+    transmission_key: &TransmissionKey,
     encrypted_payload: EncryptedPayload,
 ) -> Result<KsmHttpResponse, KSMRError> {
     // Build headers
@@ -294,7 +307,7 @@ fn make_http_request(
 
     // Make POST request
     let response = client
-        .post(&url)
+        .post(url)
         .headers(headers)
         .body(encrypted_payload.encrypted_payload.clone())
         .send()
@@ -316,6 +329,41 @@ fn make_http_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config_keys::ConfigKeys;
+    use crate::core::{ClientOptions, SecretsManager};
+    use crate::storage::{InMemoryKeyValueStorage, KeyValueStorage};
+    use crate::utils::bytes_to_base64;
+    use serde_json::json;
+    use serial_test::serial;
+    use std::collections::VecDeque;
+    use std::ffi::OsString;
+    use std::sync::Mutex;
+
+    struct TestCacheDir {
+        _dir: tempfile::TempDir,
+        previous: Option<OsString>,
+    }
+
+    impl TestCacheDir {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let previous = env::var_os("KSM_CACHE_DIR");
+            env::set_var("KSM_CACHE_DIR", dir.path());
+            Self {
+                _dir: dir,
+                previous,
+            }
+        }
+    }
+
+    impl Drop for TestCacheDir {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(previous) => env::set_var("KSM_CACHE_DIR", previous),
+                None => env::remove_var("KSM_CACHE_DIR"),
+            }
+        }
+    }
 
     #[test]
     fn test_cache_file_path() {
@@ -324,9 +372,9 @@ mod tests {
     }
 
     #[test]
+    #[serial]
     fn test_cache_operations() {
-        // Clear any existing cache
-        let _ = clear_cache();
+        let _cache_dir = TestCacheDir::new();
 
         // Initially no cache
         assert!(!cache_exists());
@@ -347,5 +395,97 @@ mod tests {
         // Clear cache
         clear_cache().ok();
         assert!(!cache_exists());
+    }
+
+    #[test]
+    #[serial]
+    fn test_folder_rename_keeps_offline_records() {
+        const FOLDER_UID: &str = "test-folder";
+        const RECORD_UID: &str = "test-record";
+        const OFFLINE: &str = "Mock network unavailable";
+
+        let _cache_dir = TestCacheDir::new();
+        let app_key = [17; 32];
+        let folder_key = [19; 32];
+        let mut storage = InMemoryKeyValueStorage::new_config_storage(None).unwrap();
+        for (key, value) in [
+            (ConfigKeys::KeyHostname, "vault.invalid".to_string()),
+            (ConfigKeys::KeyClientId, "test-client".to_string()),
+            (ConfigKeys::KeyAppKey, bytes_to_base64(&app_key)),
+            (
+                ConfigKeys::KeyPrivateKey,
+                bytes_to_base64(&CryptoUtils::generate_private_key_der().unwrap()),
+            ),
+        ] {
+            storage.set(key, value).unwrap();
+        }
+
+        let folders = json!({"folders": [{
+            "folderUid": FOLDER_UID,
+            "folderKey": bytes_to_base64(
+                &CryptoUtils::encrypt_aes_gcm(&folder_key, &app_key, None).unwrap(),
+            ),
+            "data": CryptoUtils::bytes_to_url_safe_str(
+                &CryptoUtils::encrypt_aes_cbc(br#"{"name":"Old"}"#, &folder_key, None).unwrap(),
+            ),
+        }]});
+        let records = json!({"folders": [], "records": [{
+            "recordUid": RECORD_UID,
+            "data": bytes_to_base64(&CryptoUtils::encrypt_aes_gcm(
+                br#"{"title":"Test","type":"login","fields":[]}"#,
+                &app_key,
+                None,
+            ).unwrap()),
+        }]});
+        let offline = || Err(KSMRError::HTTPError(OFFLINE.to_string()));
+        let replies = Mutex::new(VecDeque::from([
+            ("get_folders", Ok(Some(folders.clone()))),
+            ("get_secret", Ok(Some(records))),
+            ("get_folders", Ok(Some(folders.clone()))),
+            ("update_folder", offline()),
+            ("get_folders", Ok(Some(folders))),
+            ("update_folder", Ok(None)),
+            ("get_folders", offline()),
+            ("get_secret", offline()),
+        ]));
+
+        let mut options = ClientOptions::new_client_options(storage);
+        options.set_custom_post_function(move |url, key, _| {
+            let (endpoint, reply) = replies.lock().unwrap().pop_front().unwrap();
+            assert_eq!(url.rsplit('/').next(), Some(endpoint));
+            let response = reply.and_then(|body| {
+                let data = match body {
+                    Some(body) => {
+                        CryptoUtils::encrypt_aes_gcm(body.to_string().as_bytes(), &key.key, None)?
+                    }
+                    None => Vec::new(),
+                };
+                Ok(KsmHttpResponse {
+                    status_code: 200,
+                    data,
+                    http_response: None,
+                })
+            });
+            apply_secrets_cache(&url, &key, response)
+        });
+        let mut client = SecretsManager::new(options).unwrap();
+
+        let folders = client.get_folders().unwrap();
+        assert_eq!(folders[0].name, "Old");
+        assert_eq!(client.get_secrets(vec![]).unwrap()[0].uid, RECORD_UID);
+        let initial_cache = get_cached_data().unwrap();
+
+        let failed_write = client.update_folder(FOLDER_UID, "New".to_string(), folders.clone());
+        assert_eq!(get_cached_data().unwrap(), initial_cache);
+        assert!(matches!(failed_write, Err(KSMRError::HTTPError(msg)) if msg == OFFLINE));
+
+        client
+            .update_folder(FOLDER_UID, "New".to_string(), folders.clone())
+            .unwrap();
+        assert_eq!(get_cached_data().unwrap(), initial_cache);
+
+        let failed_read = client.update_folder(FOLDER_UID, "New".to_string(), folders);
+        assert!(matches!(failed_read, Err(KSMRError::HTTPError(msg)) if msg == OFFLINE));
+        assert_eq!(client.get_secrets(vec![]).unwrap()[0].uid, RECORD_UID);
     }
 }
