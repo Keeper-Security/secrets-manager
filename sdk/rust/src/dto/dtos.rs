@@ -51,8 +51,6 @@ pub struct Record {
     pub folder_key_bytes: Option<SecretBytes>,
     pub inner_folder_uid: Option<String>,
     pub links: Vec<HashMap<String, Value>>, // GraphSync linked records (v16.7.0+)
-    /// True when an NSF folder entry in the server response holds this record.
-    pub is_drive: bool,
 }
 
 // Hand-written allowlists: a field added later stays out of the output until
@@ -228,7 +226,6 @@ impl Record {
             record_key_bytes: record_key_bytes.into(),
             folder_key_bytes: None,
             links,
-            is_drive: false,
         })
     }
 
@@ -1858,9 +1855,8 @@ pub struct KeeperFolder {
     pub folder_uid: String,
     pub parent_uid: String,
     pub name: String,
+    #[serde(default)]
     pub use_gcm: bool,
-    /// True for an NSF folder that `get_folders_with_options` adds with `include_nsf`.
-    pub is_drive: bool,
 }
 
 impl KeeperFolder {
@@ -1883,7 +1879,6 @@ impl KeeperFolder {
             parent_uid: String::new(),
             name: String::new(),
             use_gcm,
-            is_drive: false,
         };
         let mut folder_data = None;
 
@@ -1988,12 +1983,44 @@ impl KeeperFolder {
     }
 }
 
+/// Lists classic folders and NSF folders separately.
+#[derive(Clone, Default)]
+#[non_exhaustive]
+pub struct FolderListing {
+    pub classic_folders: Vec<KeeperFolder>,
+    pub nsf_folders: Vec<NsfFolder>,
+}
+
+impl fmt::Debug for FolderListing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FolderListing")
+            .field("classic_folders", &self.classic_folders.len())
+            .field("nsf_folders", &self.nsf_folders.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// An NSF folder in a folder listing.
+#[derive(Clone)]
+#[non_exhaustive]
+pub struct NsfFolder {
+    pub folder_uid: String,
+    pub name: String,
+    pub folder_key: SecretBytes,
+}
+
+impl fmt::Debug for NsfFolder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NsfFolder")
+            .field("folder_uid", &self.folder_uid)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Folder {
     key: SecretBytes,
     pub uid: String,
-    /// True when the server entry has `data`, which only an NSF folder entry carries.
-    pub is_drive: bool,
     parent_uid: String,
     name: String,
     data: HashMap<String, Value>,
@@ -2019,7 +2046,6 @@ impl Folder {
         let mut folder = Folder {
             key: SecretBytes::default(),
             uid: String::new(),
-            is_drive: false,
             parent_uid: String::new(),
             name: String::new(),
             data: folder_dict.clone(),
@@ -2028,22 +2054,16 @@ impl Folder {
 
         if let Some(Value::String(uid)) = folder_dict.get("folderUid") {
             folder.uid = uid.trim().to_string();
-            // Only an NSF folder entry carries `data` (its encrypted name).
-            folder.is_drive =
-                matches!(folder_dict.get("data"), Some(Value::String(d)) if !d.is_empty());
 
             if let Some(Value::String(folder_key_enc)) = folder_dict.get("folderKey") {
                 let folder_key_bytes = utils::base64_to_bytes(folder_key_enc).unwrap();
                 match CryptoUtils::decrypt_aes(&folder_key_bytes, secret_key) {
                     Ok(folder_key) => {
                         folder.key = folder_key.into();
-                        if folder.is_drive {
-                            folder.name = folder_dict
-                                .get("data")
-                                .and_then(Value::as_str)
-                                .and_then(|data| drive_folder_name(data, &folder.key))
-                                .unwrap_or_default();
-                        }
+                        folder.name = folder
+                            .drive_data()
+                            .and_then(|data| drive_folder_name(data, &folder.key))
+                            .unwrap_or_default();
 
                         if let Some(Value::Array(records)) = folder_dict.get("records") {
                             for record in records {
@@ -2086,14 +2106,25 @@ impl Folder {
         &self.name
     }
 
+    /// Returns `true` if the server entry contains an encrypted NSF folder name.
+    pub fn is_drive(&self) -> bool {
+        self.drive_data().is_some()
+    }
+
+    fn drive_data(&self) -> Option<&str> {
+        self.data
+            .get("data")
+            .and_then(Value::as_str)
+            .filter(|data| !data.is_empty())
+    }
+
     pub fn records(&self) -> Result<Vec<Record>, KSMRError> {
         let mut records = vec![];
         for record_map in &self.folder_records {
             let record_result =
                 Record::new_from_json(record_map.clone(), &self.key, Some(self.uid.clone()));
 
-            if let Ok(mut record) = record_result {
-                record.is_drive = self.is_drive;
+            if let Ok(record) = record_result {
                 records.push(record);
             } else {
                 let record_uid = record_map
@@ -2132,6 +2163,21 @@ pub struct SecretsManagerResponse {
 }
 
 impl SecretsManagerResponse {
+    /// Returns `true` if the response lists the record in an NSF folder.
+    pub fn is_drive_record(&self, uid: &str) -> bool {
+        self.folders
+            .iter()
+            .filter(|folder| folder.is_drive())
+            .flat_map(|folder| &folder.folder_records)
+            .any(|record| {
+                record
+                    .get("recordUid")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    == Some(uid)
+            })
+    }
+
     pub fn expires_on_str(&self, date_format: Option<&str>) -> String {
         let unix_time_seconds = self.expires_on / 1000;
         let naive_datetime =
@@ -2556,7 +2602,6 @@ mod tests {
             parent_uid: String::new(),
             name: String::new(),
             data: HashMap::new(),
-            is_drive: false,
             folder_records: vec![
                 encrypted_record_map("uid-good-1", &valid_record_text("one"), &key),
                 encrypted_record_map("uid-bad", MARKER, &key),
@@ -2568,6 +2613,28 @@ mod tests {
 
         let uids: Vec<&str> = records.iter().map(|r| r.uid.as_str()).collect();
         assert_eq!(uids, vec!["uid-good-1", "uid-good-2"]);
+    }
+
+    #[test]
+    fn is_drive_record_uses_trimmed_uids_from_folder_entries() {
+        let folder = Folder {
+            key: SecretBytes::default(),
+            uid: "nsf-folder".to_string(),
+            parent_uid: String::new(),
+            name: String::new(),
+            data: HashMap::from([("data".to_string(), Value::String("name-data".to_string()))]),
+            folder_records: vec![HashMap::from([(
+                "recordUid".to_string(),
+                Value::String(" nsf-record ".to_string()),
+            )])],
+        };
+        let response = SecretsManagerResponse {
+            folders: vec![folder],
+            ..Default::default()
+        };
+
+        assert!(response.is_drive_record("nsf-record"));
+        assert!(!response.is_drive_record("unknown-record"));
     }
 }
 
@@ -2663,7 +2730,6 @@ mod debug_redaction_tests {
             parent_uid: String::new(),
             name: RAW_JSON.to_string(),
             use_gcm: false,
-            is_drive: false,
         };
         for out in [format!("{folder:?}"), format!("{folder:#?}")] {
             assert!(out.contains("FOLDER_UID"));
@@ -2681,11 +2747,31 @@ mod debug_redaction_tests {
             parent_uid: String::new(),
             name: RAW_JSON.to_string(),
             data,
-            is_drive: false,
             folder_records: vec![],
         };
         for out in [format!("{folder:?}"), format!("{folder:#?}")] {
             assert!(out.contains("FOLDER_UID"));
+            assert_no_secret_text(&out);
+        }
+    }
+
+    #[test]
+    fn folder_listing_debug_prints_no_secret_text() {
+        let folder = NsfFolder {
+            folder_key: KEY.to_vec().into(),
+            folder_uid: "NSF_UID".to_string(),
+            name: RAW_JSON.to_string(),
+        };
+        for out in [format!("{folder:?}"), format!("{folder:#?}")] {
+            assert!(out.contains("NSF_UID"));
+            assert_no_secret_text(&out);
+        }
+
+        let listing = FolderListing {
+            nsf_folders: vec![folder],
+            ..Default::default()
+        };
+        for out in [format!("{listing:?}"), format!("{listing:#?}")] {
             assert_no_secret_text(&out);
         }
     }

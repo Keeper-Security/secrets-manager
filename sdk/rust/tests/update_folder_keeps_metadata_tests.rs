@@ -275,8 +275,7 @@ fn assert_rename_keeps_every_other_field(gcm: bool) {
             "folder_uid": SUB_UID,
             "parent_uid": ROOT_UID,
             "name": "Old Name",
-            "use_gcm": gcm,
-            "is_drive": false
+            "use_gcm": gcm
         })
     );
     vault
@@ -308,7 +307,6 @@ fn test_update_folder_uses_refreshed_key_and_cipher() {
         parent_uid: ROOT_UID.to_string(),
         name: "Stale Name".to_string(),
         use_gcm: false,
-        is_drive: false,
     };
 
     vault
@@ -616,7 +614,6 @@ fn test_update_folder_rejects_non_object_data_after_refresh() {
         parent_uid: ROOT_UID.to_string(),
         name: String::new(),
         use_gcm: false,
-        is_drive: false,
     };
 
     let result = vault

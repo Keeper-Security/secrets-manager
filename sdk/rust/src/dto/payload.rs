@@ -423,8 +423,6 @@ pub struct CreatePayload {
     pub record_uid: String,
     pub record_key: String,
     pub folder_uid: String,
-    /// Empty for an NSF (Keeper Drive) create, which sends no `folderKey`.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub folder_key: String,
     pub data: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -471,6 +469,29 @@ impl CreatePayload {
         serde_json::from_str(json_data).map_err(|err| {
             KSMRError::DeserializationError(format!(
                 "Error deserializing CreatePayload from JSON: {}",
+                err
+            ))
+        })
+    }
+}
+
+/// Creates a record in an NSF folder. This request has no `folderKey` or `subFolderUid`.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CreateNsfRecordPayload {
+    pub(crate) client_version: String,
+    pub(crate) client_id: String,
+    pub(crate) record_uid: String,
+    pub(crate) record_key: String,
+    pub(crate) folder_uid: String,
+    pub(crate) data: String,
+}
+
+impl CreateNsfRecordPayload {
+    fn to_json(&self) -> Result<String, KSMRError> {
+        serde_json::to_string(self).map_err(|err| {
+            KSMRError::SerializationError(format!(
+                "Error serializing CreateNsfRecordPayload to JSON: {}",
                 err
             ))
         })
@@ -881,6 +902,7 @@ impl_payload!(
     GetPayload,
     UpdatePayload,
     CreatePayload,
+    CreateNsfRecordPayload,
     FileUploadPayload,
     CompleteTransactionPayload,
     DeletePayload,
@@ -899,6 +921,7 @@ pub fn validate_payload(payload: &dyn Payload) -> Result<(), KSMRError> {
     if is_instance_of::<GetPayload>(payload)
         || is_instance_of::<UpdatePayload>(payload)
         || is_instance_of::<CreatePayload>(payload)
+        || is_instance_of::<CreateNsfRecordPayload>(payload)
         || is_instance_of::<FileUploadPayload>(payload)
         || is_instance_of::<CompleteTransactionPayload>(payload)
         || is_instance_of::<DeletePayload>(payload)

@@ -17,7 +17,8 @@ pub mod payload;
 pub mod secret_bytes;
 
 pub use crate::dto::dtos::{
-    AppData, Folder, KeeperFile, KeeperRecordLink, Record, SecretsManagerResponse,
+    AppData, Folder, FolderListing, KeeperFile, KeeperRecordLink, NsfFolder, Record,
+    SecretsManagerResponse,
 };
 pub use crate::dto::payload::{
     validate_payload, CompleteTransactionPayload, Context, CreateFolderPayload, CreateOptions,
