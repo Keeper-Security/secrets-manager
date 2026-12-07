@@ -1792,6 +1792,7 @@ impl SecretsManager {
         parent: &str,
     ) -> Option<&'a [u8]> {
         let mut parent_uid = parent;
+        let mut visited = HashSet::new();
         loop {
             let parent_folder =
                 response_folders
@@ -1801,7 +1802,12 @@ impl SecretsManager {
                         folder.get("folderUid").and_then(Value::as_str) == Some(parent_uid)
                     })?;
             match parent_folder.get("parent").and_then(Value::as_str) {
-                Some(ancestor) if !ancestor.is_empty() => parent_uid = ancestor,
+                Some(ancestor) if !ancestor.is_empty() => {
+                    if !visited.insert(parent_uid) {
+                        return None;
+                    }
+                    parent_uid = ancestor;
+                }
                 _ => {
                     return folders
                         .iter()
