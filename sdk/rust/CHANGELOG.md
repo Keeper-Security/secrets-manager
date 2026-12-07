@@ -15,6 +15,7 @@ All notable changes to this project will be documented in this file.
 
 - **KSM-1779**: `CryptoUtils::generate_ecc_keys` no longer panics in about 1 call in 256. When the random value started with a zero byte, the copy into the key array failed on a length mismatch. The function now returns the same result as `generate_private_key_ecc`, and the doc comment describes a 32-byte key.
 - **KSM-1063**: `get_folders` now reads a subfolder whose key is wrapped with AES-GCM (60 bytes) as well as one wrapped with AES-CBC (64 bytes). `update_folder` writes the new name in the cipher that the folder already uses.
+  - **Note**: this is a breaking change. `KeeperFolder::new` takes a third argument, `use_gcm: bool`, and `KeeperFolder` has a new public field `use_gcm`. Pass `false` to keep the previous behavior (AES-CBC folder data). Code that builds `KeeperFolder` with a struct literal must set `use_gcm`.
 - **KSM-1893**: `update_folder` keeps other folder data, such as the folder color, when it changes the name. It reads current folder data before it sends the update. If it cannot read the data, it returns an error without sending an update.
 - The disaster recovery cache stores responses only for `get_secret` requests.
 - **KSM-1849**: `create_folder` in a classic shared folder writes AES-CBC for the folder key and the folder name, the same format as 17.4.0. Commander and earlier SDK versions can read a folder that this release creates.
