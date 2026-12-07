@@ -32,6 +32,7 @@ use crate::{
 };
 
 use super::field_structs::KeeperField;
+use super::folder_data::FolderData;
 use super::secret_bytes::SecretBytes;
 
 #[derive(Clone, Default)]
@@ -1857,8 +1858,6 @@ pub struct KeeperFolder {
     pub use_gcm: bool,
 }
 
-pub(crate) type FolderData = HashMap<String, Value>;
-
 impl KeeperFolder {
     pub fn new(
         folder_map: &HashMap<String, serde_json::Value>,
@@ -1895,12 +1894,8 @@ impl KeeperFolder {
             let (data, use_gcm) = Self::read_data(val, &folder.folder_key, folder.use_gcm, is_root);
             folder.use_gcm = use_gcm;
             folder_data = data.ok();
-            match folder_data
-                .as_ref()
-                .and_then(|data| data.get("name"))
-                .and_then(Value::as_str)
-            {
-                Some(name) => folder.name = name.to_owned(),
+            match folder_data.as_ref().and_then(FolderData::name) {
+                Some(name) => folder.name = name,
                 // The folder key is valid, so the folder and its subfolders stay usable.
                 // Returning an error here would make get_folders drop the folder, and the
                 // subfolders of a root with it, because their keys come from the root.
@@ -1963,7 +1958,7 @@ impl KeeperFolder {
             } else {
                 read_cbc(&data)?
             };
-            serde_json::from_slice(&plain).map_err(|_| ())
+            FolderData::from_bytes(plain).ok_or(())
         })();
         (result, gcm)
     }

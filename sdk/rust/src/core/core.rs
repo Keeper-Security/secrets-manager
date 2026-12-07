@@ -15,7 +15,8 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use crate::cache::{self, KSMCache};
-use crate::dto::dtos::{FolderData, KeeperFileUpload, KeeperFolder, RecordCreate};
+use crate::dto::dtos::{KeeperFileUpload, KeeperFolder, RecordCreate};
+use crate::dto::folder_data::FolderData;
 use crate::dto::payload::FileUploadFunctionResult;
 use crate::enums::{KvStoreType, StandardFieldTypeEnum};
 use crate::storage::InMemoryKeyValueStorage;
@@ -2265,7 +2266,7 @@ impl SecretsManager {
         folder_name: String,
         folder_key: &[u8],
         use_gcm: bool,
-        folder_data: HashMap<String, Value>,
+        folder_data: FolderData,
     ) -> Result<UpdateFolderPayload, KSMRError> {
         let client_version = KEEPER_SECRETS_MANAGER_SDK_CLIENT_ID.to_string();
         let client_id = match self.config.get(ConfigKeys::KeyClientId)? {
@@ -2273,18 +2274,13 @@ impl SecretsManager {
             None => Err(KSMRError::StorageError("Client ID not found".to_string()))?,
         };
 
-        // The server replaces the whole encrypted blob, so the other fields must travel
-        // with the new name. Do not build this from `name` alone.
-        let mut keeper_folder = folder_data;
-        keeper_folder.insert("name".to_string(), Value::String(folder_name));
-        let folder_data_json = dict_to_json(&keeper_folder)?;
-        let folder_data_bytes = utils::string_to_bytes(&folder_data_json);
+        let folder_data_json = folder_data.into_renamed_json(&folder_name)?;
 
-        // Use the same cipher the folder was created with (KSM-1063)
+        // Use the folder's current cipher.
         let encrypted_folder_data = if use_gcm {
-            CryptoUtils::encrypt_aes_gcm(&folder_data_bytes, folder_key, None)?
+            CryptoUtils::encrypt_aes_gcm(folder_data_json.as_bytes(), folder_key, None)?
         } else {
-            CryptoUtils::encrypt_aes_cbc(&folder_data_bytes, folder_key, None)?
+            CryptoUtils::encrypt_aes_cbc(folder_data_json.as_bytes(), folder_key, None)?
         };
         let payload_data = CryptoUtils::bytes_to_url_safe_str(&encrypted_folder_data);
 
