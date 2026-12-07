@@ -230,8 +230,7 @@ pub struct Password {
     complexity: Option<PasswordComplexity>,
 }
 
-// Hand-written allowlist: the password value and the private key must not reach
-// a log line. Do not switch these back to derive(Debug).
+// Use explicit Debug implementations to omit password and key values.
 impl std::fmt::Debug for Password {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Password").finish_non_exhaustive()
@@ -240,9 +239,7 @@ impl std::fmt::Debug for Password {
 
 impl std::fmt::Debug for KeyPair {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("KeyPair")
-            .field("public_key", &self.public_key)
-            .finish_non_exhaustive()
+        f.debug_struct("KeyPair").finish_non_exhaustive()
     }
 }
 
@@ -2597,12 +2594,12 @@ mod debug_redaction_tests {
 
     #[test]
     fn key_pair_debug_does_not_print_keys() {
-        let pair = KeyPair::new(
-            Some("public-marker-1a".to_string()),
-            Some("private-marker-2b".to_string()),
-        );
+        let public = "public-marker-1a";
+        let private = "private-marker-2b";
+        let pair = KeyPair::new(Some(public.to_string()), Some(private.to_string()));
         for out in [format!("{pair:?}"), format!("{pair:#?}")] {
-            assert!(!out.contains("private-marker-2b"), "leaked: {out}");
+            assert!(!out.contains(public));
+            assert!(!out.contains(private));
         }
     }
 }
