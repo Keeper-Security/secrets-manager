@@ -87,6 +87,7 @@ jobs:
           cargo test --all-features --test pam_settings_tests
           cargo test --all-features --test root_folder_gcm_tests
           cargo test --all-features --test update_folder_keeps_metadata_tests
+          cargo test --all-features --test nsf_is_drive_tests
 
       - name: Run caching tests (serial execution required)
         run: cargo test --all-features --test caching_tests -- --test-threads=1

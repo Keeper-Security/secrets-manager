@@ -51,6 +51,8 @@ pub struct Record {
     pub folder_key_bytes: Option<SecretBytes>,
     pub inner_folder_uid: Option<String>,
     pub links: Vec<HashMap<String, Value>>, // GraphSync linked records (v16.7.0+)
+    /// True when an NSF folder entry in the server response holds this record.
+    pub is_drive: bool,
 }
 
 // Hand-written allowlists: a field added later stays out of the output until
@@ -226,6 +228,7 @@ impl Record {
             record_key_bytes: record_key_bytes.into(),
             folder_key_bytes: None,
             links,
+            is_drive: false,
         })
     }
 
@@ -1856,6 +1859,8 @@ pub struct KeeperFolder {
     pub parent_uid: String,
     pub name: String,
     pub use_gcm: bool,
+    /// True for an NSF folder that `get_folders_with_options` adds with `include_nsf`.
+    pub is_drive: bool,
 }
 
 impl KeeperFolder {
@@ -1878,6 +1883,7 @@ impl KeeperFolder {
             parent_uid: String::new(),
             name: String::new(),
             use_gcm,
+            is_drive: false,
         };
         let mut folder_data = None;
 
@@ -1986,10 +1992,26 @@ impl KeeperFolder {
 pub struct Folder {
     key: SecretBytes,
     pub uid: String,
+    /// True when the server entry has `data`, which only an NSF folder entry carries.
+    pub is_drive: bool,
     parent_uid: String,
     name: String,
     data: HashMap<String, Value>,
     folder_records: Vec<HashMap<String, Value>>,
+}
+
+/// Reads the name from the AES-GCM `data` of an NSF folder entry.
+///
+/// The server can pad that ciphertext with zero bytes, so the read goes through
+/// `decrypt_aes_gcm_padded`, which holds the one bounded search. Returns `None` when no
+/// length decrypts, and an empty name when the data decrypts but holds no readable name.
+fn drive_folder_name(data: &str, folder_key: &[u8]) -> Option<String> {
+    let bytes = utils::base64_to_bytes(data).ok()?;
+    let plain = CryptoUtils::decrypt_aes_gcm_padded(&bytes, folder_key).ok()?;
+    let name = serde_json::from_slice::<Value>(&plain)
+        .ok()
+        .and_then(|v| v.get("name").and_then(Value::as_str).map(String::from));
+    Some(name.unwrap_or_default())
 }
 
 impl Folder {
@@ -1997,6 +2019,7 @@ impl Folder {
         let mut folder = Folder {
             key: SecretBytes::default(),
             uid: String::new(),
+            is_drive: false,
             parent_uid: String::new(),
             name: String::new(),
             data: folder_dict.clone(),
@@ -2005,12 +2028,22 @@ impl Folder {
 
         if let Some(Value::String(uid)) = folder_dict.get("folderUid") {
             folder.uid = uid.trim().to_string();
+            // Only an NSF folder entry carries `data` (its encrypted name).
+            folder.is_drive =
+                matches!(folder_dict.get("data"), Some(Value::String(d)) if !d.is_empty());
 
             if let Some(Value::String(folder_key_enc)) = folder_dict.get("folderKey") {
                 let folder_key_bytes = utils::base64_to_bytes(folder_key_enc).unwrap();
                 match CryptoUtils::decrypt_aes(&folder_key_bytes, secret_key) {
                     Ok(folder_key) => {
                         folder.key = folder_key.into();
+                        if folder.is_drive {
+                            folder.name = folder_dict
+                                .get("data")
+                                .and_then(Value::as_str)
+                                .and_then(|data| drive_folder_name(data, &folder.key))
+                                .unwrap_or_default();
+                        }
 
                         if let Some(Value::Array(records)) = folder_dict.get("records") {
                             for record in records {
@@ -2049,13 +2082,18 @@ impl Folder {
         self.key.clone()
     }
 
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
     pub fn records(&self) -> Result<Vec<Record>, KSMRError> {
         let mut records = vec![];
         for record_map in &self.folder_records {
             let record_result =
                 Record::new_from_json(record_map.clone(), &self.key, Some(self.uid.clone()));
 
-            if let Ok(record) = record_result {
+            if let Ok(mut record) = record_result {
+                record.is_drive = self.is_drive;
                 records.push(record);
             } else {
                 let record_uid = record_map
@@ -2518,6 +2556,7 @@ mod tests {
             parent_uid: String::new(),
             name: String::new(),
             data: HashMap::new(),
+            is_drive: false,
             folder_records: vec![
                 encrypted_record_map("uid-good-1", &valid_record_text("one"), &key),
                 encrypted_record_map("uid-bad", MARKER, &key),
@@ -2624,6 +2663,7 @@ mod debug_redaction_tests {
             parent_uid: String::new(),
             name: RAW_JSON.to_string(),
             use_gcm: false,
+            is_drive: false,
         };
         for out in [format!("{folder:?}"), format!("{folder:#?}")] {
             assert!(out.contains("FOLDER_UID"));
@@ -2641,6 +2681,7 @@ mod debug_redaction_tests {
             parent_uid: String::new(),
             name: RAW_JSON.to_string(),
             data,
+            is_drive: false,
             folder_records: vec![],
         };
         for out in [format!("{folder:?}"), format!("{folder:#?}")] {
