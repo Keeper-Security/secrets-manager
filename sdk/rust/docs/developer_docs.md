@@ -854,15 +854,15 @@ Requires `CreateOptions` and folder name to be provided. The folder UID paramete
 
 ### Update a Folder
 
-Updates the folder metadata—currently folder name only.
+Renames a folder and keeps its other data. The SDK reads current folder data before it sends the update.
 
-> secrets_manager.update_folder(folder_uid: str, folder_name: str, folders=None)
+> `secrets_manager.update_folder(folder_uid, folder_name, folders)`
 
 | Parameter | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
-| `folder_uid` | `str` | Yes |  | The folder uid |
-| `folder_name` | `str` | Yes |  | The new folder name |
-| `folders` | `Vec<KeeperFolder>` | No | None | List of folders to use in the search for parent folder |
+| `folder_uid` | `impl AsRef<str>` | Yes |  | The folder UID |
+| `folder_name` | `String` | Yes |  | The new folder name |
+| `folders` | `Vec<KeeperFolder>` | Yes |  | A list from `get_folders()` to check the target, or `Vec::new()` |
 
 **Example Usage**
 ```rust

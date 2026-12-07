@@ -1855,8 +1855,9 @@ pub struct KeeperFolder {
     pub parent_uid: String,
     pub name: String,
     pub use_gcm: bool,
-    pub data: Option<HashMap<String, Value>>,
 }
+
+pub(crate) type FolderData = HashMap<String, Value>;
 
 impl KeeperFolder {
     pub fn new(
@@ -1864,14 +1865,22 @@ impl KeeperFolder {
         folder_key: Vec<u8>,
         use_gcm: bool,
     ) -> Result<Self, KSMRError> {
+        Ok(Self::new_with_data(folder_map, folder_key, use_gcm).0)
+    }
+
+    pub(crate) fn new_with_data(
+        folder_map: &HashMap<String, Value>,
+        folder_key: Vec<u8>,
+        use_gcm: bool,
+    ) -> (Self, Option<FolderData>) {
         let mut folder = KeeperFolder {
             folder_key: folder_key.into(),
             folder_uid: String::new(),
             parent_uid: String::new(),
             name: String::new(),
             use_gcm,
-            data: None,
         };
+        let mut folder_data = None;
 
         if let Some(serde_json::Value::String(val)) = folder_map.get("folderUid") {
             folder.folder_uid = val.clone();
@@ -1885,9 +1894,8 @@ impl KeeperFolder {
             let is_root = folder.parent_uid.is_empty();
             let (data, use_gcm) = Self::read_data(val, &folder.folder_key, folder.use_gcm, is_root);
             folder.use_gcm = use_gcm;
-            folder.data = data.ok();
-            match folder
-                .data
+            folder_data = data.ok();
+            match folder_data
                 .as_ref()
                 .and_then(|data| data.get("name"))
                 .and_then(Value::as_str)
@@ -1911,7 +1919,7 @@ impl KeeperFolder {
                 }
             }
         }
-        Ok(folder)
+        (folder, folder_data)
     }
 
     /// Decodes, decrypts, unpads, and parses the folder data. Every failure maps to `()`,
@@ -1928,7 +1936,7 @@ impl KeeperFolder {
         folder_key: &[u8],
         use_gcm: bool,
         is_root: bool,
-    ) -> (Result<HashMap<String, Value>, ()>, bool) {
+    ) -> (Result<FolderData, ()>, bool) {
         let mut gcm = use_gcm && !is_root;
         let result = (|| {
             let data = match CryptoUtils::url_safe_str_to_bytes(data) {

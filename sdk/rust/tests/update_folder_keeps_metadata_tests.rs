@@ -253,7 +253,6 @@ fn test_update_folder_refreshes_when_data_is_missing() {
         parent_uid: ROOT_UID.to_string(),
         name: "Old Name".to_string(),
         use_gcm: true,
-        data: None,
     };
 
     vault
@@ -296,7 +295,6 @@ fn test_update_folder_errors_and_sends_nothing_when_data_stays_missing() {
         parent_uid: ROOT_UID.to_string(),
         name: String::new(),
         use_gcm: false,
-        data: None,
     };
 
     let result: Result<String, KSMRError> =

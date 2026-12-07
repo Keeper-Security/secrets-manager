@@ -15,7 +15,7 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use crate::cache::{self, KSMCache};
-use crate::dto::dtos::{KeeperFileUpload, KeeperFolder, RecordCreate};
+use crate::dto::dtos::{FolderData, KeeperFileUpload, KeeperFolder, RecordCreate};
 use crate::dto::payload::FileUploadFunctionResult;
 use crate::enums::{KvStoreType, StandardFieldTypeEnum};
 use crate::storage::InMemoryKeyValueStorage;
@@ -52,6 +52,11 @@ use log::{debug, error, info, warn};
 use regex::Regex;
 use reqwest::header;
 use serde_json::Value;
+
+struct FetchedFolder {
+    folder: KeeperFolder,
+    data: Option<FolderData>,
+}
 
 /// Custom post function type for HTTP request injection (used for testing and mocking).
 ///
@@ -1643,7 +1648,10 @@ impl SecretsManager {
         Ok(secrets_manager_response)
     }
 
-    fn fetch_and_decrypt_folders(&mut self) -> Result<Vec<KeeperFolder>, KSMRError> {
+    fn fetch_and_decrypt_folders(
+        &mut self,
+        data_for: Option<&str>,
+    ) -> Result<Vec<FetchedFolder>, KSMRError> {
         let payload = self
             .clone()
             .prepare_get_payload(self.config.clone(), None)?;
@@ -1676,14 +1684,14 @@ impl SecretsManager {
             return Ok(Vec::new());
         }
 
-        let mut folders: Vec<KeeperFolder> = Vec::new();
+        let mut folders = Vec::new();
         for folder in &folders_resp {
             let folder_uid = folder
                 .get("folderUid")
                 .and_then(|v| v.as_str())
                 .unwrap_or("unknown")
                 .to_string();
-            let result: Result<KeeperFolder, KSMRError> = (|| {
+            let result: Result<FetchedFolder, KSMRError> = (|| {
                 let folder_obj = folder
                     .as_object()
                     .ok_or_else(|| {
@@ -1708,19 +1716,14 @@ impl SecretsManager {
                     let folder_key_bytes = utils::base64_to_bytes(&folder_key_string)?;
                     _folder_key = CryptoUtils::decrypt_aes(&folder_key_bytes, &app_key)?;
                 } else {
-                    let shared_folder_key = self
-                        .clone()
-                        .get_shared_folder_key(
-                            folders.clone(),
-                            folders_resp.clone(),
-                            folder_parent.clone(),
-                        )
-                        .ok_or_else(|| {
-                            KSMRError::RecordDataError(
-                                "Folder data inconsistent - unable to locate shared folder"
-                                    .to_string(),
-                            )
-                        })?;
+                    let shared_folder_key =
+                        Self::get_shared_folder_key(&folders, &folders_resp, &folder_parent)
+                            .ok_or_else(|| {
+                                KSMRError::RecordDataError(
+                                    "Folder data inconsistent - unable to locate shared folder"
+                                        .to_string(),
+                                )
+                            })?;
                     let folder_key_bytes = utils::base64_to_bytes(&folder_key_string)?;
                     // GCM-wrapped subfolder keys are 60 bytes (12-byte nonce + 32-byte key + 16-byte
                     // tag); legacy CBC-wrapped keys are 64 bytes (16-byte IV + 48-byte padded
@@ -1729,20 +1732,23 @@ impl SecretsManager {
                     if folder_key_bytes.len() == 60 {
                         use_gcm = true;
                         _folder_key =
-                            CryptoUtils::decrypt_aes(&folder_key_bytes, &shared_folder_key)?;
+                            CryptoUtils::decrypt_aes(&folder_key_bytes, shared_folder_key)?;
                     } else {
                         _folder_key =
-                            CryptoUtils::decrypt_aes_cbc(&folder_key_bytes, &shared_folder_key)?;
+                            CryptoUtils::decrypt_aes_cbc(&folder_key_bytes, shared_folder_key)?;
                     }
                 }
-                // The folder name itself is decrypted inside KeeperFolder::new (dispatching on
-                // use_gcm there) - only the key needs fixing up here before we hand it off.
                 _folder_key = match _folder_key.len() {
                     32 => _folder_key,
                     _ => unpad_aes_cbc(&_folder_key)?,
                 };
-                let folder_ = KeeperFolder::new(&folder_obj, _folder_key, use_gcm)?;
-                Ok(folder_)
+                let (folder, data) = KeeperFolder::new_with_data(&folder_obj, _folder_key, use_gcm);
+                let data = if data_for == Some(folder.folder_uid.as_str()) {
+                    data
+                } else {
+                    None
+                };
+                Ok(FetchedFolder { folder, data })
             })();
             match result {
                 Ok(f) => folders.push(f),
@@ -1752,52 +1758,28 @@ impl SecretsManager {
         Ok(folders)
     }
 
-    fn get_shared_folder_key(
-        self,
-        folders: Vec<KeeperFolder>,
-        response_folders: Vec<Value>,
-        parent: String,
-    ) -> Option<Vec<u8>> {
-        let mut parent_copy = parent.clone();
+    fn get_shared_folder_key<'a>(
+        folders: &'a [FetchedFolder],
+        response_folders: &[Value],
+        parent: &str,
+    ) -> Option<&'a [u8]> {
+        let mut parent_uid = parent;
         loop {
-            let parent_folder = response_folders
-                .clone()
-                .into_iter()
-                .filter(|folder_value| {
-                    // Entries come from the server, so an entry without a string folderUid
-                    // is not a match. It must not panic the walk for every other folder.
-                    folder_value
-                        .as_object()
-                        .and_then(|folder| folder.get("folderUid"))
-                        .and_then(|uid| uid.as_str())
-                        == Some(parent_copy.as_str())
-                })
-                .collect::<Vec<serde_json::Value>>();
-            if parent_folder.is_empty() {
-                return None;
-            }
-
-            let parent_folder = parent_folder.first().unwrap().as_object().unwrap();
-            let parents_parent = match parent_folder.get("parent") {
-                Some(uid_val) => match uid_val.as_str() {
-                    Some(uid) => uid.to_string(),
-                    None => "".to_string(),
-                },
-                None => "".to_string(),
-            };
-            if !parents_parent.is_empty() {
-                parent_copy = parents_parent;
-            } else {
-                let shared_folder = folders
+            let parent_folder =
+                response_folders
                     .iter()
-                    .filter(|folder| folder.folder_uid == parent_copy)
-                    .cloned()
-                    .collect::<Vec<KeeperFolder>>();
-
-                if shared_folder.is_empty() {
-                    return None;
-                } else {
-                    return Some(shared_folder.first().unwrap().folder_key.to_vec());
+                    .filter_map(Value::as_object)
+                    .find(|folder| {
+                        folder.get("folderUid").and_then(Value::as_str) == Some(parent_uid)
+                    })?;
+            match parent_folder.get("parent").and_then(Value::as_str) {
+                Some(ancestor) if !ancestor.is_empty() => parent_uid = ancestor,
+                _ => {
+                    return folders
+                        .iter()
+                        .map(|entry| &entry.folder)
+                        .find(|folder| folder.folder_uid == parent_uid)
+                        .map(|folder| folder.folder_key.as_slice());
                 }
             }
         }
@@ -1814,8 +1796,8 @@ impl SecretsManager {
     /// * `HTTPError` - If the API request fails
     /// * `CryptoError` - If folder decryption fails
     pub fn get_folders(&mut self) -> Result<Vec<KeeperFolder>, KSMRError> {
-        let folders = self.fetch_and_decrypt_folders()?;
-        Ok(folders)
+        let folders = self.fetch_and_decrypt_folders(None)?;
+        Ok(folders.into_iter().map(|entry| entry.folder).collect())
     }
 
     fn get_secrets_full_response_with_options(
@@ -2313,11 +2295,13 @@ impl SecretsManager {
 
     /// Updates a folder's name in the Keeper vault.
     ///
+    /// Reads current folder data before it sends the update. The update keeps the other fields.
+    ///
     /// # Arguments
     ///
     /// * `folder_uid` - UID of the folder to update
     /// * `folder_name` - New name for the folder
-    /// * `folders` - Current list of folders (typically from `get_folders()`)
+    /// * `folders` - A list from `get_folders()` to check the target, or an empty vector
     ///
     /// # Returns
     ///
@@ -2327,6 +2311,7 @@ impl SecretsManager {
     ///
     /// * `HTTPError` - If the API request fails
     /// * `CryptoError` - If encryption fails
+    /// * `RecordDataError` - If the folder key or data is not available
     pub fn update_folder(
         &mut self,
         folder_uid: impl AsRef<str>,
@@ -2334,36 +2319,27 @@ impl SecretsManager {
         folders: Vec<KeeperFolder>,
     ) -> Result<String, KSMRError> {
         let folder_uid = folder_uid.as_ref();
-        let fetched_here = folders.is_empty();
-        let mut folders_copy = match fetched_here {
-            true => self.get_folders()?,
-            false => folders,
+        let key_not_found = || {
+            KSMRError::RecordDataError(format!(
+                "unable to update folder-  folder key for {} not found",
+                folder_uid
+            ))
         };
-        let mut found = folders_copy
-            .iter()
-            .find(|folder| folder.folder_uid == folder_uid)
-            .cloned();
-
-        // A caller's folder can lack data (built by hand, or from before the field existed).
-        // Read the vault once more before giving up, so a rename never sends a name alone.
-        if !fetched_here && found.as_ref().is_some_and(|folder| folder.data.is_none()) {
-            folders_copy = self.get_folders()?;
-            found = folders_copy
-                .iter()
+        if !folders.is_empty() {
+            folders
+                .into_iter()
                 .find(|folder| folder.folder_uid == folder_uid)
-                .cloned();
+                .filter(|folder| !folder.folder_key.is_empty())
+                .ok_or_else(key_not_found)?;
         }
 
-        let folder = match found {
-            Some(folder) if !folder.folder_key.is_empty() => folder,
-            _ => {
-                return Err(KSMRError::RecordDataError(format!(
-                    "unable to update folder-  folder key for {} not found",
-                    folder_uid
-                )))
-            }
-        };
-        let folder_data = folder.data.ok_or_else(|| {
+        let FetchedFolder { folder, data } = self
+            .fetch_and_decrypt_folders(Some(folder_uid))?
+            .into_iter()
+            .find(|entry| entry.folder.folder_uid == folder_uid)
+            .filter(|entry| !entry.folder.folder_key.is_empty())
+            .ok_or_else(key_not_found)?;
+        let folder_data = data.ok_or_else(|| {
             KSMRError::RecordDataError(format!(
                 "unable to update folder-  folder data for {} could not be read",
                 folder_uid
@@ -2372,7 +2348,7 @@ impl SecretsManager {
 
         let update_payload = self.prepare_update_payload(
             folder_uid.to_string(),
-            folder_name.clone(),
+            folder_name,
             &folder.folder_key,
             folder.use_gcm,
             folder_data,
