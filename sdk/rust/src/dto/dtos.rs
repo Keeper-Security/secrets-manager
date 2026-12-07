@@ -32,6 +32,7 @@ use crate::{
 };
 
 use super::field_structs::KeeperField;
+use super::folder_data::FolderData;
 use super::secret_bytes::SecretBytes;
 
 #[derive(Clone, Default)]
@@ -1863,6 +1864,14 @@ impl KeeperFolder {
         folder_key: Vec<u8>,
         use_gcm: bool,
     ) -> Result<Self, KSMRError> {
+        Ok(Self::new_with_data(folder_map, folder_key, use_gcm).0)
+    }
+
+    pub(crate) fn new_with_data(
+        folder_map: &HashMap<String, Value>,
+        folder_key: Vec<u8>,
+        use_gcm: bool,
+    ) -> (Self, Option<FolderData>) {
         let mut folder = KeeperFolder {
             folder_key: folder_key.into(),
             folder_uid: String::new(),
@@ -1870,6 +1879,7 @@ impl KeeperFolder {
             name: String::new(),
             use_gcm,
         };
+        let mut folder_data = None;
 
         if let Some(serde_json::Value::String(val)) = folder_map.get("folderUid") {
             folder.folder_uid = val.clone();
@@ -1881,16 +1891,17 @@ impl KeeperFolder {
 
         if let Some(serde_json::Value::String(val)) = folder_map.get("data") {
             let is_root = folder.parent_uid.is_empty();
-            let (name, use_gcm) = Self::read_name(val, &folder.folder_key, folder.use_gcm, is_root);
+            let (data, use_gcm) = Self::read_data(val, &folder.folder_key, folder.use_gcm, is_root);
             folder.use_gcm = use_gcm;
-            match name {
-                Ok(name) => folder.name = name,
+            folder_data = data.ok();
+            match folder_data.as_ref().and_then(FolderData::name) {
+                Some(name) => folder.name = name,
                 // The folder key is valid, so the folder and its subfolders stay usable.
                 // Returning an error here would make get_folders drop the folder, and the
                 // subfolders of a root with it, because their keys come from the root.
                 // Do not log the error text or the decrypted bytes: either can hold the
                 // pad byte or name data.
-                Err(()) => {
+                None => {
                     let uid = if folder.folder_uid.is_empty() {
                         "unknown"
                     } else {
@@ -1903,10 +1914,10 @@ impl KeeperFolder {
                 }
             }
         }
-        Ok(folder)
+        (folder, folder_data)
     }
 
-    /// Decodes, decrypts, unpads, and parses the folder name. Every failure maps to `()`,
+    /// Decodes, decrypts, unpads, and parses the folder data. Every failure maps to `()`,
     /// so no caller can echo the pad byte or the decrypted bytes. The second value is the
     /// cipher that read the data, which the folder keeps for a later rename.
     ///
@@ -1914,14 +1925,13 @@ impl KeeperFolder {
     /// authenticates as AES-GCM (NSF) or reads as AES-CBC (classic). Never pick the cipher
     /// from the data length. For a root the `use_gcm` argument is ignored. GCM plaintext
     /// needs no unpadding. CBC plaintext does, and CBC has no authentication, so a wrong
-    /// key can still end in a valid pad byte. A result that is not a JSON object is not a
-    /// folder name.
-    fn read_name(
+    /// key can still end in a valid pad byte. The folder data must be a JSON object.
+    fn read_data(
         data: &str,
         folder_key: &[u8],
         use_gcm: bool,
         is_root: bool,
-    ) -> (Result<String, ()>, bool) {
+    ) -> (Result<FolderData, ()>, bool) {
         let mut gcm = use_gcm && !is_root;
         let result = (|| {
             let data = match CryptoUtils::url_safe_str_to_bytes(data) {
@@ -1935,7 +1945,7 @@ impl KeeperFolder {
                 let decrypted = CryptoUtils::decrypt_aes_cbc(data, folder_key).map_err(|_| ())?;
                 unpad_aes_cbc(decrypted.as_slice()).map_err(|_| ())
             };
-            let name_bytes = if is_root {
+            let plain = if is_root {
                 match CryptoUtils::decrypt_aes_gcm_padded(&data, folder_key) {
                     Ok(plain) => {
                         gcm = true;
@@ -1948,14 +1958,7 @@ impl KeeperFolder {
             } else {
                 read_cbc(&data)?
             };
-            match serde_json::from_slice::<Value>(&name_bytes) {
-                Ok(Value::Object(map)) => map
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .ok_or(()),
-                _ => Err(()),
-            }
+            FolderData::from_bytes(plain).ok_or(())
         })();
         (result, gcm)
     }

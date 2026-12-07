@@ -12,6 +12,7 @@
 
 pub mod dtos;
 pub mod field_structs;
+pub(crate) mod folder_data;
 pub mod payload;
 pub mod secret_bytes;
 

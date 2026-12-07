@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use crate::cache::{self, KSMCache};
 use crate::dto::dtos::{KeeperFileUpload, KeeperFolder, RecordCreate};
+use crate::dto::folder_data::FolderData;
 use crate::dto::payload::FileUploadFunctionResult;
 use crate::enums::{KvStoreType, StandardFieldTypeEnum};
 use crate::storage::InMemoryKeyValueStorage;
@@ -52,6 +53,17 @@ use log::{debug, error, info, warn};
 use regex::Regex;
 use reqwest::header;
 use serde_json::Value;
+
+struct FetchedFolder {
+    folder: KeeperFolder,
+    data: Option<FolderData>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CachePolicy {
+    AllowFallback,
+    RequireLive,
+}
 
 /// Custom post function type for HTTP request injection (used for testing and mocking).
 ///
@@ -1269,6 +1281,7 @@ impl SecretsManager {
         transmission_key: &mut TransmissionKey,
         encrypted_payload: EncryptedPayload,
         verify: bool,
+        cache_policy: CachePolicy,
     ) -> Result<KsmHttpResponse, KSMRError> {
         let keeper_response = self
             .clone()
@@ -1279,7 +1292,7 @@ impl SecretsManager {
                 verify,
             )
             .map_err(|e| KSMRError::SecretManagerCreationError(e.to_string()));
-        if !url.contains("get_secret") {
+        if cache_policy == CachePolicy::RequireLive || !url.contains("get_secret") {
             return keeper_response;
         }
         if self.cache.is_none() {
@@ -1338,62 +1351,87 @@ impl SecretsManager {
     }
 
     fn post_query(&mut self, path: String, payload: &dyn Payload) -> Result<Vec<u8>, KSMRError> {
+        self.post_query_with_cache_policy(&path, payload, CachePolicy::AllowFallback)
+    }
+
+    fn post_query_with_cache_policy(
+        &mut self,
+        path: &str,
+        payload: &dyn Payload,
+        cache_policy: CachePolicy,
+    ) -> Result<Vec<u8>, KSMRError> {
+        self.post_query_with_request_builder(path, cache_policy, |client| {
+            client.prepare_signed_request(payload)
+        })
+    }
+
+    fn prepare_signed_request(
+        &self,
+        payload: &dyn Payload,
+    ) -> Result<(TransmissionKey, EncryptedPayload), KSMRError> {
+        let transmission_key_id = self
+            .config
+            .get(ConfigKeys::KeyServerPublicKeyId)
+            .map_err(|e| KSMRError::StorageError(e.to_string()))?
+            .ok_or(KSMRError::StorageError(
+                "Error finding public key id in storage".to_string(),
+            ))?;
+        let custom_key = self
+            .config
+            .get(ConfigKeys::KeyServerPublicKey)
+            .ok()
+            .flatten();
+        let transmission_key =
+            Self::generate_transmission_key(transmission_key_id.as_str(), custom_key.as_deref())
+                .map_err(|e| KSMRError::SecretManagerCreationError(e.to_string()))?;
+        let request =
+            Self::encrypt_and_sign_payload(self.config.clone(), transmission_key.clone(), payload)
+                .map_err(|e| KSMRError::SecretManagerCreationError(e.to_string()))?;
+        Ok((transmission_key, request))
+    }
+
+    fn post_query_with_request_builder(
+        &mut self,
+        path: &str,
+        cache_policy: CachePolicy,
+        mut build_request: impl FnMut(
+            &mut Self,
+        ) -> Result<(TransmissionKey, EncryptedPayload), KSMRError>,
+    ) -> Result<Vec<u8>, KSMRError> {
         let keeper_server = get_servers(self.hostname.clone(), self.config.clone())
             .map_err(|e| KSMRError::StorageError(e.to_string()))?;
 
         let url = format!("https://{}/api/rest/sm/v1/{}", keeper_server, path);
-        let mut keeper_response: KsmHttpResponse;
-        let mut transmission_key: TransmissionKey;
         let mut retry = true;
         // Cloned once so the throttle sleeper can be invoked without borrowing `self` across
         // the later `&mut self` call to `handle_http_error`.
         let throttle_sleeper = self.custom_sleep_function.clone();
         let mut throttle_attempt: u32 = 0;
         while retry {
-            let transmission_key_id = self
-                .config
-                .get(ConfigKeys::KeyServerPublicKeyId)
-                .map_err(|e| KSMRError::StorageError(e.to_string()))?
-                .ok_or(KSMRError::StorageError(
-                    "Error finding public key id in storage".to_string(),
-                ))?;
-
-            let custom_key = self
-                .config
-                .get(ConfigKeys::KeyServerPublicKey)
-                .ok()
-                .flatten();
-
-            transmission_key = SecretsManager::generate_transmission_key(
-                transmission_key_id.as_str(),
-                custom_key.as_deref(),
-            )
-            .map_err(|e| KSMRError::SecretManagerCreationError(e.to_string()))?;
-
-            let encrypted_payload_and_signature = Self::encrypt_and_sign_payload(
-                self.config.clone(),
-                transmission_key.clone(),
-                payload,
-            )
-            .map_err(|e| KSMRError::SecretManagerCreationError(e.to_string()))?;
+            let (mut transmission_key, request) = build_request(self)?;
 
             // Use custom post function if provided (for testing/mocking), otherwise use default HTTP client
-            keeper_response = if let Some(custom_post_fn) = &self.custom_post_function {
-                custom_post_fn(
-                    url.clone(),
-                    transmission_key.clone(),
-                    encrypted_payload_and_signature.clone(),
-                )?
+            let keeper_response = if let Some(custom_post_fn) = &self.custom_post_function {
+                custom_post_fn(url.clone(), transmission_key.clone(), request)?
             } else {
                 self.process_post_request(
                     url.clone(),
                     &mut transmission_key,
-                    encrypted_payload_and_signature.clone(),
+                    request,
                     true,
+                    cache_policy,
                 )?
             };
 
             if keeper_response.status_code == 200 {
+                if cache_policy == CachePolicy::RequireLive
+                    && keeper_response.http_response.as_deref()
+                        == Some(KsmHttpResponse::CACHED_RESPONSE_MARKER)
+                {
+                    return Err(KSMRError::HTTPError(format!(
+                        "A live response is required for {path}"
+                    )));
+                }
                 info!("Successfully Made API call to {}", path);
                 // let keeper_result;
                 let keeper_result = if keeper_response.data.is_empty() {
@@ -1643,11 +1681,16 @@ impl SecretsManager {
         Ok(secrets_manager_response)
     }
 
-    fn fetch_and_decrypt_folders(&mut self) -> Result<Vec<KeeperFolder>, KSMRError> {
+    fn fetch_and_decrypt_folders(
+        &mut self,
+        data_for: Option<&str>,
+        cache_policy: CachePolicy,
+    ) -> Result<Vec<FetchedFolder>, KSMRError> {
         let payload = self
             .clone()
             .prepare_get_payload(self.config.clone(), None)?;
-        let decrypted_response_bytes = self.post_query("get_folders".to_string(), &payload)?;
+        let decrypted_response_bytes =
+            self.post_query_with_cache_policy("get_folders", &payload, cache_policy)?;
         let decrypted_response_string = bytes_to_string(&decrypted_response_bytes)?;
 
         let decrypted_response_dict =
@@ -1676,14 +1719,14 @@ impl SecretsManager {
             return Ok(Vec::new());
         }
 
-        let mut folders: Vec<KeeperFolder> = Vec::new();
+        let mut folders = Vec::new();
         for folder in &folders_resp {
             let folder_uid = folder
                 .get("folderUid")
                 .and_then(|v| v.as_str())
                 .unwrap_or("unknown")
                 .to_string();
-            let result: Result<KeeperFolder, KSMRError> = (|| {
+            let result: Result<FetchedFolder, KSMRError> = (|| {
                 let folder_obj = folder
                     .as_object()
                     .ok_or_else(|| {
@@ -1708,19 +1751,14 @@ impl SecretsManager {
                     let folder_key_bytes = utils::base64_to_bytes(&folder_key_string)?;
                     _folder_key = CryptoUtils::decrypt_aes(&folder_key_bytes, &app_key)?;
                 } else {
-                    let shared_folder_key = self
-                        .clone()
-                        .get_shared_folder_key(
-                            folders.clone(),
-                            folders_resp.clone(),
-                            folder_parent.clone(),
-                        )
-                        .ok_or_else(|| {
-                            KSMRError::RecordDataError(
-                                "Folder data inconsistent - unable to locate shared folder"
-                                    .to_string(),
-                            )
-                        })?;
+                    let shared_folder_key =
+                        Self::get_shared_folder_key(&folders, &folders_resp, &folder_parent)
+                            .ok_or_else(|| {
+                                KSMRError::RecordDataError(
+                                    "Folder data inconsistent - unable to locate shared folder"
+                                        .to_string(),
+                                )
+                            })?;
                     let folder_key_bytes = utils::base64_to_bytes(&folder_key_string)?;
                     // GCM-wrapped subfolder keys are 60 bytes (12-byte nonce + 32-byte key + 16-byte
                     // tag); legacy CBC-wrapped keys are 64 bytes (16-byte IV + 48-byte padded
@@ -1729,20 +1767,23 @@ impl SecretsManager {
                     if folder_key_bytes.len() == 60 {
                         use_gcm = true;
                         _folder_key =
-                            CryptoUtils::decrypt_aes(&folder_key_bytes, &shared_folder_key)?;
+                            CryptoUtils::decrypt_aes(&folder_key_bytes, shared_folder_key)?;
                     } else {
                         _folder_key =
-                            CryptoUtils::decrypt_aes_cbc(&folder_key_bytes, &shared_folder_key)?;
+                            CryptoUtils::decrypt_aes_cbc(&folder_key_bytes, shared_folder_key)?;
                     }
                 }
-                // The folder name itself is decrypted inside KeeperFolder::new (dispatching on
-                // use_gcm there) - only the key needs fixing up here before we hand it off.
                 _folder_key = match _folder_key.len() {
                     32 => _folder_key,
                     _ => unpad_aes_cbc(&_folder_key)?,
                 };
-                let folder_ = KeeperFolder::new(&folder_obj, _folder_key, use_gcm)?;
-                Ok(folder_)
+                let (folder, data) = KeeperFolder::new_with_data(&folder_obj, _folder_key, use_gcm);
+                let data = if data_for == Some(folder.folder_uid.as_str()) {
+                    data
+                } else {
+                    None
+                };
+                Ok(FetchedFolder { folder, data })
             })();
             match result {
                 Ok(f) => folders.push(f),
@@ -1752,52 +1793,34 @@ impl SecretsManager {
         Ok(folders)
     }
 
-    fn get_shared_folder_key(
-        self,
-        folders: Vec<KeeperFolder>,
-        response_folders: Vec<Value>,
-        parent: String,
-    ) -> Option<Vec<u8>> {
-        let mut parent_copy = parent.clone();
+    fn get_shared_folder_key<'a>(
+        folders: &'a [FetchedFolder],
+        response_folders: &[Value],
+        parent: &str,
+    ) -> Option<&'a [u8]> {
+        let mut parent_uid = parent;
+        let mut visited = HashSet::new();
         loop {
-            let parent_folder = response_folders
-                .clone()
-                .into_iter()
-                .filter(|folder_value| {
-                    // Entries come from the server, so an entry without a string folderUid
-                    // is not a match. It must not panic the walk for every other folder.
-                    folder_value
-                        .as_object()
-                        .and_then(|folder| folder.get("folderUid"))
-                        .and_then(|uid| uid.as_str())
-                        == Some(parent_copy.as_str())
-                })
-                .collect::<Vec<serde_json::Value>>();
-            if parent_folder.is_empty() {
-                return None;
-            }
-
-            let parent_folder = parent_folder.first().unwrap().as_object().unwrap();
-            let parents_parent = match parent_folder.get("parent") {
-                Some(uid_val) => match uid_val.as_str() {
-                    Some(uid) => uid.to_string(),
-                    None => "".to_string(),
-                },
-                None => "".to_string(),
-            };
-            if !parents_parent.is_empty() {
-                parent_copy = parents_parent;
-            } else {
-                let shared_folder = folders
+            let parent_folder =
+                response_folders
                     .iter()
-                    .filter(|folder| folder.folder_uid == parent_copy)
-                    .cloned()
-                    .collect::<Vec<KeeperFolder>>();
-
-                if shared_folder.is_empty() {
-                    return None;
-                } else {
-                    return Some(shared_folder.first().unwrap().folder_key.to_vec());
+                    .filter_map(Value::as_object)
+                    .find(|folder| {
+                        folder.get("folderUid").and_then(Value::as_str) == Some(parent_uid)
+                    })?;
+            match parent_folder.get("parent").and_then(Value::as_str) {
+                Some(ancestor) if !ancestor.is_empty() => {
+                    if !visited.insert(parent_uid) {
+                        return None;
+                    }
+                    parent_uid = ancestor;
+                }
+                _ => {
+                    return folders
+                        .iter()
+                        .map(|entry| &entry.folder)
+                        .find(|folder| folder.folder_uid == parent_uid)
+                        .map(|folder| folder.folder_key.as_slice());
                 }
             }
         }
@@ -1814,8 +1837,8 @@ impl SecretsManager {
     /// * `HTTPError` - If the API request fails
     /// * `CryptoError` - If folder decryption fails
     pub fn get_folders(&mut self) -> Result<Vec<KeeperFolder>, KSMRError> {
-        let folders = self.fetch_and_decrypt_folders()?;
-        Ok(folders)
+        let folders = self.fetch_and_decrypt_folders(None, CachePolicy::AllowFallback)?;
+        Ok(folders.into_iter().map(|entry| entry.folder).collect())
     }
 
     fn get_secrets_full_response_with_options(
@@ -2280,9 +2303,10 @@ impl SecretsManager {
     fn prepare_update_payload(
         &mut self,
         folder_uid: String,
-        folder_name: String,
-        folder_key: Vec<u8>,
+        folder_name: &str,
+        folder_key: &[u8],
         use_gcm: bool,
+        folder_data: FolderData,
     ) -> Result<UpdateFolderPayload, KSMRError> {
         let client_version = KEEPER_SECRETS_MANAGER_SDK_CLIENT_ID.to_string();
         let client_id = match self.config.get(ConfigKeys::KeyClientId)? {
@@ -2290,16 +2314,13 @@ impl SecretsManager {
             None => Err(KSMRError::StorageError("Client ID not found".to_string()))?,
         };
 
-        let mut keeper_folder: HashMap<_, _> = HashMap::new();
-        keeper_folder.insert("name".to_string(), Value::String(folder_name));
-        let folder_data_json = dict_to_json(&keeper_folder)?;
-        let folder_data_bytes = utils::string_to_bytes(&folder_data_json);
+        let folder_data_json = folder_data.into_renamed_json(folder_name)?;
 
-        // Use the same cipher the folder was created with (KSM-1063)
+        // Use the folder's current cipher.
         let encrypted_folder_data = if use_gcm {
-            CryptoUtils::encrypt_aes_gcm(&folder_data_bytes, &folder_key, None)?
+            CryptoUtils::encrypt_aes_gcm(folder_data_json.as_bytes(), folder_key, None)?
         } else {
-            CryptoUtils::encrypt_aes_cbc(&folder_data_bytes, &folder_key, None)?
+            CryptoUtils::encrypt_aes_cbc(folder_data_json.as_bytes(), folder_key, None)?
         };
         let payload_data = CryptoUtils::bytes_to_url_safe_str(&encrypted_folder_data);
 
@@ -2310,11 +2331,14 @@ impl SecretsManager {
 
     /// Updates a folder's name in the Keeper vault.
     ///
+    /// Reads current folder data before each update attempt. Changes only the name in that data.
+    /// The read and the update require live responses.
+    ///
     /// # Arguments
     ///
     /// * `folder_uid` - UID of the folder to update
     /// * `folder_name` - New name for the folder
-    /// * `folders` - Current list of folders (typically from `get_folders()`)
+    /// * `folders` - A list from `get_folders()` to check the target, or an empty vector
     ///
     /// # Returns
     ///
@@ -2322,8 +2346,9 @@ impl SecretsManager {
     ///
     /// # Errors
     ///
-    /// * `HTTPError` - If the API request fails
+    /// * `HTTPError` - If the API request fails or returns a cached response
     /// * `CryptoError` - If encryption fails
+    /// * `RecordDataError` - If the folder key or data is not available
     pub fn update_folder(
         &mut self,
         folder_uid: impl AsRef<str>,
@@ -2331,36 +2356,47 @@ impl SecretsManager {
         folders: Vec<KeeperFolder>,
     ) -> Result<String, KSMRError> {
         let folder_uid = folder_uid.as_ref();
-        let folders_copy = match folders.is_empty() {
-            true => self.get_folders()?,
-            false => folders,
-        };
-
-        let mut folder_key = Vec::new();
-        let mut use_gcm = false;
-        for folder in folders_copy {
-            if folder.folder_uid == folder_uid {
-                folder_key = folder.folder_key.to_vec();
-                use_gcm = folder.use_gcm;
-                break;
-            }
-        }
-
-        if folder_key.is_empty() {
-            return Err(KSMRError::RecordDataError(format!(
+        let key_not_found = || {
+            KSMRError::RecordDataError(format!(
                 "unable to update folder-  folder key for {} not found",
                 folder_uid
-            )));
+            ))
         };
+        if !folders.is_empty() {
+            folders
+                .into_iter()
+                .find(|folder| folder.folder_uid == folder_uid)
+                .filter(|folder| !folder.folder_key.is_empty())
+                .ok_or_else(key_not_found)?;
+        }
 
-        let update_payload = self.prepare_update_payload(
-            folder_uid.to_string(),
-            folder_name.clone(),
-            folder_key.clone(),
-            use_gcm,
+        let build_request = |client: &mut Self| {
+            let FetchedFolder { folder, data } = client
+                .fetch_and_decrypt_folders(Some(folder_uid), CachePolicy::RequireLive)?
+                .into_iter()
+                .find(|entry| entry.folder.folder_uid == folder_uid)
+                .filter(|entry| !entry.folder.folder_key.is_empty())
+                .ok_or_else(key_not_found)?;
+            let folder_data = data.ok_or_else(|| {
+                KSMRError::RecordDataError(format!(
+                    "unable to update folder-  folder data for {} could not be read",
+                    folder_uid
+                ))
+            })?;
+            let update_payload = client.prepare_update_payload(
+                folder_uid.to_string(),
+                &folder_name,
+                &folder.folder_key,
+                folder.use_gcm,
+                folder_data,
+            )?;
+            client.prepare_signed_request(&update_payload)
+        };
+        self.post_query_with_request_builder(
+            "update_folder",
+            CachePolicy::RequireLive,
+            build_request,
         )?;
-
-        let _resp = self.post_query("update_folder".to_string(), &update_payload)?;
         Ok("updated folder".to_string())
     }
 

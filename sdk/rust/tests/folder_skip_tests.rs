@@ -10,7 +10,9 @@ use keeper_secrets_manager_core::enums::KvStoreType;
 use keeper_secrets_manager_core::storage::{InMemoryKeyValueStorage, KeyValueStorage};
 use keeper_secrets_manager_core::utils::bytes_to_base64;
 use serde_json::{json, Value};
-use std::sync::{Mutex, Once};
+use std::sync::{mpsc, Mutex, Once};
+use std::thread;
+use std::time::Duration;
 
 const ROOT_UID: &str = "root-uid";
 const CHILD_UID: &str = "child-uid";
@@ -150,6 +152,36 @@ fn wrong_type_and_bad_key_entries_are_skipped_and_the_rest_are_returned() {
     );
 
     assert_eq!(uids(&mut sm), vec![ROOT_UID, CHILD_UID]);
+}
+
+#[test]
+fn folder_rename_skips_unrelated_parent_cycle() {
+    let [app_key, root_key, child_key, parent_key] =
+        std::array::from_fn(|_| CryptoUtils::generate_encryption_key_bytes());
+    let root = root_folder(&app_key, &root_key);
+    let folders = client_listing(&app_key, vec![root.clone()])
+        .get_folders()
+        .expect("Read the initial folder list");
+    assert_eq!(folders.len(), 1);
+
+    let mut child = child_folder(&root_key, &child_key);
+    child["parent"] = json!("cycle-parent");
+    let mut parent = child_folder(&root_key, &parent_key);
+    parent["folderUid"] = json!("cycle-parent");
+    parent["parent"] = json!(CHILD_UID);
+
+    let (sender, receiver) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        let mut sm = client_listing(&app_key, vec![child, parent, root]);
+        let result = sm.update_folder(ROOT_UID, "Renamed".to_string(), folders);
+        sender.send(result).unwrap();
+    });
+
+    let result = receiver
+        .recv_timeout(Duration::from_secs(5))
+        .expect("The folder rename did not complete");
+    worker.join().unwrap();
+    assert_eq!(result.expect("Rename the folder"), "updated folder");
 }
 
 static CAPTURED: Mutex<Vec<String>> = Mutex::new(Vec::new());

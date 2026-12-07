@@ -768,6 +768,9 @@ pub struct KsmHttpResponse {
 }
 
 impl KsmHttpResponse {
+    /// Identifies a response from the disaster recovery cache.
+    pub(crate) const CACHED_RESPONSE_MARKER: &'static str = "Cached response (re-encrypted)";
+
     /// Constructor for `KsmHttpResponse`
     pub fn new(status_code: u16, data: Vec<u8>, http_response: String) -> Self {
         KsmHttpResponse {

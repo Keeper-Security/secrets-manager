@@ -548,7 +548,7 @@ for result in &results {
 
 ### Disaster Recovery Caching
 
-Automatically cache responses and fall back to cached data on network failures:
+Only `get_secret` requests use the disaster recovery cache. If the network is not available, `get_secrets` can use the last cached response.
 
 ```rust
 use keeper_secrets_manager_core::caching;
