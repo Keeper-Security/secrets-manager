@@ -10,7 +10,7 @@
 // Contact: sm@keepersecurity.com
 //
 
-use std::{collections::HashMap, str::FromStr};
+use std::{collections::HashMap, fmt, str::FromStr};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Error;
@@ -20,7 +20,7 @@ use serde_json::Value;
 use crate::utils::PasswordOptions;
 use crate::{custom_error::KSMRError, enums::Country, enums::StandardFieldTypeEnum, utils};
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct KeeperField {
     #[serde(rename(serialize = "type", deserialize = "field_type"))]
@@ -33,6 +33,16 @@ pub struct KeeperField {
     pub required: bool,
     #[serde(default = "default_boolean")]
     pub privacy_screen: bool,
+}
+
+impl fmt::Debug for KeeperField {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeeperField")
+            .field("field_type", &self.field_type)
+            .field("required", &self.required)
+            .field("privacy_screen", &self.privacy_screen)
+            .finish_non_exhaustive()
+    }
 }
 
 impl KeeperField {
@@ -198,7 +208,7 @@ impl PasswordComplexity {
     }
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize)]
 pub struct Password {
     /// ```ignore
     ///     use keeper_secrets_manager_core::dto::field_structs;
@@ -218,6 +228,19 @@ pub struct Password {
     #[serde(default = "default_boolean")]
     privacy_screen: bool,
     complexity: Option<PasswordComplexity>,
+}
+
+// Use explicit Debug implementations to omit password and key values.
+impl std::fmt::Debug for Password {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Password").finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for KeyPair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeyPair").finish_non_exhaustive()
+    }
 }
 
 impl Password {
@@ -1282,7 +1305,7 @@ impl BankAccounts {
     }
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KeyPair {
     public_key: Option<String>,  // Public key
@@ -3034,5 +3057,68 @@ mod tests {
     fn record_field_null_becomes_empty_array() {
         let v = field_value(Value::Null);
         assert_eq!(v, json!([]));
+    }
+}
+
+#[cfg(test)]
+mod debug_redaction_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn assert_field_values_are_hidden(field: &KeeperField, markers: &[&str]) {
+        for out in [format!("{field:?}"), format!("{field:#?}")] {
+            assert!(out.contains(&field.field_type));
+            for &marker in markers {
+                assert!(!out.contains(marker), "Debug includes a field value.");
+            }
+        }
+    }
+
+    #[cfg(feature = "password-gen")]
+    #[test]
+    fn password_constructor_redacts_debug_but_preserves_json() {
+        let marker = "password-field-marker";
+        let field = Password::new(marker.to_string(), None, None, None, None, None).unwrap();
+
+        assert_field_values_are_hidden(&field, &[marker]);
+        let data = serde_json::to_value(&field).unwrap();
+        assert_eq!(data["type"], "password");
+        assert_eq!(data["value"], json!([marker]));
+    }
+
+    #[test]
+    fn key_pairs_constructor_redacts_debug_but_preserves_json() {
+        let public = "public-key-field-marker";
+        let private = "private-key-field-marker";
+        let pair = KeyPair::new(Some(public.to_string()), Some(private.to_string()));
+        let field = KeyPairs::new(vec![pair], None, false, false);
+
+        assert_field_values_are_hidden(&field, &[public, private]);
+        let data = serde_json::to_value(&field).unwrap();
+        assert_eq!(data["type"], "keyPair");
+        assert_eq!(
+            data["value"],
+            json!([{ "publicKey": public, "privateKey": private }])
+        );
+    }
+
+    #[test]
+    fn password_debug_does_not_print_value() {
+        let password: Password =
+            serde_json::from_str(r#"{"field_type":"password","value":["pw-marker-9f3"]}"#).unwrap();
+        for out in [format!("{password:?}"), format!("{password:#?}")] {
+            assert!(!out.contains("pw-marker-9f3"), "leaked: {out}");
+        }
+    }
+
+    #[test]
+    fn key_pair_debug_does_not_print_keys() {
+        let public = "public-marker-1a";
+        let private = "private-marker-2b";
+        let pair = KeyPair::new(Some(public.to_string()), Some(private.to_string()));
+        for out in [format!("{pair:?}"), format!("{pair:#?}")] {
+            assert!(!out.contains(public));
+            assert!(!out.contains(private));
+        }
     }
 }

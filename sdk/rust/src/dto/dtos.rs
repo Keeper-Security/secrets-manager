@@ -32,10 +32,11 @@ use crate::{
 };
 
 use super::field_structs::KeeperField;
+use super::secret_bytes::SecretBytes;
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Clone, Default)]
 pub struct Record {
-    pub record_key_bytes: Vec<u8>,
+    pub record_key_bytes: SecretBytes,
     pub uid: String,
     pub title: String,
     pub record_type: String,
@@ -46,9 +47,54 @@ pub struct Record {
     pub revision: Option<i64>,
     pub is_editable: bool,
     pub folder_uid: String,
-    pub folder_key_bytes: Option<Vec<u8>>,
+    pub folder_key_bytes: Option<SecretBytes>,
     pub inner_folder_uid: Option<String>,
     pub links: Vec<HashMap<String, Value>>, // GraphSync linked records (v16.7.0+)
+}
+
+// Hand-written allowlists: a field added later stays out of the output until
+// someone adds it here on purpose. Do not switch these back to derive(Debug).
+impl fmt::Debug for Record {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Record")
+            .field("uid", &self.uid)
+            .field("record_type", &self.record_type)
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for KeeperFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeeperFile")
+            .field("uid", &self.uid)
+            .field("file_type", &self.file_type)
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for KeeperFolder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeeperFolder")
+            .field("folder_uid", &self.folder_uid)
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for Folder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Folder")
+            .field("uid", &self.uid)
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for SecretsManagerResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SecretsManagerResponse")
+            .field("records", &self.records.len())
+            .field("folders", &self.folders.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Record {
@@ -176,7 +222,7 @@ impl Record {
                 .get("innerFolderUid")
                 .and_then(Value::as_str)
                 .map(|s| s.to_string()),
-            record_key_bytes,
+            record_key_bytes: record_key_bytes.into(),
             folder_key_bytes: None,
             links,
         })
@@ -609,7 +655,7 @@ impl Record {
                 let record_key_encrypted = utils::base64_to_bytes(record_key_str)?;
                 match CryptoUtils::decrypt_aes(&record_key_encrypted, secret_key) {
                     Ok(record_key_bytes) => {
-                        record.record_key_bytes = record_key_bytes;
+                        record.record_key_bytes = record_key_bytes.into();
                     }
                     Err(err) => {
                         let error_msg = format!(
@@ -623,7 +669,7 @@ impl Record {
             }
         } else {
             // Single Record Share
-            record.record_key_bytes = secret_key.to_vec();
+            record.record_key_bytes = secret_key.into();
         }
 
         let mut decrypted_data = HashMap::new();
@@ -688,7 +734,7 @@ impl Record {
         if let Some(uid) = folder_uid {
             if !uid.trim().is_empty() {
                 record.folder_uid = uid.clone();
-                record.folder_key_bytes = Some(secret_key.to_vec());
+                record.folder_key_bytes = Some(secret_key.into());
             }
         }
 
@@ -1401,7 +1447,7 @@ impl KeeperRecordLink {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct KeeperFile {
     // Define the fields of KeeperFile here
     file_key: String,
@@ -1427,7 +1473,7 @@ pub struct KeeperFile {
     pub(crate) http_client: Option<reqwest::blocking::Client>,
 
     f: HashMap<String, Value>,
-    record_key_bytes: Vec<u8>,
+    record_key_bytes: SecretBytes,
 }
 
 #[allow(clippy::inherent_to_string)]
@@ -1688,7 +1734,7 @@ impl KeeperFile {
             skip_ssl_verify: false,
             http_client: None,
             f: file_dict.clone(),
-            record_key_bytes,
+            record_key_bytes: record_key_bytes.into(),
         };
 
         // Extract metadata if present
@@ -1788,9 +1834,9 @@ impl KeeperFile {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct KeeperFolder {
-    pub folder_key: Vec<u8>,
+    pub folder_key: SecretBytes,
     pub folder_uid: String,
     pub parent_uid: String,
     pub name: String,
@@ -1804,7 +1850,7 @@ impl KeeperFolder {
         use_gcm: bool,
     ) -> Result<Self, KSMRError> {
         let mut folder = KeeperFolder {
-            folder_key,
+            folder_key: folder_key.into(),
             folder_uid: String::new(),
             parent_uid: String::new(),
             name: String::new(),
@@ -1919,9 +1965,9 @@ impl KeeperFolder {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 pub struct Folder {
-    key: Vec<u8>,
+    key: SecretBytes,
     pub uid: String,
     parent_uid: String,
     name: String,
@@ -1932,7 +1978,7 @@ pub struct Folder {
 impl Folder {
     pub fn new_from_json(folder_dict: HashMap<String, Value>, secret_key: &[u8]) -> Option<Self> {
         let mut folder = Folder {
-            key: vec![],
+            key: SecretBytes::default(),
             uid: String::new(),
             parent_uid: String::new(),
             name: String::new(),
@@ -1947,7 +1993,7 @@ impl Folder {
                 let folder_key_bytes = utils::base64_to_bytes(folder_key_enc).unwrap();
                 match CryptoUtils::decrypt_aes(&folder_key_bytes, secret_key) {
                     Ok(folder_key) => {
-                        folder.key = folder_key;
+                        folder.key = folder_key.into();
 
                         if let Some(Value::Array(records)) = folder_dict.get("records") {
                             for record in records {
@@ -1982,7 +2028,7 @@ impl Folder {
         Some(folder)
     }
 
-    pub fn get_folder_key(&self) -> Vec<u8> {
+    pub fn get_folder_key(&self) -> SecretBytes {
         self.key.clone()
     }
 
@@ -2020,7 +2066,7 @@ impl AppData {
     }
 }
 
-#[derive(Serialize, Deserialize, Debug, Default)]
+#[derive(Default)]
 pub struct SecretsManagerResponse {
     pub app_data: AppData,
     pub folders: Vec<Folder>,
@@ -2308,7 +2354,7 @@ mod tests {
             skip_ssl_verify: false,
             http_client: None,
             f: HashMap::new(),
-            record_key_bytes: vec![],
+            record_key_bytes: vec![].into(),
         }
     }
 
@@ -2374,5 +2420,134 @@ mod tests {
             file.skip_ssl_verify,
             "permissive mode: skip_ssl_verify must be true"
         );
+    }
+}
+
+#[cfg(test)]
+mod debug_redaction_tests {
+    use super::*;
+
+    const KEY: [u8; 4] = [241, 242, 243, 244];
+    const PASSWORD: &str = "pw-marker-9f3";
+    const RAW_JSON: &str = "raw-json-marker-7c1";
+    const DICT_VALUE: &str = "dict-marker-4b2";
+
+    fn assert_no_secret_text(out: &str) {
+        for needle in ["241", "242", PASSWORD, RAW_JSON, DICT_VALUE] {
+            assert!(!out.contains(needle), "Debug output leaked {needle}: {out}");
+        }
+    }
+
+    fn sample_record() -> Record {
+        let mut dict = HashMap::new();
+        dict.insert("secret".to_string(), Value::String(DICT_VALUE.to_string()));
+        Record {
+            record_key_bytes: KEY.to_vec().into(),
+            uid: "REC_UID".to_string(),
+            record_type: "login".to_string(),
+            raw_json: RAW_JSON.to_string(),
+            record_dict: dict,
+            password: Some(PASSWORD.to_string()),
+            folder_key_bytes: Some(KEY.to_vec().into()),
+            ..Default::default()
+        }
+    }
+
+    fn sample_file() -> KeeperFile {
+        let mut meta = HashMap::new();
+        meta.insert("secret".to_string(), Value::String(DICT_VALUE.to_string()));
+        KeeperFile {
+            file_key: RAW_JSON.to_string(),
+            metadata_dict: meta,
+            data: PASSWORD.as_bytes().to_vec(),
+            uid: "FILE_UID".to_string(),
+            file_type: "text/plain".to_string(),
+            title: String::new(),
+            name: String::new(),
+            last_modified: 0,
+            size: 0,
+            url: None,
+            thumbnail_url: None,
+            proxy_url: None,
+            skip_ssl_verify: false,
+            http_client: None,
+            f: HashMap::new(),
+            record_key_bytes: KEY.to_vec().into(),
+        }
+    }
+
+    #[test]
+    fn record_debug_prints_uid_only() {
+        let record = sample_record();
+        for out in [format!("{record:?}"), format!("{record:#?}")] {
+            assert!(out.contains("REC_UID"));
+            assert_no_secret_text(&out);
+        }
+    }
+
+    #[test]
+    fn vec_of_records_debug_prints_uid_only() {
+        let records = vec![sample_record(), sample_record()];
+        for out in [format!("{records:?}"), format!("{records:#?}")] {
+            assert!(out.contains("REC_UID"));
+            assert_no_secret_text(&out);
+        }
+    }
+
+    #[test]
+    fn keeper_file_debug_prints_uid_and_type_only() {
+        let file = sample_file();
+        assert_eq!(
+            format!("{file:?}"),
+            r#"KeeperFile { uid: "FILE_UID", file_type: "text/plain", .. }"#
+        );
+        assert_eq!(
+            format!("{file:#?}"),
+            "KeeperFile {\n    uid: \"FILE_UID\",\n    file_type: \"text/plain\",\n    ..\n}"
+        );
+    }
+
+    #[test]
+    fn keeper_folder_debug_prints_uid_only() {
+        let folder = KeeperFolder {
+            folder_key: KEY.to_vec().into(),
+            folder_uid: "FOLDER_UID".to_string(),
+            parent_uid: String::new(),
+            name: RAW_JSON.to_string(),
+            use_gcm: false,
+        };
+        for out in [format!("{folder:?}"), format!("{folder:#?}")] {
+            assert!(out.contains("FOLDER_UID"));
+            assert_no_secret_text(&out);
+        }
+    }
+
+    #[test]
+    fn folder_debug_prints_uid_only() {
+        let mut data = HashMap::new();
+        data.insert("secret".to_string(), Value::String(DICT_VALUE.to_string()));
+        let folder = Folder {
+            key: KEY.to_vec().into(),
+            uid: "FOLDER_UID".to_string(),
+            parent_uid: String::new(),
+            name: RAW_JSON.to_string(),
+            data,
+            folder_records: vec![],
+        };
+        for out in [format!("{folder:?}"), format!("{folder:#?}")] {
+            assert!(out.contains("FOLDER_UID"));
+            assert_no_secret_text(&out);
+        }
+    }
+
+    #[test]
+    fn secrets_manager_response_debug_prints_no_secret_text() {
+        let response = SecretsManagerResponse {
+            records: vec![sample_record()],
+            ..Default::default()
+        };
+        for out in [format!("{response:?}"), format!("{response:#?}")] {
+            assert_no_secret_text(&out);
+        }
     }
 }

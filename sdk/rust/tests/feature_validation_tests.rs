@@ -123,7 +123,7 @@ mod feature_validation_tests {
             is_editable: true,
             folder_uid: "folder-uid".to_string(),
             inner_folder_uid: None,
-            record_key_bytes: vec![0; 32],
+            record_key_bytes: vec![0; 32].into(),
             folder_key_bytes: None,
             links: vec![],
         };
@@ -168,7 +168,7 @@ mod feature_validation_tests {
                 is_editable: true,
                 folder_uid: "folder-uid".to_string(),
                 inner_folder_uid: None,
-                record_key_bytes: vec![0; 32],
+                record_key_bytes: vec![0; 32].into(),
                 folder_key_bytes: None,
                 links: vec![],
             });
@@ -238,7 +238,7 @@ mod feature_validation_tests {
             is_editable: true,
             folder_uid: "folder-uid".to_string(),
             inner_folder_uid: None,
-            record_key_bytes: vec![0; 32],
+            record_key_bytes: vec![0; 32].into(),
             folder_key_bytes: None,
             links: vec![
                 [("recordUid".to_string(), json!("linked-record-1"))].into(),
@@ -335,7 +335,7 @@ mod feature_validation_tests {
                     CryptoUtils::encrypt_aes_gcm(&response_bytes, &transmission_key.key, None)?;
 
                 // Manually save to cache like caching_post_function would
-                let mut cache_data = transmission_key.key.clone();
+                let mut cache_data = transmission_key.key.to_vec();
                 cache_data.extend_from_slice(&encrypted_response);
                 keeper_secrets_manager_core::caching::save_cache(&cache_data).ok();
 
@@ -377,7 +377,7 @@ mod feature_validation_tests {
             is_editable: true,
             folder_uid: "folder-uid".to_string(),
             inner_folder_uid: None,
-            record_key_bytes: vec![0; 32],
+            record_key_bytes: vec![0; 32].into(),
             folder_key_bytes: None,
             links: vec![],
         };
@@ -396,7 +396,7 @@ mod feature_validation_tests {
             is_editable: false,
             folder_uid: "folder-uid".to_string(),
             inner_folder_uid: None,
-            record_key_bytes: vec![0; 32],
+            record_key_bytes: vec![0; 32].into(),
             folder_key_bytes: None,
             links: vec![],
         };
@@ -425,7 +425,7 @@ mod feature_validation_tests {
             is_editable: true,
             folder_uid: "parent-folder-uid".to_string(),
             inner_folder_uid: Some("inner-folder-123".to_string()),
-            record_key_bytes: vec![0; 32],
+            record_key_bytes: vec![0; 32].into(),
             folder_key_bytes: None,
             links: vec![],
         };
@@ -518,7 +518,7 @@ mod feature_validation_tests {
             is_editable: true,
             folder_uid: "folder-uid".to_string(),
             inner_folder_uid: None,
-            record_key_bytes: vec![0; 32],
+            record_key_bytes: vec![0; 32].into(),
             folder_key_bytes: None,
             links: vec![],
         };
@@ -1043,7 +1043,7 @@ mod feature_validation_tests {
 
         let shared_folder_key = CryptoUtils::generate_encryption_key_bytes();
         let parent = KeeperFolder {
-            folder_key: shared_folder_key.clone(),
+            folder_key: shared_folder_key.clone().into(),
             folder_uid: "classic-shared-uid".to_string(),
             parent_uid: String::new(),
             name: "Classic Shared".to_string(),
