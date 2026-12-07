@@ -375,6 +375,8 @@ pub struct SecretsManager {
     pub cache: KSMCache,
     pub proxy_url: Option<String>,
     custom_post_function: Option<CustomPostFunction>,
+    #[cfg(test)]
+    default_post_for_test: Option<CustomPostFunction>,
     /// Optional sleep override for throttle backoff (defaults to `std::thread::sleep`); tests
     /// inject a no-op/recording sleeper via [`SecretsManager::set_custom_sleep_function`].
     custom_sleep_function: Option<CustomSleepFunction>,
@@ -396,6 +398,8 @@ impl Clone for SecretsManager {
             cache: self.cache.clone(),
             proxy_url: self.proxy_url.clone(),
             custom_post_function: self.custom_post_function.clone(),
+            #[cfg(test)]
+            default_post_for_test: self.default_post_for_test.clone(),
             custom_sleep_function: self.custom_sleep_function.clone(),
             http_client: self.http_client.clone(),
         }
@@ -466,6 +470,8 @@ impl SecretsManager {
             cache: KSMCache::None,
             proxy_url: client_options.proxy_url.clone(),
             custom_post_function: client_options.custom_post_function,
+            #[cfg(test)]
+            default_post_for_test: None,
             custom_sleep_function: None,
             http_client: None, // built after SSL/proxy config is resolved
         };
@@ -1016,6 +1022,11 @@ impl SecretsManager {
         Ok(proxy)
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_default_post_for_test(&mut self, post: CustomPostFunction) {
+        self.default_post_for_test = Some(post);
+    }
+
     /// `_verify_ssl_certificates` is accepted for API compatibility but ignored;
     /// TLS verification is controlled by `verify_ssl_certs` set in `SecretsManager::new()`.
     pub fn post_function(
@@ -1025,6 +1036,11 @@ impl SecretsManager {
         encrypted_payload_and_signature: EncryptedPayload,
         _verify_ssl_certificates: bool,
     ) -> Result<KsmHttpResponse, KSMRError> {
+        #[cfg(test)]
+        if let Some(post) = &self.default_post_for_test {
+            return post(url, transmission_key, encrypted_payload_and_signature);
+        }
+
         let authorization_signature_string = format!(
             "Signature {}",
             bytes_to_base64(encrypted_payload_and_signature.signature.as_bytes())
@@ -1497,11 +1513,13 @@ impl SecretsManager {
     fn fetch_and_decrypt_secrets(
         &mut self,
         query_options: QueryOptions,
+        cache_policy: CachePolicy,
     ) -> Result<SecretsManagerResponse, KSMRError> {
         let payload = self
             .clone()
             .prepare_get_payload(self.config.clone(), Some(query_options))?;
-        let decrypted_response_bytes = self.post_query("get_secret".to_string(), &payload)?;
+        let decrypted_response_bytes =
+            self.post_query_with_cache_policy("get_secret", &payload, cache_policy)?;
         let decrypted_response_string = bytes_to_string(&decrypted_response_bytes)?;
 
         let decrypted_response_dict =
@@ -1917,13 +1935,14 @@ impl SecretsManager {
     fn get_secrets_full_response_with_options(
         &mut self,
         query_options: QueryOptions,
+        cache_policy: CachePolicy,
     ) -> Result<SecretsManagerResponse, KSMRError> {
-        let query_options_clone = query_options.clone();
         let mut secrets_manager_response =
-            self.fetch_and_decrypt_secrets(query_options_clone.clone())?;
+            self.fetch_and_decrypt_secrets(query_options.clone(), cache_policy)?;
 
         if secrets_manager_response.just_bound {
-            secrets_manager_response = self.fetch_and_decrypt_secrets(query_options_clone)?;
+            secrets_manager_response =
+                self.fetch_and_decrypt_secrets(query_options, cache_policy)?;
         }
 
         if let Some(warnings) = &secrets_manager_response.warnings {
@@ -1962,7 +1981,7 @@ impl SecretsManager {
         query_options: QueryOptions,
     ) -> Result<Vec<Record>, KSMRError> {
         let secrets_manager_response =
-            self.get_secrets_full_response_with_options(query_options)?;
+            self.get_secrets_full_response_with_options(query_options, CachePolicy::AllowFallback)?;
 
         let mut records = secrets_manager_response.records;
 
@@ -1990,9 +2009,7 @@ impl SecretsManager {
         uid_array: Vec<String>,
     ) -> Result<SecretsManagerResponse, KSMRError> {
         let query_options = QueryOptions::new(uid_array, Vec::new());
-        let secrets_manager_response =
-            self.get_secrets_full_response_with_options(query_options)?;
-        Ok(secrets_manager_response)
+        self.get_secrets_full_response_with_options(query_options, CachePolicy::AllowFallback)
     }
 
     /// Retrieves secrets from the Keeper vault.
@@ -3473,7 +3490,9 @@ impl SecretsManager {
         record_data_json_str: String,
     ) -> Result<String, KSMRError> {
         let options = self.write_lookup_options(&[folder_uid.to_string()]);
-        let response = self.get_secrets_full_response_with_options(options)?;
+        // Keep this lookup out of the offline cache and require the current folder key.
+        let response =
+            self.get_secrets_full_response_with_options(options, CachePolicy::RequireLive)?;
         let folder_key = response
             .folders
             .iter()
