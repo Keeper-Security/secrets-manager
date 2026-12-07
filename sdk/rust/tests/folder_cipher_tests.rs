@@ -253,6 +253,9 @@ fn create_read_rename_round_trip_stays_cbc() {
             .1
             .clone()
     };
+    assert_eq!(created["folderUid"].as_str(), Some(new_uid.as_str()));
+    assert_eq!(created["sharedFolderUid"].as_str(), Some(ROOT_UID));
+    assert_eq!(created["parentUid"].as_str(), Some(""));
     let wrapped_key =
         CryptoUtils::url_safe_str_to_bytes(created["sharedFolderKey"].as_str().unwrap()).unwrap();
     *response.lock().unwrap() = json!({
