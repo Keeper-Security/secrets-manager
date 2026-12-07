@@ -166,10 +166,10 @@ fn get_folders_reads_gcm_and_cbc_subfolders() {
     assert_eq!(folders.len(), 3);
     assert_eq!(by_uid(GCM_UID).name, "Gcm Child");
     assert!(by_uid(GCM_UID).use_gcm);
-    assert_eq!(by_uid(GCM_UID).folder_key, gcm_key);
+    assert_eq!(by_uid(GCM_UID).folder_key.as_slice(), gcm_key.as_slice());
     assert_eq!(by_uid(CBC_UID).name, "Cbc Sub");
     assert!(!by_uid(CBC_UID).use_gcm);
-    assert_eq!(by_uid(CBC_UID).folder_key, cbc_key);
+    assert_eq!(by_uid(CBC_UID).folder_key.as_slice(), cbc_key.as_slice());
 }
 
 /// AC3: renaming a subfolder writes the cipher the folder already uses.
