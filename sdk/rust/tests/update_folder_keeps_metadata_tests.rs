@@ -19,6 +19,7 @@ use keeper_secrets_manager_core::custom_error::KSMRError;
 use keeper_secrets_manager_core::dto::dtos::KeeperFolder;
 use keeper_secrets_manager_core::dto::{EncryptedPayload, KsmHttpResponse, TransmissionKey};
 use keeper_secrets_manager_core::enums::KvStoreType;
+use keeper_secrets_manager_core::keeper_globals::MAX_THROTTLE_RETRIES;
 use keeper_secrets_manager_core::storage::{InMemoryKeyValueStorage, KeyValueStorage};
 use keeper_secrets_manager_core::utils::bytes_to_base64;
 use serde::Deserialize;
@@ -67,12 +68,39 @@ struct MockVault {
     get_folders_calls: Arc<AtomicUsize>,
 }
 
-/// Serves `folders` for `get_folders` and records the decrypted body of every
-/// `update_folder` request. A cached reply contains the folder list.
 fn mock_vault(
     app_key: &[u8],
     folders: Vec<Value>,
     cached_endpoint: Option<&'static str>,
+) -> MockVault {
+    mock_vault_with_response(app_key, move |endpoint, key, _| {
+        let cached = cached_endpoint == Some(endpoint);
+        let body = if endpoint == "get_folders" || cached {
+            json!({"folders": folders})
+        } else {
+            json!({"status": "success"})
+        };
+        let mut response = encrypted_response(key, &body)?;
+        response.http_response = cached.then(|| "Cached response (re-encrypted)".to_string());
+        Ok(response)
+    })
+}
+
+fn encrypted_response(key: &TransmissionKey, body: &Value) -> Result<KsmHttpResponse, KSMRError> {
+    Ok(KsmHttpResponse {
+        status_code: 200,
+        data: CryptoUtils::encrypt_aes_gcm(body.to_string().as_bytes(), &key.key, None)?,
+        http_response: None,
+    })
+}
+
+/// Records each update and passes the attempt index for each endpoint to `respond`.
+fn mock_vault_with_response(
+    app_key: &[u8],
+    respond: impl Fn(&str, &TransmissionKey, usize) -> Result<KsmHttpResponse, KSMRError>
+        + Send
+        + Sync
+        + 'static,
 ) -> MockVault {
     let update_requests = Arc::new(Mutex::new(Vec::new()));
     let get_folders_calls = Arc::new(AtomicUsize::new(0));
@@ -82,33 +110,22 @@ fn mock_vault(
     let mut client_options = ClientOptions::new_client_options(test_storage(app_key));
     client_options.set_custom_post_function(
         move |url: String, transmission_key: TransmissionKey, payload: EncryptedPayload| {
-            let is_folder_read = url.ends_with("/get_folders");
-            let cached = cached_endpoint.is_some_and(|endpoint| url.ends_with(endpoint));
-            if is_folder_read {
-                calls.fetch_add(1, Ordering::SeqCst);
-            }
-            if url.ends_with("/update_folder") {
-                let plain =
-                    CryptoUtils::decrypt_aes(&payload.encrypted_payload, &transmission_key.key)?;
-                sink.lock()
-                    .unwrap()
-                    .push(serde_json::from_slice(&plain).unwrap());
-            }
-
-            let body = if is_folder_read || cached {
-                json!({"folders": folders, "records": [], "expiresOn": 0, "warnings": []})
-            } else {
-                json!({"status": "success"})
+            let endpoint = url.rsplit('/').next().unwrap();
+            let attempt = match endpoint {
+                "get_folders" => calls.fetch_add(1, Ordering::SeqCst),
+                "update_folder" => {
+                    let plain = CryptoUtils::decrypt_aes(
+                        &payload.encrypted_payload,
+                        &transmission_key.key,
+                    )?;
+                    let mut requests = sink.lock().unwrap();
+                    let attempt = requests.len();
+                    requests.push(serde_json::from_slice(&plain).unwrap());
+                    attempt
+                }
+                _ => panic!("Unexpected endpoint: {endpoint}"),
             };
-            Ok(KsmHttpResponse {
-                status_code: 200,
-                data: CryptoUtils::encrypt_aes_gcm(
-                    &body.to_string().into_bytes(),
-                    &transmission_key.key,
-                    None,
-                )?,
-                http_response: cached.then(|| "Cached response (re-encrypted)".to_string()),
-            })
+            respond(endpoint, &transmission_key, attempt)
         },
     );
     MockVault {
@@ -127,11 +144,15 @@ fn cbc_data(plain: &[u8], key: &[u8]) -> String {
 }
 
 fn root_entry(app_key: &[u8], root_key: &[u8]) -> Value {
+    root_entry_with_data(app_key, root_key, br#"{"name":"Shared"}"#)
+}
+
+fn root_entry_with_data(app_key: &[u8], root_key: &[u8], data: &[u8]) -> Value {
     let wrapped = CryptoUtils::encrypt_aes_gcm(root_key, app_key, None).unwrap();
     json!({
         "folderUid": ROOT_UID,
         "folderKey": bytes_to_base64(&wrapped),
-        "data": cbc_data(json!({"name": "Shared"}).to_string().as_bytes(), root_key),
+        "data": cbc_data(data, root_key),
     })
 }
 
@@ -312,8 +333,7 @@ fn assert_live_response_required(result: Result<String, KSMRError>, endpoint: &s
 #[test]
 fn test_update_folder_rejects_cached_read() {
     let original = folder_data("Old Name").to_string();
-    let (mut vault, _) =
-        subfolder_vault_with_cache(original.as_bytes(), true, Some("/get_folders"));
+    let (mut vault, _) = subfolder_vault_with_cache(original.as_bytes(), true, Some("get_folders"));
 
     let folders = vault
         .sm
@@ -336,7 +356,7 @@ fn test_update_folder_rejects_cached_read() {
 fn test_update_folder_rejects_cached_write_response() {
     let original = folder_data("Old Name").to_string();
     let (mut vault, sub_key) =
-        subfolder_vault_with_cache(original.as_bytes(), true, Some("/update_folder"));
+        subfolder_vault_with_cache(original.as_bytes(), true, Some("update_folder"));
 
     let result = vault
         .sm
@@ -345,6 +365,121 @@ fn test_update_folder_rejects_cached_write_response() {
     assert_live_response_required(result, "update_folder");
     assert_eq!(vault.get_folders_calls.load(Ordering::SeqCst), 1);
     assert_renamed(&vault, SUB_UID, &sub_key, true);
+}
+
+fn throttled_response() -> KsmHttpResponse {
+    KsmHttpResponse::new(403, Vec::new(), r#"{"error":"throttled"}"#.to_string())
+}
+
+fn key_rotation_response(key_id: u8) -> KsmHttpResponse {
+    KsmHttpResponse::new(
+        401,
+        Vec::new(),
+        json!({"error": "key", "key_id": key_id}).to_string(),
+    )
+}
+
+#[test]
+fn test_update_folder_refreshes_data_for_retries() {
+    let [app_key, root_key] = std::array::from_fn(|_| CryptoUtils::generate_encryption_key_bytes());
+    let colors = ["red", "blue", "green"];
+    let snapshots = colors.map(|color| {
+        let data = json!({"name": "Old Name", "color": color});
+        let folder = root_entry_with_data(&app_key, &root_key, data.to_string().as_bytes());
+        json!({"folders": [folder]})
+    });
+    let sleeps = Arc::new(AtomicUsize::new(0));
+    let recorded_sleeps = sleeps.clone();
+    let mut vault = mock_vault_with_response(&app_key, move |endpoint, key, attempt| {
+        match (endpoint, attempt) {
+            ("get_folders", 0) => encrypted_response(key, &snapshots[0]),
+            ("get_folders", 1) => {
+                assert_eq!(recorded_sleeps.load(Ordering::SeqCst), 1);
+                encrypted_response(key, &snapshots[1])
+            }
+            ("get_folders", 2) => {
+                assert_eq!(key.public_key_id, "9");
+                Ok(key_rotation_response(8))
+            }
+            ("get_folders", 3) => {
+                assert_eq!(key.public_key_id, "8");
+                encrypted_response(key, &snapshots[2])
+            }
+            ("update_folder", 0) => Ok(throttled_response()),
+            ("update_folder", 1) => Ok(key_rotation_response(9)),
+            ("update_folder", 2) => {
+                assert_eq!(key.public_key_id, "8");
+                encrypted_response(key, &json!({"status": "success"}))
+            }
+            _ => panic!("Unexpected attempt {attempt} for {endpoint}"),
+        }
+    });
+    vault.sm.set_custom_sleep_function(move |_| {
+        sleeps.fetch_add(1, Ordering::SeqCst);
+    });
+    vault
+        .sm
+        .update_folder(ROOT_UID, "New Name".to_string(), Vec::new())
+        .expect("update_folder");
+
+    assert_eq!(vault.get_folders_calls.load(Ordering::SeqCst), 4);
+    let requests = vault.update_requests.lock().unwrap();
+    assert_eq!(requests.len(), colors.len());
+    for (request, color) in requests.iter().zip(colors) {
+        assert_eq!(request["folderUid"], ROOT_UID);
+        let data: Value =
+            serde_json::from_slice(&decrypt_update_bytes(request, &root_key, false)).unwrap();
+        assert_eq!(data, json!({"name": "New Name", "color": color}));
+    }
+}
+
+#[test]
+fn test_update_folder_does_not_retry_when_refresh_fails() {
+    let [app_key, root_key] = std::array::from_fn(|_| CryptoUtils::generate_encryption_key_bytes());
+    let body = json!({"folders": [root_entry(&app_key, &root_key)]});
+    let mut vault = mock_vault_with_response(&app_key, move |endpoint, key, attempt| {
+        match (endpoint, attempt) {
+            ("get_folders", 0) => encrypted_response(key, &body),
+            ("get_folders", _) => Err(KSMRError::HTTPError("Read failed".to_string())),
+            ("update_folder", _) => Ok(throttled_response()),
+            _ => panic!("Unexpected endpoint: {endpoint}"),
+        }
+    });
+    vault.sm.set_custom_sleep_function(|_| {});
+
+    let result = vault
+        .sm
+        .update_folder(ROOT_UID, "New Name".to_string(), Vec::new());
+
+    assert!(
+        matches!(&result, Err(KSMRError::HTTPError(message)) if message == "Read failed"),
+        "expected the read error, got {result:?}"
+    );
+    assert_eq!(vault.get_folders_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(vault.update_requests.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn test_update_folder_does_not_read_after_throttle_limit() {
+    let [app_key, root_key] = std::array::from_fn(|_| CryptoUtils::generate_encryption_key_bytes());
+    let body = json!({"folders": [root_entry(&app_key, &root_key)]});
+    let mut vault = mock_vault_with_response(&app_key, move |endpoint, key, _| {
+        if endpoint == "get_folders" {
+            encrypted_response(key, &body)
+        } else {
+            Ok(throttled_response())
+        }
+    });
+    vault.sm.set_custom_sleep_function(|_| {});
+
+    let result = vault
+        .sm
+        .update_folder(ROOT_UID, "New Name".to_string(), Vec::new());
+
+    assert!(matches!(result, Err(KSMRError::Throttled(_))));
+    let attempts = MAX_THROTTLE_RETRIES as usize + 1;
+    assert_eq!(vault.get_folders_calls.load(Ordering::SeqCst), attempts);
+    assert_eq!(vault.update_requests.lock().unwrap().len(), attempts);
 }
 
 #[test]

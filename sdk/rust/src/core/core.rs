@@ -1360,57 +1360,64 @@ impl SecretsManager {
         payload: &dyn Payload,
         cache_policy: CachePolicy,
     ) -> Result<Vec<u8>, KSMRError> {
+        self.post_query_with_request_builder(path, cache_policy, |client| {
+            client.prepare_signed_request(payload)
+        })
+    }
+
+    fn prepare_signed_request(
+        &self,
+        payload: &dyn Payload,
+    ) -> Result<(TransmissionKey, EncryptedPayload), KSMRError> {
+        let transmission_key_id = self
+            .config
+            .get(ConfigKeys::KeyServerPublicKeyId)
+            .map_err(|e| KSMRError::StorageError(e.to_string()))?
+            .ok_or(KSMRError::StorageError(
+                "Error finding public key id in storage".to_string(),
+            ))?;
+        let custom_key = self
+            .config
+            .get(ConfigKeys::KeyServerPublicKey)
+            .ok()
+            .flatten();
+        let transmission_key =
+            Self::generate_transmission_key(transmission_key_id.as_str(), custom_key.as_deref())
+                .map_err(|e| KSMRError::SecretManagerCreationError(e.to_string()))?;
+        let request =
+            Self::encrypt_and_sign_payload(self.config.clone(), transmission_key.clone(), payload)
+                .map_err(|e| KSMRError::SecretManagerCreationError(e.to_string()))?;
+        Ok((transmission_key, request))
+    }
+
+    fn post_query_with_request_builder(
+        &mut self,
+        path: &str,
+        cache_policy: CachePolicy,
+        mut build_request: impl FnMut(
+            &mut Self,
+        ) -> Result<(TransmissionKey, EncryptedPayload), KSMRError>,
+    ) -> Result<Vec<u8>, KSMRError> {
         let keeper_server = get_servers(self.hostname.clone(), self.config.clone())
             .map_err(|e| KSMRError::StorageError(e.to_string()))?;
 
         let url = format!("https://{}/api/rest/sm/v1/{}", keeper_server, path);
-        let mut keeper_response: KsmHttpResponse;
-        let mut transmission_key: TransmissionKey;
         let mut retry = true;
         // Cloned once so the throttle sleeper can be invoked without borrowing `self` across
         // the later `&mut self` call to `handle_http_error`.
         let throttle_sleeper = self.custom_sleep_function.clone();
         let mut throttle_attempt: u32 = 0;
         while retry {
-            let transmission_key_id = self
-                .config
-                .get(ConfigKeys::KeyServerPublicKeyId)
-                .map_err(|e| KSMRError::StorageError(e.to_string()))?
-                .ok_or(KSMRError::StorageError(
-                    "Error finding public key id in storage".to_string(),
-                ))?;
-
-            let custom_key = self
-                .config
-                .get(ConfigKeys::KeyServerPublicKey)
-                .ok()
-                .flatten();
-
-            transmission_key = SecretsManager::generate_transmission_key(
-                transmission_key_id.as_str(),
-                custom_key.as_deref(),
-            )
-            .map_err(|e| KSMRError::SecretManagerCreationError(e.to_string()))?;
-
-            let encrypted_payload_and_signature = Self::encrypt_and_sign_payload(
-                self.config.clone(),
-                transmission_key.clone(),
-                payload,
-            )
-            .map_err(|e| KSMRError::SecretManagerCreationError(e.to_string()))?;
+            let (mut transmission_key, request) = build_request(self)?;
 
             // Use custom post function if provided (for testing/mocking), otherwise use default HTTP client
-            keeper_response = if let Some(custom_post_fn) = &self.custom_post_function {
-                custom_post_fn(
-                    url.clone(),
-                    transmission_key.clone(),
-                    encrypted_payload_and_signature.clone(),
-                )?
+            let keeper_response = if let Some(custom_post_fn) = &self.custom_post_function {
+                custom_post_fn(url.clone(), transmission_key.clone(), request)?
             } else {
                 self.process_post_request(
                     url.clone(),
                     &mut transmission_key,
-                    encrypted_payload_and_signature.clone(),
+                    request,
                     true,
                     cache_policy,
                 )?
@@ -2296,7 +2303,7 @@ impl SecretsManager {
     fn prepare_update_payload(
         &mut self,
         folder_uid: String,
-        folder_name: String,
+        folder_name: &str,
         folder_key: &[u8],
         use_gcm: bool,
         folder_data: FolderData,
@@ -2307,7 +2314,7 @@ impl SecretsManager {
             None => Err(KSMRError::StorageError("Client ID not found".to_string()))?,
         };
 
-        let folder_data_json = folder_data.into_renamed_json(&folder_name)?;
+        let folder_data_json = folder_data.into_renamed_json(folder_name)?;
 
         // Use the folder's current cipher.
         let encrypted_folder_data = if use_gcm {
@@ -2324,8 +2331,8 @@ impl SecretsManager {
 
     /// Updates a folder's name in the Keeper vault.
     ///
-    /// Reads current folder data before it sends the update. The update keeps the other fields.
-    /// Both requests require a live response.
+    /// Reads current folder data before each update attempt. Changes only the name in that data.
+    /// The read and the update require live responses.
     ///
     /// # Arguments
     ///
@@ -2363,31 +2370,32 @@ impl SecretsManager {
                 .ok_or_else(key_not_found)?;
         }
 
-        let FetchedFolder { folder, data } = self
-            .fetch_and_decrypt_folders(Some(folder_uid), CachePolicy::RequireLive)?
-            .into_iter()
-            .find(|entry| entry.folder.folder_uid == folder_uid)
-            .filter(|entry| !entry.folder.folder_key.is_empty())
-            .ok_or_else(key_not_found)?;
-        let folder_data = data.ok_or_else(|| {
-            KSMRError::RecordDataError(format!(
-                "unable to update folder-  folder data for {} could not be read",
-                folder_uid
-            ))
-        })?;
-
-        let update_payload = self.prepare_update_payload(
-            folder_uid.to_string(),
-            folder_name,
-            &folder.folder_key,
-            folder.use_gcm,
-            folder_data,
-        )?;
-
-        self.post_query_with_cache_policy(
+        let build_request = |client: &mut Self| {
+            let FetchedFolder { folder, data } = client
+                .fetch_and_decrypt_folders(Some(folder_uid), CachePolicy::RequireLive)?
+                .into_iter()
+                .find(|entry| entry.folder.folder_uid == folder_uid)
+                .filter(|entry| !entry.folder.folder_key.is_empty())
+                .ok_or_else(key_not_found)?;
+            let folder_data = data.ok_or_else(|| {
+                KSMRError::RecordDataError(format!(
+                    "unable to update folder-  folder data for {} could not be read",
+                    folder_uid
+                ))
+            })?;
+            let update_payload = client.prepare_update_payload(
+                folder_uid.to_string(),
+                &folder_name,
+                &folder.folder_key,
+                folder.use_gcm,
+                folder_data,
+            )?;
+            client.prepare_signed_request(&update_payload)
+        };
+        self.post_query_with_request_builder(
             "update_folder",
-            &update_payload,
             CachePolicy::RequireLive,
+            build_request,
         )?;
         Ok("updated folder".to_string())
     }
