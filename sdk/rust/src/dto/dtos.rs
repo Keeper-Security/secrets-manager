@@ -1518,8 +1518,13 @@ impl KeeperFile {
         let mut client_builder =
             reqwest::blocking::Client::builder().danger_accept_invalid_certs(self.skip_ssl_verify);
         if let Some(ref proxy_url) = self.proxy_url {
+            // Keep proxy_url out of the message. It can hold the proxy password.
             let url = reqwest::Url::parse(proxy_url).map_err(|e| {
-                KSMRError::FileError(format!("Invalid proxy URL '{}': {}", proxy_url, e))
+                KSMRError::FileError(format!(
+                    "Invalid proxy_url: {}. Use an HTTP or HTTPS proxy URL. \
+                     Credentials are optional. Example: http://user:pass@host:port",
+                    e
+                ))
             })?;
             let mut proxy = reqwest::Proxy::all(proxy_url)
                 .map_err(|e| KSMRError::FileError(format!("Failed to configure proxy: {}", e)))?;
@@ -2407,6 +2412,29 @@ mod tests {
         assert!(copied_none.proxy_url.is_none());
     }
 
+    #[test]
+    fn test_resolve_http_client_error_names_proxy_url_and_omits_the_url() {
+        for url in [
+            "http://usr:Zq9xK#w@127.0.0.1:9",
+            "http://usr:Zq9xK/w@127.0.0.1:9",
+            "http://usr:Zq9xK@[::1:80",
+            "http://usr:Zq9xK@127.0.0.1:99999",
+        ] {
+            let file = make_test_file(Some(url.to_string()));
+            let msg = match file.resolve_http_client() {
+                Ok(_) => panic!("expected a parse error for {url}"),
+                Err(err) => err.to_string(),
+            };
+            assert!(msg.contains("proxy_url"), "message: {msg}");
+            assert!(
+                msg.contains("Example: http://user:pass@host:port"),
+                "message: {msg}"
+            );
+            assert!(!msg.contains("Zq9xK"), "message leaks the password: {msg}");
+            assert!(!msg.contains("usr"), "message leaks the user name: {msg}");
+        }
+    }
+
     /// Regression test for KSM-933: verify_ssl_certs (positive-sense) and
     /// skip_ssl_verify (negative-sense) have opposite conventions. Propagation
     /// from SecretsManager to KeeperFile must negate — not copy directly.
@@ -2482,7 +2510,7 @@ mod tests {
     fn test_folder_records_skips_undecodable_record_and_keeps_the_rest() {
         let key = CryptoUtils::generate_random_bytes(32);
         let folder = Folder {
-            key: key.clone(),
+            key: key.clone().into(),
             uid: "folder-uid".to_string(),
             parent_uid: String::new(),
             name: String::new(),
