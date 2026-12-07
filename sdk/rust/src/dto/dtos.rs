@@ -2510,7 +2510,7 @@ mod tests {
     fn test_folder_records_skips_undecodable_record_and_keeps_the_rest() {
         let key = CryptoUtils::generate_random_bytes(32);
         let folder = Folder {
-            key: key.clone(),
+            key: key.clone().into(),
             uid: "folder-uid".to_string(),
             parent_uid: String::new(),
             name: String::new(),
