@@ -2682,7 +2682,8 @@ impl SecretsManager {
     ///
     /// * `create_options` - Options specifying parent folder and optional subfolder
     /// * `folder_name` - Name for the new folder
-    /// * `folders` - A classic folder list from `get_folders()`, or an empty vector
+    /// * `folders` - A classic folder list from `get_folders()`, or an empty vector. The call
+    ///   always reads `get_folders` and refuses a parent that the server does not list there.
     ///
     /// # Returns
     ///
@@ -2692,20 +2693,32 @@ impl SecretsManager {
     ///
     /// * `HTTPError` - If the API request fails
     /// * `CryptoError` - If encryption fails
+    /// * `RecordDataError` - If the parent is not a classic folder in the live listing
     pub fn create_folder(
         &mut self,
         create_options: CreateOptions,
         folder_name: String,
         folders: Vec<KeeperFolder>,
     ) -> Result<String, KSMRError> {
-        let folders_copy = match folders.is_empty() {
-            true => self.get_folders()?,
-            false => folders,
+        // A caller-supplied list does not prove the parent is a classic folder, because an NSF
+        // folder can be copied into a `KeeperFolder` by hand. Check the parent against the live
+        // classic list, as `delete_folder` does. Do not skip this read when `folders` is not empty.
+        let live_folders = self.get_folders()?;
+        let parent_uid = create_options.folder_uid.as_str();
+        let shared_folder_data = if folders.is_empty() {
+            live_folders
+                .into_iter()
+                .find(|folder| folder.folder_uid == parent_uid)
+        } else {
+            folders
+                .into_iter()
+                .find(|folder| folder.folder_uid == parent_uid)
+                .filter(|folder| {
+                    live_folders
+                        .iter()
+                        .any(|live| live.folder_uid == folder.folder_uid)
+                })
         };
-
-        let shared_folder_data = folders_copy
-            .into_iter()
-            .find(|folder| folder.folder_uid == create_options.folder_uid);
 
         let shared_folder = match shared_folder_data {
             Some(shared) => shared,

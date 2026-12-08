@@ -1050,16 +1050,43 @@ mod feature_validation_tests {
             use_gcm: false,
         };
 
+        // create_folder reads the live classic list, so the mock must list the parent.
+        let app_key = CryptoUtils::generate_encryption_key_bytes();
+        let name_data = CryptoUtils::encrypt_aes_cbc(
+            &json!({ "name": "Classic Shared" }).to_string().into_bytes(),
+            &shared_folder_key,
+            None,
+        )
+        .expect("encrypt folder name");
+        let parent_entry = root_folder_entry(
+            "classic-shared-uid",
+            &app_key,
+            &shared_folder_key,
+            &name_data,
+        );
+        let folders_body = json!({ "folders": [parent_entry], "records": [] }).to_string();
+
         let captured: Arc<Mutex<Option<serde_json::Value>>> = Arc::new(Mutex::new(None));
         let sink = captured.clone();
-        let mut client_options =
-            ClientOptions::new_client_options(create_test_storage().expect("storage"));
+        let mut storage = create_test_storage().expect("storage");
+        storage
+            .set(
+                ConfigKeys::KeyAppKey,
+                keeper_secrets_manager_core::utils::bytes_to_base64(&app_key),
+            )
+            .expect("set app key");
+        let mut client_options = ClientOptions::new_client_options(storage);
         client_options.set_custom_post_function(
-            move |_url: String, transmission_key: TransmissionKey, payload: EncryptedPayload| {
+            move |url: String, transmission_key: TransmissionKey, payload: EncryptedPayload| {
                 let plain =
                     CryptoUtils::decrypt_aes(&payload.encrypted_payload, &transmission_key.key)?;
                 *sink.lock().unwrap() = serde_json::from_slice(&plain).ok();
-                let response = json!({"status": "success"}).to_string().into_bytes();
+                let response = if url.ends_with("get_folders") {
+                    folders_body.clone()
+                } else {
+                    json!({"status": "success"}).to_string()
+                }
+                .into_bytes();
                 Ok(KsmHttpResponse {
                     status_code: 200,
                     data: CryptoUtils::encrypt_aes_gcm(&response, &transmission_key.key, None)?,

@@ -46,6 +46,7 @@ All notable changes to this project will be documented in this file.
 
 - **KSM-1055**: NSF folders are read-only. Pass `classic_folders` from `get_folders_with_options` to the classic folder write methods.
 - **KSM-1055**: `delete_folder` checks `get_folders` first and sends only classic subfolder UIDs. It returns `access_denied` for a classic shared root and `doesnt_exist` for an unlisted UID, including an NSF folder. If the lookup fails, the SDK deletes nothing.
+- **KSM-1055**: `create_folder` always reads `get_folders` and returns an error if the parent folder is not in that list. A caller that passes a folder list now sends one extra `get_folders` request. A caller that passes an empty list sends the same requests as before. Update test code that queues mock responses for `create_folder`.
 
 ## [17.4.0]
 
