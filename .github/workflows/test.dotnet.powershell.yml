@@ -121,3 +121,12 @@ jobs:
             echo "The import failed for a reason other than the manifest version." >&2
             exit 1
           fi
+
+      - name: Run the SDK on .NET Framework 4.8
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          dotnet build ./NetFrameworkSmoke/NetFrameworkSmoke.csproj --configuration Release
+          if ($LASTEXITCODE -ne 0) { throw "The build of NetFrameworkSmoke failed with exit code $LASTEXITCODE" }
+          & ./NetFrameworkSmoke/bin/Release/net48/NetFrameworkSmoke.exe
+          if ($LASTEXITCODE -ne 0) { throw "NetFrameworkSmoke failed with exit code $LASTEXITCODE" }
