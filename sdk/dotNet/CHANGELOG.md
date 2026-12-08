@@ -24,7 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- KSM-879 - Added automatic throttle retry with exponential backoff. On HTTP 403 `{"error":"throttled"}`, `PostQuery` now retries up to 5 times with exponentially increasing delays (11s, 22s, 44s, 88s, 176s) plus 0–25% jitter (one-sided, so the delay always meets or exceeds the floor), honoring `retry_after` from the response when present; a typed `KeeperThrottleException` is thrown once retries are exhausted. `KeeperHttpResponse` now carries the HTTP `StatusCode` so the retry is gated on 403. Existing key-rotation retry behavior is unchanged.
+- KSM-879 - Added automatic throttle retry with exponential backoff. The SDK retries a request up to 5 times when the backend answers HTTP 429 or HTTP 403 with `{"error":"throttled"}`. The waits are 11s, 22s, 44s, 88s, and 176s, plus 0 to 25% jitter. A wait is never shorter than its base. A `retry_after` value above 0 in the response replaces the base, with a cap of 176s. The SDK writes a `WARNING` line to standard error before each wait. After the last retry, the SDK throws `KeeperThrottleException`, which extends `Exception`. To change or end a wait, pass a `throttleSleep` function as the fifth argument of the `SecretsManagerOptions` constructor. `KeeperHttpResponse` now carries the HTTP `StatusCode`, and the retry uses it. Existing key-rotation retry behavior is unchanged.
 
 ### Breaking Changes
 
