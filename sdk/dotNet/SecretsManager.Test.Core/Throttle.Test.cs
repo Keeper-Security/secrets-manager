@@ -451,7 +451,9 @@ namespace SecretsManager.Test
 
             Assert.That(secrets.Records, Is.Empty);
             Assert.That(script.Calls, Is.EqualTo(2));
-            Assert.That(text, Does.Contain("stop-wait"));
+            Assert.That(text, Does.Contain("Fetch after binding failed: InvalidOperationException"));
+            // The log line holds the exception type only. It never holds the exception message.
+            Assert.That(text, Does.Not.Contain("stop-wait"));
         }
 
         // --- real HTTP through PostFunction ---
