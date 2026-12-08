@@ -24,6 +24,12 @@ namespace SecretsManager.Test
             Dictionary<string, string> captured = null;
             QueryFunction query = (url, tk, payload, proxy) =>
             {
+                if (url.EndsWith("/get_folders"))
+                {
+                    // The check before the write reads the live tree, so the parent must be listed as a classic shared folder.
+                    var root = FolderEntry(parentUid, CryptoUtils.Encrypt(parentKey, new byte[32]), CryptoUtils.Encrypt(NameJson("parent"), parentKey, true), null);
+                    return Task.FromResult(Ok(tk, new { folders = new[] { root } }));
+                }
                 var json = CryptoUtils.Decrypt(payload.Payload, tk.Key);
                 captured = JsonUtils.ParseJson<Dictionary<string, string>>(json);
                 var data = CryptoUtils.Encrypt(CryptoUtils.StringToBytes("{}"), tk.Key);
@@ -95,11 +101,11 @@ namespace SecretsManager.Test
                 if (url.EndsWith("/create_folder")) created = body;
                 if (url.EndsWith("/update_folder")) updated = body;
                 if (!url.EndsWith("/get_folders")) return Ok(tk, new { });
-                var folders = new[]
-                {
-                    FolderEntry(RootUid, CryptoUtils.Encrypt(rootKey, appKey), CryptoUtils.Encrypt(NameJson("root"), rootKey, true), null),
-                    FolderEntry(SubUid, CryptoUtils.WebSafe64ToBytes(created["sharedFolderKey"]), CryptoUtils.WebSafe64ToBytes(created["data"]), RootUid),
-                };
+                var rootEntry = FolderEntry(RootUid, CryptoUtils.Encrypt(rootKey, appKey), CryptoUtils.Encrypt(NameJson("root"), rootKey, true), null);
+                // The check before the write also reads the tree before the create, when the subfolder does not exist yet.
+                var folders = created == null
+                    ? new[] { rootEntry }
+                    : new[] { rootEntry, FolderEntry(SubUid, CryptoUtils.WebSafe64ToBytes(created["sharedFolderKey"]), CryptoUtils.WebSafe64ToBytes(created["data"]), RootUid) };
                 return Ok(tk, new { folders });
             });
             var root = new KeeperFolder(rootKey, RootUid, null, "root");

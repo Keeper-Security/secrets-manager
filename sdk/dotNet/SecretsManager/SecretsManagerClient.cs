@@ -1066,17 +1066,7 @@ namespace SecretsManager
             }
 
             var (listing, appKey, _) = await FetchFoldersResponse(options);
-            var entries = new Dictionary<string, SecretsManagerResponseFolder>();
-            var conflicted = new HashSet<string>();
-            foreach (var f in listing.folders ?? Array.Empty<SecretsManagerResponseFolder>())
-            {
-                var parent = string.IsNullOrEmpty(f.parent) ? null : f.parent;
-                if (entries.TryGetValue(f.folderUid, out var seen) && (string.IsNullOrEmpty(seen.parent) ? null : seen.parent) != parent)
-                {
-                    conflicted.Add(f.folderUid);
-                }
-                entries[f.folderUid] = f;
-            }
+            var (entries, conflicted) = IndexFolders(listing);
 
             var rootOf = new Dictionary<string, string>();
             foreach (var uid in folderUids.Distinct())
@@ -1117,6 +1107,24 @@ namespace SecretsManager
             return results.ToArray();
         }
 
+        // Indexes a raw get_folders reply by UID. The last entry of a UID wins, and an empty parent counts as
+        // no parent. A UID that the reply lists with two different parents is marked as conflicted.
+        private static (Dictionary<string, SecretsManagerResponseFolder> Entries, HashSet<string> Conflicted) IndexFolders(SecretsManagerResponse listing)
+        {
+            var entries = new Dictionary<string, SecretsManagerResponseFolder>();
+            var conflicted = new HashSet<string>();
+            foreach (var f in listing.folders ?? Array.Empty<SecretsManagerResponseFolder>())
+            {
+                var parent = string.IsNullOrEmpty(f.parent) ? null : f.parent;
+                if (entries.TryGetValue(f.folderUid, out var seen) && (string.IsNullOrEmpty(seen.parent) ? null : seen.parent) != parent)
+                {
+                    conflicted.Add(f.folderUid);
+                }
+                entries[f.folderUid] = f;
+            }
+            return (entries, conflicted);
+        }
+
         // Returns the root UID of a listed folder, or null when the UID is not listed, has conflicting parent
         // entries, or sits in a parent cycle or a chain with a missing parent.
         private static string FindRoot(string uid, Dictionary<string, SecretsManagerResponseFolder> entries, HashSet<string> conflicted)
@@ -1135,6 +1143,32 @@ namespace SecretsManager
                 }
                 current = entry.parent;
             }
+        }
+
+        // Reads the live folder tree. Returns a UID that the SDK cannot confirm as part of a classic shared
+        // folder, or null when it confirms every UID. A UID is not confirmed when it is not listed, has
+        // conflicting parents, or sits in a parent cycle. It is also not confirmed when its root is not a
+        // confirmed classic shared folder. When allowRoot is false, a top-level folder is not confirmed either,
+        // and the SDK sends no get_secret request for it. The root check is the check that DeleteFolder uses.
+        // The caller's folder list is not used, because get_folders cannot mark an NSF (Keeper Drive) folder.
+        private static async Task<string> FirstUnconfirmedFolder(SecretsManagerOptions options, bool allowRoot, params string[] folderUids)
+        {
+            var (listing, appKey, _) = await FetchFoldersResponse(options);
+            var (entries, conflicted) = IndexFolders(listing);
+
+            var rootOf = new Dictionary<string, string>();
+            foreach (var uid in folderUids)
+            {
+                var root = FindRoot(uid, entries, conflicted);
+                if (root == null || (!allowRoot && root == uid))
+                {
+                    return uid;
+                }
+                rootOf[uid] = root;
+            }
+
+            var confirmed = await ConfirmClassicRoots(options, entries, appKey, rootOf.Values.Distinct().ToArray());
+            return folderUids.FirstOrDefault(uid => !confirmed.Contains(rootOf[uid]));
         }
 
         private static async Task<HashSet<string>> ConfirmClassicRoots(SecretsManagerOptions options, Dictionary<string, SecretsManagerResponseFolder> entries, byte[] appKey, string[] rootUids)
@@ -1281,10 +1315,15 @@ namespace SecretsManager
         }
 
         /// <summary>
-        /// Refuses to create a folder in an NSF (Keeper Drive) folder, but only when it can tell that the folder is NSF.
-        /// The default folder list from <c>GetFolders(options)</c> marks no folder as NSF, so the check applies
-        /// only to a list from <c>GetFolders(options, true)</c>. The server stays the authorization control.
+        /// Creates a folder in a classic shared folder. The SDK does not create a folder in an NSF (Keeper Drive) folder.
         /// </summary>
+        /// <remarks>
+        /// A folder that the list from <c>GetFolders(options, true)</c> marks as NSF makes the call fail before any request.
+        /// For every other folder, the SDK reads the folder tree again before it writes.
+        /// It sends the request only for a classic shared folder, and it checks the shared folder and the parent subfolder.
+        /// If it cannot confirm this, it throws an exception and sends no <c>create_folder</c> request.
+        /// The server stays the authorization control.
+        /// </remarks>
         public static async Task<string> CreateFolder(SecretsManagerOptions options, CreateOptions createOptions, string folderName, KeeperFolder[] folders = null)
         {
             folders ??= await GetFolders(options);
@@ -1304,15 +1343,29 @@ namespace SecretsManager
             }
 
             var payload = PrepareCreateFolderPayload(options.Storage, createOptions, folderName, sharedFolder.FolderKey);
+
+            // The folder list in use may not mark an NSF folder, so read the folder tree again right before the write.
+            var unconfirmed = await FirstUnconfirmedFolder(options, true, createOptions.FolderUid, targetUid);
+            if (unconfirmed != null)
+            {
+                throw new Exception($"Unable to create folder - the SDK cannot confirm that folder {unconfirmed} is in a classic shared folder. The SDK creates a folder only in a classic shared folder.");
+            }
+
             await PostQuery(options, "create_folder", payload);
             return payload.folderUid;
         }
 
         /// <summary>
-        /// Refuses to rename a folder in an NSF (Keeper Drive) folder, but only when it can tell that the folder is NSF.
-        /// The default folder list from <c>GetFolders(options)</c> marks no folder as NSF, so the check applies
-        /// only to a list from <c>GetFolders(options, true)</c>. The server stays the authorization control.
+        /// Renames a subfolder of a classic shared folder. The SDK does not rename a classic shared folder or an NSF (Keeper Drive) folder.
         /// </summary>
+        /// <remarks>
+        /// A folder that the list from <c>GetFolders(options, true)</c> marks as NSF makes the call fail before any request.
+        /// For every other folder, the SDK reads the folder tree again before it writes.
+        /// It sends the request only when the folder is a subfolder of a classic shared folder.
+        /// A top-level folder fails this check, and the SDK sends no get_secret request for it.
+        /// If the SDK cannot confirm this, it throws an exception and sends no <c>update_folder</c> request.
+        /// The server stays the authorization control.
+        /// </remarks>
         public static async Task UpdateFolder(SecretsManagerOptions options, string folderUid, string folderName, KeeperFolder[] folders = null)
         {
             folders ??= await GetFolders(options);
@@ -1337,6 +1390,13 @@ namespace SecretsManager
             }
 
             var payload = PrepareUpdateFolderPayload(options.Storage, folderUid, folderName, sharedFolder.FolderKey, sharedFolder.UseGcm, sharedFolder.Data);
+
+            // The folder list in use may not mark an NSF folder, so read the folder tree again right before the write.
+            if (await FirstUnconfirmedFolder(options, false, folderUid) != null)
+            {
+                throw new Exception($"Unable to update folder - the SDK cannot confirm that folder {folderUid} is a subfolder of a classic shared folder. The SDK updates only a subfolder of a classic shared folder.");
+            }
+
             await PostQuery(options, "update_folder", payload);
         }
 
