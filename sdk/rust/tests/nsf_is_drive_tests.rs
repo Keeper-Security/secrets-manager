@@ -4,7 +4,7 @@ use keeper_secrets_manager_core::config_keys::ConfigKeys;
 use keeper_secrets_manager_core::core::{ClientOptions, SecretsManager};
 use keeper_secrets_manager_core::crypto::CryptoUtils;
 use keeper_secrets_manager_core::custom_error::KSMRError;
-use keeper_secrets_manager_core::dto::dtos::RecordCreate;
+use keeper_secrets_manager_core::dto::dtos::{KeeperFolder, RecordCreate};
 use keeper_secrets_manager_core::dto::payload::{CreateOptions, FolderOptions};
 use keeper_secrets_manager_core::dto::{EncryptedPayload, KsmHttpResponse, TransmissionKey};
 use keeper_secrets_manager_core::enums::KvStoreType;
@@ -370,6 +370,34 @@ fn update_folder_refuses_an_nsf_folder() {
         let result = sm.update_folder("nsf", "Renamed".to_string(), folders);
         assert!(matches!(result, Err(KSMRError::RecordDataError(_))));
     }
+    assert_eq!(count(&requests, "update_folder"), 0);
+}
+
+#[test]
+fn folder_writes_refuse_a_keeper_folder_copied_from_an_nsf_folder() {
+    let (mut sm, requests) = client_with_classic_and_nsf();
+    let listing = sm
+        .get_folders_with_options(FolderOptions::default().include_nsf(true))
+        .expect("list folders");
+    let nsf = &listing.nsf_folders[0];
+    let copied = || KeeperFolder {
+        folder_key: nsf.folder_key.clone(),
+        folder_uid: nsf.folder_uid.clone(),
+        parent_uid: String::new(),
+        name: nsf.name.clone(),
+        use_gcm: true,
+    };
+
+    let created = sm.create_folder(
+        CreateOptions::new("nsf".to_string(), None),
+        "New".to_string(),
+        vec![copied()],
+    );
+    assert!(matches!(created, Err(KSMRError::RecordDataError(_))));
+    assert_eq!(count(&requests, "create_folder"), 0);
+
+    let updated = sm.update_folder("nsf", "Renamed".to_string(), vec![copied()]);
+    assert!(matches!(updated, Err(KSMRError::RecordDataError(_))));
     assert_eq!(count(&requests, "update_folder"), 0);
 }
 
