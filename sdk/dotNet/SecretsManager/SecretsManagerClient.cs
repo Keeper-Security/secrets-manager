@@ -9,8 +9,6 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 
-[assembly: System.Runtime.CompilerServices.InternalsVisibleTo("SecretsManager.Test.Core")]
-
 namespace SecretsManager
 {
     using GetRandomBytesFunction = Func<int, byte[]>;
@@ -32,10 +30,21 @@ namespace SecretsManager
         public QueryFunction QueryFunction { get; }
         public string ProxyUrl { get; }
 
-        // Override the sleep between throttle retries (primarily for tests). Defaults to Task.Delay.
+        // Replaces the wait between throttle retries. The function receives the wait in
+        // milliseconds. The default is Task.Delay. Tests use it to skip the wait. An application can
+        // use it to end a wait early. An exception that the function throws reaches the caller.
+        // One case differs. A call that binds the client for the first time sends a second request.
+        // The SDK only logs an error from that request.
         public Func<int, Task> ThrottleSleep { get; }
 
-        public SecretsManagerOptions(IKeyValueStorage storage, QueryFunction queryFunction = null, bool allowUnverifiedCertificate = false, string proxyUrl = null, Func<int, Task> throttleSleep = null)
+        public SecretsManagerOptions(IKeyValueStorage storage, QueryFunction queryFunction = null, bool allowUnverifiedCertificate = false, string proxyUrl = null)
+            : this(storage, queryFunction, allowUnverifiedCertificate, proxyUrl, null)
+        {
+        }
+
+        // Keep the constructor above as it was in earlier SDK versions. Code compiled against
+        // those versions needs that exact signature. This overload adds the throttle sleep.
+        public SecretsManagerOptions(IKeyValueStorage storage, QueryFunction queryFunction, bool allowUnverifiedCertificate, string proxyUrl, Func<int, Task> throttleSleep)
         {
             Storage = storage;
             QueryFunction = queryFunction;
@@ -91,7 +100,13 @@ namespace SecretsManager
         public bool IsError { get; }
         public int StatusCode { get; }
 
-        public KeeperHttpResponse(byte[] data, bool isError, int statusCode = 0)
+        // Keep this constructor as it was in earlier SDK versions. Code compiled against those
+        // versions needs that exact signature. The status code is 0 when the caller reports none.
+        public KeeperHttpResponse(byte[] data, bool isError) : this(data, isError, 0)
+        {
+        }
+
+        public KeeperHttpResponse(byte[] data, bool isError, int statusCode)
         {
             Data = data;
             IsError = isError;
@@ -100,8 +115,11 @@ namespace SecretsManager
     }
 
     /// <summary>
-    /// Thrown when the Keeper backend throttles requests (HTTP 403 {"error":"throttled"}) and the
-    /// SDK has exhausted its automatic retries (see throttle constants in SecretsManagerClient).
+    /// The SDK throws this exception when the backend still throttles a request after the last
+    /// retry. A throttled request is an HTTP 429 or HTTP 403 response with the body
+    /// {"error":"throttled"}. The SDK has no public base exception, so this class extends
+    /// <see cref="Exception"/>. The message states the retry count. It never includes the server
+    /// response.
     /// </summary>
     public class KeeperThrottleException : Exception
     {
@@ -588,17 +606,23 @@ namespace SecretsManager
         private const string KeyOwnerPublicKey = "appOwnerPublicKey"; // The application owner public key, to create records
         private const string KeyPrivateKey = "privateKey"; // The client's private key
 
-        // The backend throttles HTTP 403 {"error":"throttled"} per clientId+endpoint
-        // (100 requests / 10s window; memcached TTL 10s that resets on every request,
-        // so the counter only clears after 10s of silence).
+        // The SDK retries a throttled request: HTTP 429 (or HTTP 403) with the body {"error":"throttled"}.
+        // The backend counts requests in a 10 s window. The counter clears after 10 s without a request.
+        //
+        // Total wait for one call, without the request time:
+        // - Default waits: 341 s to just under 426.25 s.
+        // - Server retry_after at the cap: 880 s to just under 1100 s.
+        // No deadline bounds the total time of a call.
         private const int MaxThrottleRetries = 5;
-        private const int BaseThrottleDelaySec = 11; // 1s safety margin over the backend's 10s memcached TTL
-        private const int MaxThrottleDelaySec = 176; // cap on server-supplied retry_after (baseThrottleDelaySec * 2^4)
+        private const int BaseThrottleDelaySec = 11; // 1 s safety margin over the backend's 10 s window
+        private const int MaxThrottleDelaySec = 176; // cap on a server retry_after (BaseThrottleDelaySec * 2^4)
+        private const double MaxThrottleJitter = 0.25; // jitter is 0 to +25% of the wait
         private static readonly Random ThrottleRng = new Random();
 
-        // Jitter multiplier in [0, 0.25). One-sided so delay is always >= floor, preventing a retry
-        // before the backend's 10s memcached window expires. A settable seam so unit tests can pin it.
-        internal static Func<double> ThrottleJitter = () => ThrottleRng.NextDouble() * 0.25;
+        // Jitter multiplier in [0, MaxThrottleJitter). It is one-sided, so a wait is never shorter
+        // than its base. A retry inside the 10 s window gets a throttle response again. Unit tests
+        // can replace this function.
+        internal static Func<double> ThrottleJitter = () => ThrottleRng.NextDouble() * MaxThrottleJitter;
 
         private const string ClientIdHashTag = "KEEPER_SECRETS_MANAGER_CLIENT_ID"; // Tag for hashing the client key to client id
 
@@ -1696,16 +1720,29 @@ namespace SecretsManager
         }
 
         /// <summary>
-        /// Computes the backoff delay (milliseconds) for a 0-based attempt: retry_after seconds when
-        /// provided (&gt; 0), otherwise exponential backoff (BaseThrottleDelaySec * 2**attempt -> 11,
-        /// 22, 44, 88, 176s), capped at MaxThrottleDelaySec. A 0 to +25% jitter is then applied.
+        /// Returns true for the HTTP statuses that the SDK treats as a throttle response: 429 and
+        /// 403. The SDK does not retry a throttle body on any other status.
+        /// </summary>
+        private static bool IsThrottleStatus(int statusCode)
+        {
+            return statusCode == 429 || statusCode == 403;
+        }
+
+        /// <summary>
+        /// Returns the wait in milliseconds for a 0-based attempt. A retry_after value above 0 (in
+        /// seconds) is the base. Otherwise the base is BaseThrottleDelaySec * 2**attempt (11, 22, 44,
+        /// 88, 176 s). The base has a cap of MaxThrottleDelaySec. The method then adds a jitter of
+        /// 0 to +25%. It clamps the jitter to that range, so the wait is never shorter than its base.
         /// </summary>
         internal static int ThrottleDelayMs(int attempt, double retryAfter, double? jitter = null)
         {
             var baseSec = retryAfter > 0 ? retryAfter : BaseThrottleDelaySec * Math.Pow(2, attempt);
             if (baseSec > MaxThrottleDelaySec) baseSec = MaxThrottleDelaySec;
-            var sec = baseSec + baseSec * (jitter ?? ThrottleJitter());
-            return (int)(Math.Max(sec, 0) * 1000);
+            var jitterFraction = jitter ?? ThrottleJitter();
+            // A comparison with NaN is false, so a NaN jitter counts as 0.
+            if (!(jitterFraction > 0)) jitterFraction = 0;
+            else if (jitterFraction > MaxThrottleJitter) jitterFraction = MaxThrottleJitter;
+            return (int)((baseSec + baseSec * jitterFraction) * 1000);
         }
 
         private static async Task<byte[]> PostQuery<T>(SecretsManagerOptions options, string path, T payload)
@@ -1728,10 +1765,10 @@ namespace SecretsManager
                     : await options.QueryFunction(url, transmissionKey, encryptedPayload, options.ProxyUrl);
                 if (response.IsError)
                 {
-                    // Throttle retry with exponential backoff + jitter. Checked before key rotation
-                    // so that path is untouched, and gated on the 403 status so a non-403 response
-                    // carrying a {"error":"throttled"} body is not retried.
-                    if (response.StatusCode == 403)
+                    // Throttle retry with exponential backoff and jitter. This check runs before the
+                    // key rotation check, so the rotation path is unchanged. The SDK retries only a
+                    // throttle body on an HTTP 429 or 403 response (see IsThrottleStatus).
+                    if (IsThrottleStatus(response.StatusCode))
                     {
                         var retryAfter = ParseThrottle(response.Data);
                         if (retryAfter.HasValue)
