@@ -20,8 +20,21 @@ namespace SecretsManager.Test
             storage.SaveBytes("appKey", new byte[32]);
 
             Dictionary<string, string> updated = null;
+            var rootKey = CryptoUtils.GetRandomBytes(32);
             QueryFunction query = (url, tk, payload, proxy) =>
             {
+                if (url.EndsWith("/get_folders"))
+                {
+                    // The check before the write reads the live tree: a classic root and the subfolder with its parent.
+                    var root = new
+                    {
+                        folderUid = "rootUidRootUid00000000",
+                        folderKey = CryptoUtils.BytesToBase64(CryptoUtils.Encrypt(rootKey, new byte[32])),
+                        data = CryptoUtils.BytesToBase64(CryptoUtils.Encrypt(CryptoUtils.StringToBytes("{\"name\":\"root\"}"), rootKey, true)),
+                    };
+                    var sub = new { folderUid = "gcmSubUid000000000000", parent = "rootUidRootUid00000000", folderKey = "AAAA", data = "AAAA" };
+                    return Task.FromResult(new KeeperHttpResponse(CryptoUtils.Encrypt(JsonUtils.SerializeJson(new { folders = new object[] { root, sub } }), tk.Key), false, 200));
+                }
                 updated = JsonUtils.ParseJson<Dictionary<string, string>>(CryptoUtils.Decrypt(payload.Payload, tk.Key));
                 return Task.FromResult(new KeeperHttpResponse(CryptoUtils.Encrypt(CryptoUtils.StringToBytes("{}"), tk.Key), false, 200));
             };

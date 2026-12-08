@@ -121,7 +121,8 @@ namespace SecretsManager.Test
 
             await SecretsManagerClient.UpdateFolder(s.Options, CbcUid, "New", folders);
 
-            Assert.That(s.Calls, Is.EqualTo(new[] { "update_folder" }));
+            // One read for the check before the write, then the write.
+            Assert.That(s.Calls, Is.EqualTo(new[] { "get_folders", "update_folder" }));
             AssertOnlyNameChanged(SentFolderData(s, CbcKey, gcm: false), "New");
             var after = folders.Select(f => (f, f.FolderUid, f.ParentUid, f.Name, f.UseGcm, Key: B64(f.FolderKey), Data: f.Data == null ? null : B64(f.Data))).ToArray();
             Assert.That(after, Is.EqualTo(before));
@@ -136,7 +137,8 @@ namespace SecretsManager.Test
 
             await SecretsManagerClient.UpdateFolder(s.Options, CbcUid, "New", incomplete);
 
-            Assert.That(s.Calls, Is.EqualTo(new[] { "get_folders", "update_folder" }));
+            // One read for the refreshed data, one for the check before the write, then the write.
+            Assert.That(s.Calls, Is.EqualTo(new[] { "get_folders", "get_folders", "update_folder" }));
             AssertOnlyNameChanged(SentFolderData(s, CbcKey, gcm: false), "New");
         }
 
