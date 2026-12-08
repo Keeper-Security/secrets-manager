@@ -14,7 +14,8 @@ on:
 
 env:
   # The module requires this PowerShell version. Pin an exact release so the host does not change
-  # when the runner image changes.
+  # when the runner image changes. When you change a version here, add the hashes of its archives
+  # to .github/scripts/install-powershell.sh.
   POWERSHELL_FLOOR_VERSION: "7.6.10"
   # An older host that must reject the module with a manifest error.
   POWERSHELL_OLD_VERSION: "7.5.13"
