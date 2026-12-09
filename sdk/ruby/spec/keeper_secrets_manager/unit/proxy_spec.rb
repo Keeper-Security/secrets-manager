@@ -131,4 +131,49 @@ RSpec.describe 'Proxy Configuration' do
       }.to raise_error(ArgumentError, /proxy_url/)
     end
   end
+
+  describe 'proxy credentials in errors and logs' do
+    let(:storage) do
+      KeeperSecretsManager::Storage::InMemoryStorage.new({
+        'hostname' => 'keepersecurity.com',
+        'clientId' => Base64.strict_encode64('test-client'),
+        'appKey' => Base64.strict_encode64(SecureRandom.random_bytes(32))
+      })
+    end
+
+    it 'omits credentials from the error for a proxy_url with an unsupported scheme' do
+      expect {
+        KeeperSecretsManager.new(config: storage, proxy_url: 'socks5://proxyuser:pr0xyPassw0rd@proxy.example.com:1080')
+      }.to raise_error(ArgumentError) do |e|
+        expect(e.message).to match(/http or https URL/)
+        expect(e.message).not_to include('pr0xyPassw0rd')
+        expect(e.message).not_to include('proxyuser')
+      end
+    end
+
+    it 'omits credentials from the error for a proxy_url that fails to parse' do
+      expect {
+        KeeperSecretsManager.new(config: storage, proxy_url: 'http://proxyuser:pr0xy Passw0rd@proxy.example.com:8080')
+      }.to raise_error(ArgumentError) do |e|
+        expect(e.message).to match(/http or https URL/)
+        expect(e.message).not_to include('Passw0rd')
+        expect(e.message).not_to include('proxyuser')
+      end
+    end
+
+    it 'omits credentials from the debug log for a valid proxy_url' do
+      log = StringIO.new
+
+      KeeperSecretsManager.new(
+        config: storage,
+        proxy_url: 'http://proxyuser:pr0xyPassw0rd@proxy.example.com:8080',
+        logger: Logger.new(log),
+        log_level: Logger::DEBUG
+      )
+
+      expect(log.string).to include('proxy.example.com')
+      expect(log.string).not_to include('pr0xyPassw0rd')
+      expect(log.string).not_to include('proxyuser')
+    end
+  end
 end
