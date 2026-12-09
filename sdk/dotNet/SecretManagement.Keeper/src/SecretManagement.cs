@@ -124,11 +124,27 @@ namespace SecretManagement.Keeper
             return string.IsNullOrEmpty(field.label) ? field.type : field.label;
         }
 
+        // A field with a label comes first in the lookup order.
+        // A field with an empty label comes after it. The type is the name of this field.
+        // A field with a null or empty label and a null type has no name. A lookup skips this field.
+        private static IEnumerable<KeeperRecordField> FieldLookupOrder(IEnumerable<KeeperRecordField> fields)
+        {
+            return fields
+                .Where(x => FieldName(x) != null)
+                .OrderBy(x => string.IsNullOrEmpty(x.label) ? 1 : 0);
+        }
+
+        // This method returns the first field with this name that has a value.
+        // If no field with this name has a value, it returns the first field with this name.
+        // A name that has the same letter case as the requested name comes first.
+        // A name that has a different letter case comes after it.
         internal static KeeperRecordField FindRecordField(KeeperRecordData data, string fieldName)
         {
-            return data.fields
-                .Concat(data.custom ?? Enumerable.Empty<KeeperRecordField>())
-                .FirstOrDefault(x => FieldName(x).Equals(fieldName, StringComparison.OrdinalIgnoreCase));
+            var matches = FieldLookupOrder(data.fields.Concat(data.custom ?? Enumerable.Empty<KeeperRecordField>()))
+                .Where(x => FieldName(x).Equals(fieldName, StringComparison.OrdinalIgnoreCase))
+                .OrderBy(x => FieldName(x) == fieldName ? 0 : 1)
+                .ToList();
+            return matches.FirstOrDefault(x => x.value != null && x.value.Length > 0) ?? matches.FirstOrDefault();
         }
 
         internal static KeeperRecordField FindSettableField(KeeperRecordData data, string fieldName)
@@ -175,14 +191,19 @@ namespace SecretManagement.Keeper
                 return field?.value[0].ToString();
             }
 
-            foreach (var field in found.Data.fields.Concat(found.Data.custom))
+            foreach (var field in FieldLookupOrder(found.Data.fields.Concat(found.Data.custom)))
             {
                 if (field.type == "fileRef" || field.value.Length == 0)
                 {
                     continue;
                 }
 
-                dict[FieldName(field)] = field.value[0].ToString();
+                // Each name keeps its first value. A read of a single field also gives the first value.
+                var key = FieldName(field);
+                if (!dict.ContainsKey(key))
+                {
+                    dict[key] = field.value[0].ToString();
+                }
             }
 
             if (found.Data.notes != null) {
@@ -257,10 +278,27 @@ namespace SecretManagement.Keeper
                 return KeeperResult.Error("Set-Secret can only be used to update existing Keeper secrets");
             }
 
-            var field = FindSettableField(found.Data, parts[1]);
+            // The name Notes means the record notes, as in a read.
+            if (parts[1] == "Notes")
+            {
+                if (!(secret is string))
+                {
+                    return KeeperResult.Error($"The new value for field {parts[1]} does not match the existing type");
+                }
+
+                found.Data.notes = (string)secret;
+                return KeeperResult.Ok();
+            }
+
+            var field = FindRecordField(found.Data, parts[1]);
             if (field == null)
             {
                 return KeeperResult.Error("Set-Secret can only be used to update existing Keeper secrets");
+            }
+
+            if (field.value == null || field.value.Length == 0)
+            {
+                return KeeperResult.Error($"Set-Secret cannot update the field {parts[1]} because it has no value");
             }
 
             var fieldValueJson = (JsonElement)field.value[0];
