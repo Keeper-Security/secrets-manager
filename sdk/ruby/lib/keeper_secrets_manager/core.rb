@@ -55,15 +55,16 @@ module KeeperSecretsManager
         # Priority: explicit proxy_url parameter > HTTPS_PROXY env var > no proxy
         @proxy_url = options[:proxy_url] || ENV['HTTPS_PROXY'] || ENV['https_proxy']
 
+        # The URL can carry user:password, and URI::InvalidURIError echoes the whole
+        # string, so no error or log line below may include @proxy_url or e.message.
         if @proxy_url
+          invalid_proxy_message =
+            'Invalid proxy_url: must be a valid http or https URL with a host (e.g., http://proxy.example.com:8080)'
           begin
             proxy_uri = URI.parse(@proxy_url)
-            unless proxy_uri.is_a?(URI::HTTP) && !proxy_uri.host.to_s.empty?
-              raise ArgumentError,
-                    "Invalid proxy_url '#{@proxy_url}': must be a valid http or https URL with a host (e.g., http://proxy.example.com:8080)"
-            end
-          rescue URI::InvalidURIError => e
-            raise ArgumentError, "Invalid proxy_url '#{@proxy_url}': #{e.message}"
+            raise ArgumentError, invalid_proxy_message unless proxy_uri.is_a?(URI::HTTP) && !proxy_uri.host.to_s.empty?
+          rescue URI::InvalidURIError
+            raise ArgumentError, invalid_proxy_message
           end
         end
 
@@ -71,7 +72,7 @@ module KeeperSecretsManager
         @logger = options[:logger] || Logger.new(STDOUT)
         @logger.level = options[:log_level] || Logger::WARN
 
-        @logger.debug("Proxy configuration: #{@proxy_url ? @proxy_url : 'none'}") if @proxy_url
+        @logger.debug("Proxy configuration: #{proxy_uri.scheme}://#{proxy_uri.host}:#{proxy_uri.port}") if @proxy_url
 
         # Handle configuration
         config = options[:config]
