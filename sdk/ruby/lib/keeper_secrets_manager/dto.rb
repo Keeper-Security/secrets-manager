@@ -459,7 +459,7 @@ module KeeperSecretsManager
 
     # Folder representation
     class KeeperFolder
-      attr_accessor :uid, :name, :parent_uid, :folder_type, :folder_key, :records, :use_gcm
+      attr_accessor :uid, :name, :parent_uid, :folder_type, :folder_key, :records, :use_gcm, :data
 
       def initialize(attrs = {})
         @uid = attrs['folderUid'] || attrs['uid'] || attrs[:uid]
@@ -469,6 +469,7 @@ module KeeperSecretsManager
         @folder_key = attrs['folderKey'] || attrs['folder_key'] || attrs[:folder_key]
         @records = attrs['records'] || attrs[:records] || []
         @use_gcm = attrs['useGcm'] || attrs['use_gcm'] || attrs[:use_gcm] || false
+        @data = attrs['data'] || attrs[:data]
       end
 
       def to_h

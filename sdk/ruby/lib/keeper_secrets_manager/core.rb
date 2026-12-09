@@ -236,11 +236,13 @@ module KeeperSecretsManager
           # Decrypt folder data if present. Root folders keep the existing CBC path -
           # all current NSF roots have CBC-encrypted data, so use_gcm stays false there.
           folder_name = ''
+          folder_data = nil
           if encrypted_folder['data'] && !encrypted_folder['data'].empty?
             data_encrypted = Utils.base64_to_bytes(encrypted_folder['data'])
             data_json = use_gcm ? Crypto.decrypt_aes_gcm(data_encrypted, folder_key) : Crypto.decrypt_aes_cbc(data_encrypted, folder_key)
             data = JSON.parse(data_json)
             folder_name = data['name'] || ''
+            folder_data = data
           end
 
           # Create folder object
@@ -250,7 +252,8 @@ module KeeperSecretsManager
             'folderKey' => folder_key,
             'parent' => folder_parent,
             'records' => [],
-            'useGcm' => use_gcm
+            'useGcm' => use_gcm,
+            'data' => folder_data
           )
 
           folders << folder
@@ -555,14 +558,15 @@ module KeeperSecretsManager
           'name' => folder_name
         }
 
-        # Drive (NSF) folders require AES-GCM for both the folder key wrap and folder data
-        # (KSM-1062); CBC produces "invalid sharedFolderKey" against NSF-enabled endpoints.
-        encrypted_data = Crypto.encrypt_aes_gcm(
+        # Classic subfolders stay AES-CBC (key wrap and data) until the CBC sunset. Do not switch
+        # this to AES-GCM: Ruby 17.x, Python and Commander cannot read a classic subfolder whose
+        # key is GCM-wrapped, so the folder disappears from their listings.
+        encrypted_data = Crypto.encrypt_aes_cbc(
           Utils.dict_to_json(folder_data),
           folder_key
         )
 
-        encrypted_folder_key = Crypto.encrypt_aes_gcm(folder_key, shared_folder_key)
+        encrypted_folder_key = Crypto.encrypt_aes_cbc(folder_key, shared_folder_key)
 
         # Prepare payload
         payload = prepare_create_folder_payload(
@@ -579,24 +583,17 @@ module KeeperSecretsManager
 
       # Update folder
       def update_folder(folder_uid, folder_name)
-        # Get folders to find the folder's key
-        folders = get_folders
-        folder = folders.find { |f| f.uid == folder_uid }
-        raise Error, "Folder #{folder_uid} not found" unless folder
+        folder = find_folder_for_update(folder_uid)
 
-        folder_key = folder.folder_key
-        raise Error, "Folder key missing for #{folder_uid}" unless folder_key
-
-        # Prepare folder data
-        folder_data = {
-          'name' => folder_name
-        }
+        # update_folder replaces the whole encrypted blob on the vault, so every other field
+        # (color, unknown fields) must travel with the new name. Do not build this from the name alone.
+        folder_data = folder.data.merge('name' => folder_name)
 
         # Use the same cipher the folder was created with (KSM-1062)
         encrypted_data = if folder.use_gcm
-                           Crypto.encrypt_aes_gcm(Utils.dict_to_json(folder_data), folder_key)
+                           Crypto.encrypt_aes_gcm(Utils.dict_to_json(folder_data), folder.folder_key)
                          else
-                           Crypto.encrypt_aes_cbc(Utils.dict_to_json(folder_data), folder_key)
+                           Crypto.encrypt_aes_cbc(Utils.dict_to_json(folder_data), folder.folder_key)
                          end
 
         payload = prepare_update_folder_payload(
@@ -607,6 +604,19 @@ module KeeperSecretsManager
         post_query('update_folder', payload)
         true
       end
+
+      # Reads the folder for a rename. When its data is missing, reads the vault once more before
+      # giving up, so a rename never sends a name alone. Errors name the UID only.
+      def find_folder_for_update(folder_uid)
+        2.times do
+          folder = get_folders.find { |f| f.uid == folder_uid }
+          raise Error, "Folder #{folder_uid} not found" unless folder
+          raise Error, "Folder key missing for #{folder_uid}" unless folder.folder_key
+          return folder if folder.data.is_a?(Hash)
+        end
+        raise Error, "Folder data missing for #{folder_uid}"
+      end
+      private :find_folder_for_update
 
       # Delete folders
       def delete_folder(folder_uids, force: false)
@@ -1208,7 +1218,7 @@ module KeeperSecretsManager
         # Check if there's a direct name field (unencrypted)
         if encrypted_folder['name']
           folder_name = encrypted_folder['name']
-          @logger.debug("Using direct name field for folder #{folder_uid}: #{folder_name}")
+          @logger.debug("Using direct name field for folder #{folder_uid}")
         elsif encrypted_folder['data'] && !encrypted_folder['data'].empty?
           # Decrypt folder data if present
           begin
@@ -1218,7 +1228,7 @@ module KeeperSecretsManager
             data = JSON.parse(data_json)
             folder_name = data['name'] || ''
             folder_type = data['folderType']
-            @logger.debug("Successfully decrypted folder #{folder_uid}: #{folder_name}")
+            @logger.debug("Successfully decrypted folder #{folder_uid}")
           rescue StandardError => e
             @logger.error("Failed to decrypt folder data for #{folder_uid}: #{e.class}")
             @logger.debug("Backtrace: #{e.backtrace.first(3).join("\n")}")
