@@ -792,6 +792,12 @@ namespace SecretsManager
             return folders.Where(x => !driveUids.Contains(x.FolderUid)).Concat(driveFolders).ToArray();
         }
 
+        // Keep this method as it was in SDK version 17. A program that you build against
+        // version 17 calls this exact signature. It does the same as GetFolders(options, false).
+        public static Task<KeeperFolder[]> GetFolders(SecretsManagerOptions options)
+        {
+            return GetFolders(options, false);
+        }
 
         /// <summary>
         /// TryGetNotationResults returns a string list with all values specified by the notation or empty list on error.
