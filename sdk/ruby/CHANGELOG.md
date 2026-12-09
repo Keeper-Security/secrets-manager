@@ -2,10 +2,18 @@
 
 ## [18.0.0]
 
+### Changed
+- **KSM-1869**: **BREAKING**: The minimum Ruby version is now 3.3. Ruby 3.1 and 3.2 are end of life. The `json` gem is now a runtime dependency at version 2.21.2 or later, which removes the older versions with published advisories and limits how much input a parse error message quotes.
+
 ### Fixed
 - **KSM-1848**: `create_folder` writes classic subfolders with AES-CBC for both the folder key and the folder data. Earlier SDK versions, Commander, and the Web Vault can read the new folder.
 - **KSM-1062**: `get_folders` reads subfolders whose keys use AES-GCM or AES-CBC, and `update_folder` writes the new name with the folder's own cipher. Debug logs no longer include folder names.
 - **KSM-1892**: `update_folder` keeps the other folder data, such as the color, when it renames a classic subfolder. It reads the folders again when the data is missing, and raises an error without sending an update if the data stays missing.
+
+### Security
+- **KSM-1964**: `inspect` on `SecretsManager` and on the storage classes no longer prints the application key, the private key or the proxy credentials. `SecretsManager#inspect` now shows the hostname only, and a storage object shows its class name only. Values that reach irb, test failure messages or a log line through `inspect` no longer carry key material.
+- **KSM-1279**: A `proxy_url` that contains a user name and password no longer appears in `ArgumentError` messages or in the DEBUG log. The validation errors now describe the expected form, and the DEBUG line logs the scheme, host and port only.
+- **KSM-1872**: The error log for a record, file or folder that fails to decrypt now shows the UID and the exception class only. It no longer includes the exception message, which for a JSON parse error quotes part of the decrypted text.
 
 ## [17.2.1]
 

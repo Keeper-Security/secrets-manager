@@ -10,6 +10,12 @@ module KeeperSecretsManager
       attr_reader :config, :hostname, :verify_ssl_certs
 
       NOTATION_PREFIX = 'keeper'.freeze
+
+      # Do not remove or widen this. The default inspect prints @config (the
+      # app key and private key) and @proxy_url (with its credentials).
+      def inspect
+        "#<#{self.class.name} hostname=#{@hostname.inspect}>"
+      end
       DEFAULT_KEY_ID = '7'.freeze
 
       # Throttle retry (KSM-876 / KSM-883). The backend throttles HTTP 403 {"error":"throttled"}
@@ -27,7 +33,7 @@ module KeeperSecretsManager
 
       def initialize(options = {})
         # Check Ruby version
-        raise Error, 'KSM SDK requires Ruby 3.1 or greater' if RUBY_VERSION < '3.1'
+        raise Error, 'KSM SDK requires Ruby 3.3 or greater' if Gem::Version.new(RUBY_VERSION) < Gem::Version.new('3.3')
 
         # Check AES-GCM support
         begin
@@ -55,15 +61,16 @@ module KeeperSecretsManager
         # Priority: explicit proxy_url parameter > HTTPS_PROXY env var > no proxy
         @proxy_url = options[:proxy_url] || ENV['HTTPS_PROXY'] || ENV['https_proxy']
 
+        # The URL can carry user:password, and URI::InvalidURIError echoes the whole
+        # string, so no error or log line below may include @proxy_url or e.message.
         if @proxy_url
+          invalid_proxy_message =
+            'Invalid proxy_url: must be a valid http or https URL with a host (e.g., http://proxy.example.com:8080)'
           begin
             proxy_uri = URI.parse(@proxy_url)
-            unless proxy_uri.is_a?(URI::HTTP) && !proxy_uri.host.to_s.empty?
-              raise ArgumentError,
-                    "Invalid proxy_url '#{@proxy_url}': must be a valid http or https URL with a host (e.g., http://proxy.example.com:8080)"
-            end
-          rescue URI::InvalidURIError => e
-            raise ArgumentError, "Invalid proxy_url '#{@proxy_url}': #{e.message}"
+            raise ArgumentError, invalid_proxy_message unless proxy_uri.is_a?(URI::HTTP) && !proxy_uri.host.to_s.empty?
+          rescue URI::InvalidURIError
+            raise ArgumentError, invalid_proxy_message
           end
         end
 
@@ -71,7 +78,7 @@ module KeeperSecretsManager
         @logger = options[:logger] || Logger.new(STDOUT)
         @logger.level = options[:log_level] || Logger::WARN
 
-        @logger.debug("Proxy configuration: #{@proxy_url ? @proxy_url : 'none'}") if @proxy_url
+        @logger.debug("Proxy configuration: #{proxy_uri.scheme}://#{proxy_uri.host}:#{proxy_uri.port}") if @proxy_url
 
         # Handle configuration
         config = options[:config]
@@ -251,7 +258,9 @@ module KeeperSecretsManager
 
           folders << folder
         rescue StandardError => e
-          @logger.error("Failed to decrypt folder #{encrypted_folder['folderUid']}: #{e.message}")
+          # Log the class and UID only. JSON::ParserError#message quotes the decrypted text it failed to parse.
+          # The same applies to every decrypt rescue below. Do not add e.message back.
+          @logger.error("Failed to decrypt folder #{encrypted_folder['folderUid']}: #{e.class}")
         end
 
         folders
@@ -1036,7 +1045,7 @@ module KeeperSecretsManager
             record = decrypt_record(encrypted_record, app_key)
             records << record
           rescue StandardError => e
-            @logger.error("Failed to decrypt record: #{e.message}")
+            @logger.error("Failed to decrypt record #{encrypted_record['recordUid']}: #{e.class}")
           end
         end
 
@@ -1053,7 +1062,7 @@ module KeeperSecretsManager
             records.concat(folder.records) if folder.records && !folder.records.empty?
           end
         rescue StandardError => e
-          @logger.error("Failed to decrypt folder: #{e.message}")
+          @logger.error("Failed to decrypt folder #{encrypted_folder['folderUid']}: #{e.class}")
         end
 
         # Build response
@@ -1112,7 +1121,7 @@ module KeeperSecretsManager
 
             decrypted_files << decrypted_file
           rescue StandardError => e
-            @logger&.error("Failed to decrypt file #{file['fileUid']}: #{e.message}")
+            @logger&.error("Failed to decrypt file #{file['fileUid']}: #{e.class}")
           end
         end
 
@@ -1221,7 +1230,7 @@ module KeeperSecretsManager
             folder_type = data['folderType']
             @logger.debug("Successfully decrypted folder #{folder_uid}")
           rescue StandardError => e
-            @logger.error("Failed to decrypt folder data for #{folder_uid}: #{e.class} - #{e.message}")
+            @logger.error("Failed to decrypt folder data for #{folder_uid}: #{e.class}")
             @logger.debug("Backtrace: #{e.backtrace.first(3).join("\n")}")
           end
         else
@@ -1240,7 +1249,8 @@ module KeeperSecretsManager
             record.folder_uid = folder_uid if record
             folder_records << record if record
           rescue StandardError => e
-            @logger.error("Failed to decrypt record in folder #{folder_uid}: #{e.message}")
+            record_uid = encrypted_record['recordUid']
+            @logger.error("Failed to decrypt record #{record_uid} in folder #{folder_uid}: #{e.class}")
           end
         end
 
