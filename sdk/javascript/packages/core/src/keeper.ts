@@ -1,4 +1,5 @@
-import {EncryptedPayload, KeeperHttpResponse, KeyValueStorage, platform, TransmissionKey} from './platform'
+import {authorizationHeader, EncryptedPayload, KeeperHttpResponse, KeyValueStorage, platform, TransmissionKey} from './platform'
+export {authorizationHeader} from './platform'
 import {webSafe64FromBytes, webSafe64ToBytes, tryParseInt} from './utils'
 import {parseNotation} from './notation'
 import {KeeperError, KeeperThrottleError, KeeperCryptoError, KeeperCryptoFailureReason, KeeperDecryptionErrorInfo} from './errors'
@@ -15,6 +16,8 @@ const KEY_CLIENT_ID = 'clientId'
 const KEY_CLIENT_KEY = 'clientKey' // The key that is used to identify the client before public key
 const KEY_OWNER_PUBLIC_KEY = 'appOwnerPublicKey' // The application owner public key, to create records
 const KEY_PRIVATE_KEY = 'privateKey' // The client's private key
+const KEY_AUTH_TYPE = 'authType' // 'oauth' marks a federated (OIDC) client, which has no private key
+const AUTH_TYPE_OIDC = 'oauth'
 
 // Throttle retry. The backend throttles HTTP 429 {"error":"throttled"}
 // per clientId+endpoint (100 requests / 10s window; memcached TTL 10s that resets on every
@@ -79,6 +82,7 @@ export type SecretManagerOptions = {
     // Throw from this callback to abort the call instead of returning a partial result (fail closed).
     onDecryptionError?: (info: KeeperDecryptionErrorInfo) => void
     requestTimeoutMs?: number
+    oidcToken?: string | (() => string | Promise<string>)
 }
 
 // Error classes live in a dependency-free module (errors.ts) to avoid a circular import with
@@ -563,7 +567,44 @@ const getUidBytes = (): Uint8Array => {
     return bytes
 }
 
+const isOidcStorage = async (storage: KeyValueStorage): Promise<boolean> =>
+    (await storage.getString(KEY_AUTH_TYPE)) === AUTH_TYPE_OIDC
+
+const oidcOwnerKeyWarned = new WeakSet<KeyValueStorage>()
+
+// Checked before any key export or request: an OIDC config has no private key to fall back on, so
+// a missing clientId or appKey would otherwise surface as an unrelated crypto error.
+const assertOidcStorage = async (storage: KeyValueStorage): Promise<void> => {
+    if (!await storage.getString(KEY_CLIENT_ID)) {
+        throw new KeeperError('The OIDC configuration is missing clientId')
+    }
+    if (!await storage.getBytes(KEY_APP_KEY)) {
+        throw new KeeperError('The OIDC configuration is missing appKey')
+    }
+    if (!await storage.getString(KEY_OWNER_PUBLIC_KEY) && !oidcOwnerKeyWarned.has(storage)) {
+        oidcOwnerKeyWarned.add(storage)
+        console.warn('WARNING: The OIDC configuration has no appOwnerPublicKey. Reads work, but creating records will fail.')
+    }
+}
+
+// Order: the oidcToken option, then KSM_OIDC_TOKEN_FILE, then KSM_OIDC_TOKEN (Node only). Runs for
+// every attempt so a rotated token is never reused. Messages name the source, never the value.
+const resolveOidcToken = async (option: SecretManagerOptions['oidcToken']): Promise<string> => {
+    const token = option === undefined
+        ? await platform.oidcTokenFromEnvironment?.()
+        : typeof option === 'function' ? await option() : option
+    if (typeof token !== 'string' || token.trim() === '') {
+        throw new KeeperError(option === undefined
+            ? 'No OIDC token source is configured. Pass oidcToken, or set KSM_OIDC_TOKEN_FILE or KSM_OIDC_TOKEN'
+            : 'The oidcToken option returned an empty token')
+    }
+    return token
+}
+
 const prepareGetPayload = async (storage: KeyValueStorage, queryOptions?: QueryOptions): Promise<GetPayload> => {
+    if (await isOidcStorage(storage)) {
+        await assertOidcStorage(storage)
+    }
     const clientId = await storage.getString(KEY_CLIENT_ID)
     if (!clientId) {
         throw new Error('Client Id is missing from the configuration')
@@ -827,7 +868,7 @@ export const postFunction = async (url: string, transmissionKey: TransmissionKey
         {
             PublicKeyId: transmissionKey.publicKeyId.toString(),
             TransmissionKey: platform.bytesToBase64(transmissionKey.encryptedKey),
-            Authorization: `Signature ${platform.bytesToBase64(payload.signature)}`
+            Authorization: authorizationHeader(payload)
         }, allowUnverifiedCertificate, timeoutMs)
 }
 
@@ -934,9 +975,15 @@ export const generateTransmissionKey = async (storage: KeyValueStorage): Promise
     }
 })
 
-const encryptAndSignPayload = async (storage: KeyValueStorage, transmissionKey: TransmissionKey, payload: GetPayload | UpdatePayload | FileUploadPayload): Promise<EncryptedPayload> => {
+const encryptAndSignPayload = async (storage: KeyValueStorage, transmissionKey: TransmissionKey, payload: GetPayload | UpdatePayload | FileUploadPayload, oidcToken?: string): Promise<EncryptedPayload> => {
     const payloadBytes = platform.stringToBytes(JSON.stringify(payload))
     const encryptedPayload = await platform.encryptWithKey(payloadBytes, transmissionKey.key)
+    if (oidcToken !== undefined) {
+        // No private key exists for an OIDC client, so nothing is signed. The token is encrypted
+        // under this request's transmission key and never sent in the clear.
+        const encryptedToken = await platform.encryptWithKey(platform.stringToBytes(oidcToken), transmissionKey.key)
+        return {payload: encryptedPayload, signature: new Uint8Array(), authorization: `EncryptedBearer ${platform.bytesToBase64(encryptedToken)}`}
+    }
     const signatureBase = new Uint8Array(transmissionKey.encryptedKey.length + encryptedPayload.length)
     signatureBase.set(transmissionKey.encryptedKey, 0)
     signatureBase.set(encryptedPayload, transmissionKey.encryptedKey.length)
@@ -1059,12 +1106,17 @@ const postQuery = async (options: SecretManagerOptions, path: string, payload: A
         throw new Error('hostname is missing from the configuration')
     }
     const url = `https://${hostName}/api/rest/sm/v1/${path}`
+    const oidc = await isOidcStorage(options.storage)
+    if (oidc) {
+        await assertOidcStorage(options.storage)
+    }
     const sleep = options.throttleSleep || ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)))
     let throttleAttempt = 0
     let keyRotationAttempt = 0
     while (true) {
         const transmissionKey = await generateTransmissionKey(options.storage)
-        const encryptedPayload = await encryptAndSignPayload(options.storage, transmissionKey, payload)
+        const oidcToken = oidc ? await resolveOidcToken(options.oidcToken) : undefined
+        const encryptedPayload = await encryptAndSignPayload(options.storage, transmissionKey, payload, oidcToken)
         const response = await (transport || options.queryFunction || postFunction)(url, transmissionKey, encryptedPayload, options.allowUnverifiedCertificate, requestTimeoutMs)
         if (response.statusCode !== 200) {
             // .length, not truthiness: browser's empty-body Uint8Array is still truthy, unlike Node's null.
@@ -1525,6 +1577,9 @@ export const initializeStorage = async (
     oneTimeToken: string,
     hostName?: string | 'keepersecurity.com' | 'keepersecurity.eu' | 'keepersecurity.au'
       ) => {
+    if (await isOidcStorage(storage)) {
+        throw new KeeperError('This storage holds an OIDC client, which does not use a one-time token')
+    }
     const tokenParts = oneTimeToken.split(':')
     let host, clientKey
     if (tokenParts.length === 1) {

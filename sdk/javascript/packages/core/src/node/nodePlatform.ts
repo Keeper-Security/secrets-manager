@@ -14,6 +14,7 @@ import {
     randomBytes
 } from 'crypto'
 import * as https from "https";
+import {readFileSync} from 'fs'
 
 let customProxyAgent: https.Agent | undefined;
 
@@ -430,6 +431,28 @@ const getProxyAgent = (): https.Agent | undefined => {
     return customProxyAgent || undefined
 }
 
+// The file is read on every call so a rotated token (a projected Kubernetes token, for example)
+// is picked up without a restart. A set but empty or unreadable file is an error and does not fall
+// back to KSM_OIDC_TOKEN: that fallback would send a different identity than the one configured.
+// Messages name the source and never the content or the underlying error text.
+const oidcTokenFromEnvironment = async (): Promise<string | undefined> => {
+    const tokenFile = process.env.KSM_OIDC_TOKEN_FILE
+    if (tokenFile) {
+        let content: string
+        try {
+            content = readFileSync(tokenFile, 'utf8')
+        } catch {
+            throw new KeeperError('The OIDC token file named by KSM_OIDC_TOKEN_FILE could not be read')
+        }
+        const token = content.trim()
+        if (!token) {
+            throw new KeeperError('The OIDC token file named by KSM_OIDC_TOKEN_FILE is empty')
+        }
+        return token
+    }
+    return process.env.KSM_OIDC_TOKEN?.trim() || undefined
+}
+
 export const nodePlatform: Platform = {
     bytesToBase64: bytesToBase64,
     base64ToBytes: base64ToBytes,
@@ -455,5 +478,6 @@ export const nodePlatform: Platform = {
     getHmacDigest: getHmacDigest,
     getRandomNumber: getRandomNumber,
     getRandomCharacterInCharset: getRandomCharacterInCharset,
-    setCustomProxyAgent: setCustomProxyAgent
+    setCustomProxyAgent: setCustomProxyAgent,
+    oidcTokenFromEnvironment: oidcTokenFromEnvironment
 }
