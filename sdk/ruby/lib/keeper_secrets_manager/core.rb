@@ -10,6 +10,12 @@ module KeeperSecretsManager
       attr_reader :config, :hostname, :verify_ssl_certs
 
       NOTATION_PREFIX = 'keeper'.freeze
+
+      # Do not remove or widen this. The default inspect prints @config (the
+      # app key and private key) and @proxy_url (with its credentials).
+      def inspect
+        "#<#{self.class.name} hostname=#{@hostname.inspect}>"
+      end
       DEFAULT_KEY_ID = '7'.freeze
 
       # Throttle retry (KSM-876 / KSM-883). The backend throttles HTTP 403 {"error":"throttled"}
