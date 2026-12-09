@@ -223,6 +223,14 @@ jobs:
           Set-Location ./SecretManagement.Keeper/
           ./build.ps1 -Package
 
+      - name: Test PowerShell module manifest
+        shell: pwsh
+        run: |
+          $manifestPath = './SecretManagement.Keeper/out/SecretManagement.Keeper/SecretManagement.Keeper.psd1'
+          $manifest = Test-ModuleManifest -Path $manifestPath -ErrorAction Stop -WarningAction Stop
+          Write-Host "Manifest version: $($manifest.Version)"
+          Write-Host "PowerShellVersion: $($manifest.PowerShellVersion)"
+
       - name: Upload PowerShell module
         uses: actions/upload-artifact@v7.0.0
         with:
