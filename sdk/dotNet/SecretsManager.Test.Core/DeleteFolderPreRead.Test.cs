@@ -57,7 +57,8 @@ namespace SecretsManager.Test
         private static object Sub(string uid, string parent) => new { folderUid = uid, folderKey = "AAAA", data = "AAAA", parent };
 
         // By default get_folders lists a classic shared folder and one subfolder. The NSF folder is not listed.
-        private static Run Delete(string[] uids, object[] listing = null, object getSecretBody = null)
+        // By default the server answers ok for every UID it receives. A test can give the whole reply body instead.
+        private static Run Delete(string[] uids, object[] listing = null, object getSecretBody = null, Func<string[], object> deleteReply = null)
         {
             SecretsManagerClient.TransmissionKeyStub = null;
             var storage = new InMemoryStorage();
@@ -85,6 +86,10 @@ namespace SecretsManager.Test
                 {
                     run.SentUids = JsonUtils.ParseJson<DeleteBody>(CryptoUtils.Decrypt(payload.Payload, tk.Key)).folderUids;
                     body = new { folders = run.SentUids.Select(u => new { folderUid = u, responseCode = "ok", errorMessage = (string)null }).ToArray() };
+                    if (deleteReply != null)
+                    {
+                        body = deleteReply(run.SentUids);
+                    }
                 }
                 return Task.FromResult(new KeeperHttpResponse(CryptoUtils.Encrypt(JsonUtils.SerializeJson(body), tk.Key), false, 200));
             };
@@ -195,6 +200,149 @@ namespace SecretsManager.Test
             var run = Delete(new[] { SubUid }, listing);
 
             Assert.That(run.SentUids, Is.Null);
+        }
+
+        private const string SecondSubUid = "subfolderUid1111111111";
+
+        private static object[] TwoSubfoldersListing() => new object[] { ClassicRoot(SharedUid), Sub(SubUid, SharedUid), Sub(SecondSubUid, SharedUid) };
+
+        // The real server removes repeated UIDs from the request, so its reply holds one row for each UID.
+        private static object OkRowsWithoutRepeats(string[] sent) => new
+        {
+            folders = sent.Distinct().Select(u => new { folderUid = u, responseCode = "ok", errorMessage = (string)null }).ToArray()
+        };
+
+        [Test]
+        public void DeleteFolder_WithANullUid_ReturnsDoesntExistForItAndStillDeletesTheOthers()
+        {
+            var run = Delete(new[] { SubUid, null, SecondSubUid }, TwoSubfoldersListing());
+
+            Assert.That(run.Paths, Is.EqualTo(new[] { "get_folders", "delete_folder" }));
+            Assert.That(run.SentUids, Is.EqualTo(new[] { SubUid, SecondSubUid }));
+            Assert.That(run.Result.Select(r => r.FolderUid), Is.EqualTo(new[] { SubUid, null, SecondSubUid }));
+            Assert.That(run.Result.Select(r => r.ResponseCode), Is.EqualTo(new[] { "ok", "doesnt_exist", "ok" }));
+            Assert.That(run.Result[1].ErrorMessage, Is.EqualTo("Folder [] is either not associated with this device, has already been deleted, or doesn't exist"));
+            Assert.That(run.Stderr.Split('\n', StringSplitOptions.RemoveEmptyEntries).Length, Is.EqualTo(1));
+        }
+
+        [Test]
+        public void DeleteFolder_WithAnEmptyUid_ReturnsDoesntExistForItAndStillDeletesTheOthers()
+        {
+            var run = Delete(new[] { string.Empty, SubUid }, TwoSubfoldersListing());
+
+            Assert.That(run.SentUids, Is.EqualTo(new[] { SubUid }));
+            Assert.That(run.Result.Select(r => r.FolderUid), Is.EqualTo(new[] { string.Empty, SubUid }));
+            Assert.That(run.Result.Select(r => r.ResponseCode), Is.EqualTo(new[] { "doesnt_exist", "ok" }));
+        }
+
+        [Test]
+        public void DeleteFolder_WithOnlyNullAndEmptyUids_ReturnsOneDoesntExistRowForEachEntryAndSendsNoDeleteRequest()
+        {
+            var run = Delete(new[] { null, string.Empty, null });
+
+            Assert.That(run.SentUids, Is.Null);
+            Assert.That(run.Result.Select(r => r.FolderUid), Is.EqualTo(new[] { null, string.Empty, null }));
+            Assert.That(run.Result.Select(r => r.ResponseCode), Is.All.EqualTo("doesnt_exist"));
+            Assert.That(run.Stderr.Split('\n', StringSplitOptions.RemoveEmptyEntries).Length, Is.EqualTo(3));
+        }
+
+        [Test]
+        public void DeleteFolder_NullAndEmptyUidsBetweenOtherUids_KeepTheOrderOfTheRequest()
+        {
+            var run = Delete(new[] { null, NsfUid, SubUid, string.Empty, SharedUid, null }, TwoSubfoldersListing());
+
+            Assert.That(run.SentUids, Is.EqualTo(new[] { SubUid }));
+            Assert.That(run.Result.Select(r => r.FolderUid), Is.EqualTo(new[] { null, NsfUid, SubUid, string.Empty, SharedUid, null }));
+            Assert.That(run.Result.Select(r => r.ResponseCode), Is.EqualTo(new[] { "doesnt_exist", "doesnt_exist", "ok", "doesnt_exist", "access_denied", "doesnt_exist" }));
+        }
+
+        [Test]
+        public void DeleteFolder_UidsThatRepeatInAMixedBatch_GiveOneRowForEachUidInRequestOrder()
+        {
+            var run = Delete(new[] { NsfUid, SubUid, NsfUid, SharedUid, SubUid, SharedUid }, deleteReply: OkRowsWithoutRepeats);
+
+            Assert.That(run.Result.Select(r => r.FolderUid), Is.EqualTo(new[] { NsfUid, SubUid, SharedUid }));
+            Assert.That(run.Result.Select(r => r.ResponseCode), Is.EqualTo(new[] { "doesnt_exist", "ok", "access_denied" }));
+        }
+
+        [Test]
+        public void DeleteFolder_NullEntriesAndRepeatedUids_EachNullEntryGetsItsOwnRowAndEachUidGetsOne()
+        {
+            var run = Delete(new[] { null, NsfUid, null, NsfUid });
+
+            Assert.That(run.Result.Select(r => r.FolderUid), Is.EqualTo(new[] { null, NsfUid, null }));
+        }
+
+        [Test]
+        public void DeleteFolder_ReplyRowsForUidsThatWereNotSent_AreDroppedAndDoNotFailTheCall()
+        {
+            // The first row has no UID. The second row names a folder that the call did not send.
+            var run = Delete(new[] { NsfUid, SubUid }, deleteReply: sent => new
+            {
+                folders = new object[]
+                {
+                    new { responseCode = "ok", errorMessage = (string)null },
+                    new { folderUid = "fldOther", responseCode = "access_denied", errorMessage = "not allowed" },
+                    new { folderUid = SubUid, responseCode = "ok", errorMessage = (string)null },
+                }
+            });
+
+            Assert.That(run.Result.Select(r => r.FolderUid), Is.EqualTo(new[] { NsfUid, SubUid }));
+            Assert.That(run.Result.Select(r => r.ResponseCode), Is.EqualTo(new[] { "doesnt_exist", "ok" }));
+            Assert.That(run.Stderr.Split('\n', StringSplitOptions.RemoveEmptyEntries).Length, Is.EqualTo(1));
+        }
+
+        [Test]
+        public void DeleteFolder_RepeatedEmptyUids_GiveOneRowForEachEntryInRequestOrder()
+        {
+            var run = Delete(new[] { string.Empty, string.Empty, SubUid }, TwoSubfoldersListing());
+
+            Assert.That(run.SentUids, Is.EqualTo(new[] { SubUid }));
+            Assert.That(run.Result.Select(r => r.FolderUid), Is.EqualTo(new[] { string.Empty, string.Empty, SubUid }));
+            Assert.That(run.Result.Select(r => r.ResponseCode), Is.EqualTo(new[] { "doesnt_exist", "doesnt_exist", "ok" }));
+        }
+
+        [Test]
+        public void DeleteFolder_WithAWhitespaceUid_ReturnsDoesntExistForItAndStillDeletesTheOthers()
+        {
+            // Only a null or empty entry skips the lookup. The SDK looks up a UID of spaces like any unknown UID.
+            var run = Delete(new[] { " ", SubUid }, TwoSubfoldersListing());
+
+            Assert.That(run.SentUids, Is.EqualTo(new[] { SubUid }));
+            Assert.That(run.Result.Select(r => r.FolderUid), Is.EqualTo(new[] { " ", SubUid }));
+            Assert.That(run.Result.Select(r => r.ResponseCode), Is.EqualTo(new[] { "doesnt_exist", "ok" }));
+        }
+
+        [Test]
+        public void DeleteFolder_MixedBatchRowWithoutAResponseCode_IsAFailureWithTheCodeUnknown()
+        {
+            // The SDK refuses the shared folder before the request. The row of the subfolder has no response code.
+            var run = Delete(new[] { SharedUid, SubUid }, deleteReply: sent => new
+            {
+                folders = new object[] { new { folderUid = SubUid, errorMessage = "no code" } }
+            });
+
+            Assert.That(run.Result.Select(r => r.ResponseCode), Is.EqualTo(new[] { "access_denied", "unknown" }));
+            Assert.That(run.Stderr, Does.Contain($"Failed to delete folder {SubUid}: unknown no code"));
+            Assert.That(run.Stderr.Split('\n', StringSplitOptions.RemoveEmptyEntries).Length, Is.EqualTo(2));
+        }
+
+        [Test]
+        public void DeleteFolder_TwoRowsForOneSentUidInAMixedBatch_KeepTheFirstRowInPlaceAndPutTheOtherLast()
+        {
+            // The real server sends one row for each UID. A custom transport can send two.
+            var run = Delete(new[] { NsfUid, SubUid, SharedUid }, deleteReply: sent => new
+            {
+                folders = new object[]
+                {
+                    new { folderUid = SubUid, responseCode = "ok", errorMessage = (string)null },
+                    new { folderUid = SubUid, responseCode = "access_denied", errorMessage = "second row" },
+                }
+            });
+
+            Assert.That(run.Result.Select(r => r.FolderUid), Is.EqualTo(new[] { NsfUid, SubUid, SharedUid, SubUid }));
+            Assert.That(run.Result.Select(r => r.ResponseCode), Is.EqualTo(new[] { "doesnt_exist", "ok", "access_denied", "access_denied" }));
+            Assert.That(run.Result[3].ErrorMessage, Is.EqualTo("second row"));
         }
     }
 }
