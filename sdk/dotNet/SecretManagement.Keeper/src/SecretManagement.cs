@@ -21,7 +21,7 @@ namespace SecretManagement.Keeper
             SecretsManagerClient.InitializeStorage(storage, oneTimeToken);
             try
             {
-                await SecretsManagerClient.GetSecrets(new SecretsManagerOptions(storage), new string[] { new string('A', 22) });
+                await SecretsManagerClient.GetSecrets(ThrottleSleep.CreateOptions(storage), new string[] { new string('A', 22) });
             }
             catch (Exception e)
             {
@@ -36,7 +36,7 @@ namespace SecretManagement.Keeper
             var storage = new InMemoryStorage(config);
             try
             {
-                await SecretsManagerClient.GetSecrets(new SecretsManagerOptions(storage), new string[] { new string('A', 22) });
+                await SecretsManagerClient.GetSecrets(ThrottleSleep.CreateOptions(storage), new string[] { new string('A', 22) });
             }
             catch (Exception e)
             {
@@ -350,7 +350,7 @@ namespace SecretManagement.Keeper
         private static async Task<Tuple<KeeperRecord[], SecretsManagerOptions>> GetKeeperSecrets(Hashtable config)
         {
             var storage = new InMemoryStorage(config);
-            var options = new SecretsManagerOptions(storage);
+            var options = ThrottleSleep.CreateOptions(storage);
             var secrets = await SecretsManagerClient.GetSecrets(options);
             return new Tuple<KeeperRecord[], SecretsManagerOptions>(secrets.Records, options);
         }
@@ -358,7 +358,7 @@ namespace SecretManagement.Keeper
         public static async Task<string> GetNotation(string config, string notation)
         {
             var storage = new InMemoryStorage(config);
-            var options = new SecretsManagerOptions(storage);
+            var options = ThrottleSleep.CreateOptions(storage);
             var secrets = await SecretsManagerClient.GetNotationResults(options, notation);
             string result = (secrets != null && secrets.Count > 0) ? secrets[0] : "";
             return result;
