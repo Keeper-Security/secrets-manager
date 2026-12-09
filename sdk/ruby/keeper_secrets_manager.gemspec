@@ -10,7 +10,7 @@ Gem::Specification.new do |spec|
   spec.description   = 'Ruby SDK for Keeper Secrets Manager - A zero-knowledge platform for managing and protecting infrastructure secrets'
   spec.homepage      = 'https://github.com/Keeper-Security/secrets-manager'
   spec.license       = 'MIT'
-  spec.required_ruby_version = '>= 3.1.0'
+  spec.required_ruby_version = '>= 3.3'
 
   spec.metadata['allowed_push_host'] = 'https://rubygems.org'
   spec.metadata['homepage_uri'] = spec.homepage
@@ -31,6 +31,7 @@ Gem::Specification.new do |spec|
   # Both are maintained by the Ruby core team — declaring them makes the implicit explicit.
   spec.add_runtime_dependency 'base64'
   spec.add_runtime_dependency 'logger'
+  spec.add_runtime_dependency 'json', '>= 2.21.2'
 
   # All development dependencies are in Gemfile
 end
