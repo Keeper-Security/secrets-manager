@@ -7,6 +7,7 @@
 
 ### Security
 - **KSM-1279**: A `proxy_url` that contains a user name and password no longer appears in `ArgumentError` messages or in the DEBUG log. The validation errors now describe the expected form, and the DEBUG line logs the scheme, host and port only.
+- **KSM-1872**: The error log for a record, file or folder that fails to decrypt now shows the UID and the exception class only. It no longer includes the exception message, which for a JSON parse error quotes part of the decrypted text.
 
 ## [17.2.1]
 
