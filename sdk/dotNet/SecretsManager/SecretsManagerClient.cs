@@ -1027,37 +1027,41 @@ namespace SecretsManager
             await PostQuery(options, route, payload);
         }
 
-        // The server may answer in any order. Results follow the order of the requested UIDs, and only
-        // items the server reported are returned: an item it left out is not invented.
+        // The server may answer in any order. Results follow the order of the requested UIDs. The SDK returns
+        // only the items that the server reported. It does not invent an item that the server left out. It drops
+        // a row for a UID that the caller did not request. A row with no response code counts as a failure with
+        // the code "unknown". A reply with no content gives no results.
         public static async Task<DeleteSecretResult[]> DeleteSecret(SecretsManagerOptions options, string[] recordsUids)
         {
             var payload = PrepareDeletePayload(options.Storage, recordsUids);
             var responseData = await PostQuery(options, "delete_secret", payload);
-            var response = JsonUtils.ParseJson<DeleteSecretResponse>(responseData);
-            var records = response?.records ?? Array.Empty<DeleteSecretResponseRecord>();
+            var response = ParseDeleteReply<DeleteSecretResponse>(responseData);
+            var records = DeleteRowsInRequestOrder(recordsUids, response?.records, r => r.recordUid);
             foreach (var r in records)
             {
+                if (string.IsNullOrEmpty(r.responseCode))
+                    r.responseCode = "unknown";
                 if (r.responseCode != "ok")
                     Console.Error.WriteLine(string.IsNullOrEmpty(r.folderUid)
                         ? $"Failed to delete record {r.recordUid}: {r.responseCode} {r.errorMessage}"
                         : $"Failed to delete record {r.recordUid} in folder {r.folderUid}: {r.responseCode} {r.errorMessage}");
             }
             return records
-                .OrderBy(r => RequestIndex(recordsUids, r.recordUid))
                 .Select(r => new DeleteSecretResult(r.recordUid, r.responseCode, r.errorMessage, r.folderUid))
                 .ToArray();
         }
 
         // The SDK deletes only a subfolder of a classic shared folder. A delete on an NSF (Keeper Drive) folder
         // would move it and its subtree to the trash for every member, and KSM has no restore. get_folders
-        // cannot tell the two apart by itself (an NSF folder can be listed, and may carry a parent), so the SDK
-        // follows each requested UID up to its root and sends the UID only when that root is a confirmed classic
-        // shared folder. A root is classic when its key opens with the app key and its data is AES-CBC. Any
+        // cannot tell the two apart by itself. It can list an NSF folder, and the server omits its parent.
+        // So the SDK follows each requested UID up to its root. It sends the UID only when that root is a confirmed
+        // classic shared folder. A root is classic when its key opens with the app key and its data is AES-CBC. Any
         // other root gets one get_secret scoped to those roots: an entry with data is NSF, an entry without
         // data is classic, and no entry leaves the root unconfirmed. Conflicting parents for one UID, a parent
         // cycle or an unconfirmed root fail closed. Every UID that is not sent gets the result that the server
         // gives for a shared folder or for an unknown folder. The parent comes from the raw response, so a
-        // subfolder that the SDK cannot decrypt can still be deleted.
+        // subfolder that the SDK cannot decrypt can still be deleted. An entry that is null or empty names
+        // no folder. The SDK does not look it up or send it. It gets its own doesnt_exist result.
         public static async Task<DeleteFolderResult[]> DeleteFolder(SecretsManagerOptions options, string[] folderUids, bool forceDeletion = false)
         {
             if (folderUids == null || folderUids.Length == 0)
@@ -1065,11 +1069,12 @@ namespace SecretsManager
                 return await PostDeleteFolder(options, folderUids, forceDeletion, log: true);
             }
 
+            var named = folderUids.Where(uid => !string.IsNullOrEmpty(uid)).ToArray();
             var (listing, appKey, _) = await FetchFoldersResponse(options);
             var (entries, conflicted) = IndexFolders(listing);
 
             var rootOf = new Dictionary<string, string>();
-            foreach (var uid in folderUids.Distinct())
+            foreach (var uid in named.Distinct())
             {
                 rootOf[uid] = FindRoot(uid, entries, conflicted);
             }
@@ -1077,29 +1082,32 @@ namespace SecretsManager
             var roots = rootOf.Values.Where(r => r != null).Distinct().ToArray();
             var confirmed = await ConfirmClassicRoots(options, entries, appKey, roots);
 
-            var allowed = folderUids.Where(uid => rootOf[uid] != null && rootOf[uid] != uid && confirmed.Contains(rootOf[uid])).ToArray();
+            var allowed = named.Where(uid => rootOf[uid] != null && rootOf[uid] != uid && confirmed.Contains(rootOf[uid])).ToArray();
             if (allowed.Length == folderUids.Length)
             {
                 return await PostDeleteFolder(options, folderUids, forceDeletion, log: true);
             }
 
             var local = new Dictionary<string, DeleteFolderResult>();
-            foreach (var uid in folderUids.Except(allowed))
+            foreach (var uid in named.Except(allowed))
             {
                 local[uid] = rootOf[uid] == uid && confirmed.Contains(uid)
                     ? new DeleteFolderResult(uid, "access_denied", $"Folder [{uid}] is a shared folder and cannot be deleted")
-                    : new DeleteFolderResult(uid, "doesnt_exist", $"Folder [{uid}] is either not associated with this device, has already been deleted, or doesn't exist");
+                    : DeleteFolderNotFound(uid);
             }
 
             var server = allowed.Length > 0
                 ? await PostDeleteFolder(options, allowed, forceDeletion, log: false)
                 : Array.Empty<DeleteFolderResult>();
             var serverByUid = server.GroupBy(x => x.FolderUid).ToDictionary(g => g.Key, g => g.First());
-            var results = folderUids.Distinct()
-                .Select(uid => local.TryGetValue(uid, out var item) ? item : serverByUid.TryGetValue(uid, out var fromServer) ? fromServer : null)
+            var places = DeleteRequestPlaces(folderUids);
+            var results = folderUids
+                .Where((uid, index) => string.IsNullOrEmpty(uid) || places[uid] == index)
+                .Select(uid => string.IsNullOrEmpty(uid) ? DeleteFolderNotFound(uid) : local.TryGetValue(uid, out var item) ? item : serverByUid.TryGetValue(uid, out var fromServer) ? fromServer : null)
                 .Where(item => item != null)
                 .ToList();
-            results.AddRange(server.Where(x => !results.Contains(x)));
+            var listed = new HashSet<DeleteFolderResult>(results);
+            results.AddRange(server.Where(x => !listed.Contains(x)));
             foreach (var r in results.Where(r => r.ResponseCode != "ok"))
             {
                 Console.Error.WriteLine($"Failed to delete folder {r.FolderUid}: {r.ResponseCode} {r.ErrorMessage}");
@@ -1229,8 +1237,12 @@ namespace SecretsManager
         {
             var payload = PrepareDeleteFolderPayload(options.Storage, folderUids, forceDeletion);
             var responseData = await PostQuery(options, "delete_folder", payload);
-            var response = JsonUtils.ParseJson<DeleteFolderResponseBody>(responseData);
-            var folders = response?.folders ?? Array.Empty<DeleteFolderResponseRecord>();
+            var response = ParseDeleteReply<DeleteFolderResponseBody>(responseData);
+            var folders = DeleteRowsInRequestOrder(folderUids, response?.folders, f => f.folderUid);
+            foreach (var f in folders.Where(f => string.IsNullOrEmpty(f.responseCode)))
+            {
+                f.responseCode = "unknown";
+            }
             if (log)
             {
                 foreach (var f in folders)
@@ -1240,15 +1252,47 @@ namespace SecretsManager
                 }
             }
             return folders
-                .OrderBy(f => RequestIndex(folderUids, f.folderUid))
                 .Select(f => new DeleteFolderResult(f.folderUid, f.responseCode, f.errorMessage))
                 .ToArray();
         }
 
-        private static int RequestIndex(string[] requested, string uid)
+        // The server has already deleted the items when it sends its reply. A reply with no content gives no
+        // rows. Any other reply that is not JSON still throws.
+        private static T ParseDeleteReply<T>(byte[] reply) where T : class
         {
-            var index = Array.IndexOf(requested, uid);
-            return index < 0 ? int.MaxValue : index;
+            return reply.All(b => b == ' ' || b == '\t' || b == '\r' || b == '\n')
+                ? null
+                : JsonUtils.ParseJson<T>(reply);
+        }
+
+        // Maps each UID of a request to the place of its first entry. An entry that is null has no place.
+        private static Dictionary<string, int> DeleteRequestPlaces(string[] requested)
+        {
+            var places = new Dictionary<string, int>();
+            for (var i = 0; requested != null && i < requested.Length; i++)
+            {
+                if (requested[i] != null && !places.ContainsKey(requested[i]))
+                {
+                    places.Add(requested[i], i);
+                }
+            }
+            return places;
+        }
+
+        // This method keeps only the rows that name a requested UID. It returns them in the order of the request.
+        // Rows of one UID keep the order of the reply. It drops a row that is null or has no UID.
+        private static T[] DeleteRowsInRequestOrder<T>(string[] requested, T[] rows, Func<T, string> uidOf) where T : class
+        {
+            var places = DeleteRequestPlaces(requested);
+            return (rows ?? Array.Empty<T>())
+                .Where(row => row != null && uidOf(row) != null && places.ContainsKey(uidOf(row)))
+                .OrderBy(row => places[uidOf(row)])
+                .ToArray();
+        }
+
+        private static DeleteFolderResult DeleteFolderNotFound(string uid)
+        {
+            return new DeleteFolderResult(uid, "doesnt_exist", $"Folder [{uid}] is either not associated with this device, has already been deleted, or doesn't exist");
         }
 
         private const string NsfFolderListHint = "To create a record in an NSF (Keeper Drive) folder, pass the folder list from GetFolders(options, true).";
