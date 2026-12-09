@@ -54,13 +54,27 @@ function Register-KeeperVault {
     Write-Error "Vault $($LocalVaultName) uses $($localVaultModuleName), which only works on macOS. Register a Microsoft.PowerShell.SecretStore vault and pass its name to -LocalVaultName."
     return
   }
-  if (-not (Microsoft.Powershell.SecretManagement\Test-SecretVault -Name $LocalVaultName -ErrorAction SilentlyContinue)) {
-    Write-Error "Vault $($LocalVaultName) ($($localVaultModuleName)) failed Test-SecretVault, so the Keeper Vault config cannot be stored in it. Run Test-SecretVault -Name $($LocalVaultName) to see why."
-    return
-  }
   $configSecretName = 'KeeperVault.' + $Name
   Write-Host "Storing Keeper Vault config $($configSecretName) in $($localVaultModuleName) Vault named $($LocalVaultName)"
   $moduleInstance = Import-Module -Name $localVaultModuleName -PassThru -ErrorAction Stop
+  # Store a temporary secret in the vault, then remove it. Do this before the function redeems the token.
+  # A locked or new vault asks for its password here. Test-SecretVault does not ask for a password.
+  # Test-SecretVault also reads a "[" in the vault name as a pattern.
+  $probeSecretName = $configSecretName + '.probe.' + [guid]::NewGuid().ToString('N')
+  try {
+    & $moduleInstance Set-Secret -Name $probeSecretName -Secret @{ probe = 'keeper' } -VaultName $LocalVaultName -ErrorAction Stop
+  }
+  catch {
+    $tokenNote = if ($PSCmdlet.ParameterSetName -eq 'Token') { ' The one-time token is not used.' } else { '' }
+    Write-Error "Vault $($LocalVaultName) ($($localVaultModuleName)) cannot store the Keeper Vault config: $($_.Exception.Message.TrimEnd('.')). Keeper Vault $($Name) was not registered.$($tokenNote)"
+    return
+  }
+  try {
+    & $moduleInstance Remove-Secret -Name $probeSecretName -VaultName $LocalVaultName -ErrorAction Stop
+  }
+  catch {
+    Write-Warning "Remove-Secret reported an error for the temporary secret $($probeSecretName) in Vault $($LocalVaultName): $($_.Exception.Message.TrimEnd('.')). If the secret is still in the vault, remove it."
+  }
   switch ($PSCmdlet.ParameterSetName) {
     'Token' {
       $result = Get-KeeperVaultConfig -OneTimeToken $OneTimeToken
@@ -77,7 +91,8 @@ function Register-KeeperVault {
     & $moduleInstance Set-Secret -Name $configSecretName -Secret $result.Data -VaultName $LocalVaultName -ErrorAction Stop
   }
   catch {
-    Write-Error "Could not store Keeper Vault config $($configSecretName) in Vault $($LocalVaultName): $($_.Exception.Message). Keeper Vault $($Name) was not registered."
+    $tokenNote = if ($PSCmdlet.ParameterSetName -eq 'Token') { ' The one-time token is already used.' } else { '' }
+    Write-Error "Could not store Keeper Vault config $($configSecretName) in Vault $($LocalVaultName): $($_.Exception.Message.TrimEnd('.')). Keeper Vault $($Name) was not registered.$($tokenNote)"
     return
   }
   $vaultParameters = @{
