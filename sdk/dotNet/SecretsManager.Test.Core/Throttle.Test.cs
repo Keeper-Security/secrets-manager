@@ -101,6 +101,63 @@ namespace SecretsManager.Test
             Assert.That(draws.Min(), Is.LessThan(0.05));
         }
 
+        // A Random that notes when two threads are inside NextDouble at the same time. The pause keeps
+        // each draw open. A second thread can then enter a draw that has no lock.
+        private sealed class OverlapProbeRandom : Random
+        {
+            private int _inside;
+
+            public volatile bool Overlapped;
+
+            public override double NextDouble()
+            {
+                if (System.Threading.Interlocked.Increment(ref _inside) > 1) Overlapped = true;
+                System.Threading.Thread.Sleep(50);
+                System.Threading.Interlocked.Decrement(ref _inside);
+                return 0.5;
+            }
+        }
+
+        [Test]
+        public void ThrottleJitter_Default_NeverRunsTwoDrawsAtOnce()
+        {
+            // Random is not thread safe. Several tasks of one process can draw at the same time.
+            // This happens when they share a client and the backend throttles all of them.
+            const int drawThreadCount = 5;
+            var probe = new OverlapProbeRandom();
+            var original = SecretsManagerClient.ThrottleRng;
+            SecretsManagerClient.ThrottleRng = probe;
+            try
+            {
+                var start = new System.Threading.Barrier(drawThreadCount);
+                var draws = new double[drawThreadCount];
+                var failures = new List<Exception>();
+                var threads = Enumerable.Range(0, drawThreadCount).Select(i => new System.Threading.Thread(() =>
+                {
+                    try
+                    {
+                        start.SignalAndWait(TimeSpan.FromSeconds(30));
+                        draws[i] = SecretsManagerClient.ThrottleJitter();
+                    }
+                    catch (Exception e)
+                    {
+                        lock (failures) failures.Add(e);
+                    }
+                })).ToArray();
+
+                foreach (var thread in threads) thread.Start();
+                foreach (var thread in threads) Assert.That(thread.Join(TimeSpan.FromSeconds(30)), Is.True, "a draw did not end");
+
+                Assert.That(failures, Is.Empty);
+                Assert.That(probe.Overlapped, Is.False);
+                Assert.That(draws, Is.All.EqualTo(0.125)); // 0.5 of the 25% limit
+            }
+            finally
+            {
+                SecretsManagerClient.ThrottleRng = original;
+            }
+        }
+
         // --- unit: ParseThrottle ---
 
         [Test]
@@ -115,6 +172,46 @@ namespace SecretsManager.Test
             Assert.That(SecretsManagerClient.ParseThrottle(CryptoUtils.StringToBytes("[\"throttled\"]")), Is.Null);
             Assert.That(SecretsManagerClient.ParseThrottle(CryptoUtils.StringToBytes("not json")), Is.Null);
             Assert.That(SecretsManagerClient.ParseThrottle(Array.Empty<byte>()), Is.Null);
+        }
+
+        // Returns a culture with a decimal comma. The culture data of the machine can lack it, for example
+        // in the invariant globalization mode. The test is then inconclusive, not a false failure.
+        private static CultureInfo CultureWithDecimalComma(string name)
+        {
+            try
+            {
+                var culture = CultureInfo.GetCultureInfo(name);
+                if (culture.NumberFormat.NumberDecimalSeparator == ",") return culture;
+            }
+            catch (CultureNotFoundException)
+            {
+            }
+
+            Assert.Inconclusive($"The machine has no data for the culture {name}.");
+            return null;
+        }
+
+        [TestCase("de-DE")]
+        [TestCase("fr-FR")]
+        [TestCase("tr-TR")]
+        public void ParseThrottle_StringRetryAfter_DoesNotUseTheCurrentCulture(string cultureName)
+        {
+            var culture = CultureWithDecimalComma(cultureName);
+            var original = CultureInfo.CurrentCulture;
+            CultureInfo.CurrentCulture = culture;
+            try
+            {
+                // In every culture, the point is the decimal separator. A comma gives no hint.
+                // The SDK then keeps the base wait.
+                Assert.That(SecretsManagerClient.ParseThrottle(CryptoUtils.StringToBytes("{\"error\":\"throttled\",\"retry_after\":\"2.5\"}")), Is.EqualTo(2.5));
+                Assert.That(SecretsManagerClient.ParseThrottle(CryptoUtils.StringToBytes("{\"error\":\"throttled\",\"retry_after\":\"2,5\"}")), Is.EqualTo(0));
+                Assert.That(SecretsManagerClient.ParseThrottle(CryptoUtils.StringToBytes("{\"error\":\"throttled\",\"retry_after\":\"3\"}")), Is.EqualTo(3));
+                Assert.That(SecretsManagerClient.ParseThrottle(CryptoUtils.StringToBytes("{\"error\":\"throttled\",\"retry_after\":2.5}")), Is.EqualTo(2.5));
+            }
+            finally
+            {
+                CultureInfo.CurrentCulture = original;
+            }
         }
 
         // --- public API shape ---
@@ -454,6 +551,222 @@ namespace SecretsManager.Test
             Assert.That(text, Does.Contain("Fetch after binding failed: InvalidOperationException"));
             // The log line holds the exception type only. It never holds the exception message.
             Assert.That(text, Does.Not.Contain("stop-wait"));
+        }
+
+        [TestCase("de-DE")]
+        [TestCase("fr-FR")]
+        [TestCase("tr-TR")]
+        public async Task Warning_WaitSeconds_DoNotUseTheCurrentCulture(string cultureName)
+        {
+            var culture = CultureWithDecimalComma(cultureName);
+            var original = CultureInfo.CurrentCulture;
+            CultureInfo.CurrentCulture = culture;
+            try
+            {
+                var script = new Script(Throttled(), Ok());
+                var (options, _) = MakeOptions(script.Run);
+
+                var text = await CaptureStandardError(async () => await SecretsManagerClient.GetSecrets(options));
+
+                Assert.That(text, Does.Match(@"retrying in \d+\.\ds"));
+            }
+            finally
+            {
+                CultureInfo.CurrentCulture = original;
+            }
+        }
+
+        // The first request of a new client binds it. The reply holds the encrypted app key.
+        private static Func<TransmissionKey, KeeperHttpResponse> BindReply()
+        {
+            var clientKey = CryptoUtils.WebSafe64ToBytes(FakeToken);
+            var encryptedAppKey = CryptoUtils.BytesToBase64(CryptoUtils.Encrypt(new byte[32], clientKey));
+            return Ok($"{{\"encryptedAppKey\":\"{encryptedAppKey}\"}}");
+        }
+
+        [Test]
+        public async Task FollowUp_AfterFirstBind_WaitsForOneRetryOnly_GetSecrets()
+        {
+            var script = new Script(BindReply(), Throttled());
+            var (options, sleeps) = MakeOptions(script.Run);
+
+            KeeperSecrets secrets = null;
+            var text = await CaptureStandardError(async () => secrets = await SecretsManagerClient.GetSecrets(options));
+
+            // The first wait is 11 to 13.75 s. The second wait is 22 s or more. That wait passes the
+            // limit of 30 s. The SDK then stops and returns the reply of the first request.
+            Assert.That(secrets.Records, Is.Empty);
+            Assert.That(script.Calls, Is.EqualTo(3)); // the bind, the follow-up, and one retry
+            Assert.That(sleeps.Count, Is.EqualTo(1));
+            Assert.That(sleeps[0], Is.InRange(11000, 13750));
+            Assert.That(text, Does.Contain("Fetch after binding failed: KeeperThrottleException"));
+        }
+
+        [Test]
+        public async Task FollowUp_AfterFirstBind_WaitsForOneRetryOnly_GetFolders()
+        {
+            var script = new Script(BindReply(), Throttled());
+            var (options, sleeps) = MakeOptions(script.Run);
+
+            KeeperFolder[] folders = null;
+            var text = await CaptureStandardError(async () => folders = await SecretsManagerClient.GetFolders(options));
+
+            Assert.That(folders, Is.Empty);
+            Assert.That(script.Calls, Is.EqualTo(3)); // the bind, the follow-up, and one retry
+            Assert.That(sleeps.Count, Is.EqualTo(1));
+            Assert.That(sleeps[0], Is.InRange(11000, 13750));
+            Assert.That(text, Does.Contain("GetFolders follow-up request after binding failed: KeeperThrottleException"));
+        }
+
+        [Test]
+        public async Task FollowUp_AfterFirstBind_ThatPassesOnTheRetry_IsComplete()
+        {
+            // The follow-up finishes the bind on the server. One retry must be possible.
+            var script = new Script(BindReply(), Throttled(), Ok());
+            var (options, sleeps) = MakeOptions(script.Run);
+
+            var text = await CaptureStandardError(async () => await SecretsManagerClient.GetSecrets(options));
+
+            Assert.That(script.Calls, Is.EqualTo(3));
+            Assert.That(sleeps.Count, Is.EqualTo(1));
+            Assert.That(text, Does.Not.Contain("after binding failed"));
+        }
+
+        [Test]
+        public async Task FollowUp_AfterFirstBind_CountsAllWaitsAgainstTheLimit()
+        {
+            // A retry_after of 8 s gives waits of 8 to 10 s. Three waits total 24 to 30 s.
+            // A fourth wait will pass the limit of 30 s.
+            var script = new Script(BindReply(), Throttled(429, 8));
+            var (options, sleeps) = MakeOptions(script.Run);
+
+            await CaptureStandardError(async () => await SecretsManagerClient.GetSecrets(options));
+
+            Assert.That(sleeps.Count, Is.EqualTo(3));
+            Assert.That(script.Calls, Is.EqualTo(5)); // the bind, the follow-up, and three retries
+        }
+
+        [Test]
+        public async Task FollowUp_AfterFirstBind_WithRetryAfterAboveTheLimit_SendsNoRetry()
+        {
+            var script = new Script(BindReply(), Throttled(429, 100));
+            var (options, sleeps) = MakeOptions(script.Run);
+
+            var text = await CaptureStandardError(async () => await SecretsManagerClient.GetSecrets(options));
+
+            Assert.That(sleeps, Is.Empty);
+            Assert.That(script.Calls, Is.EqualTo(2));
+            Assert.That(text, Does.Contain("Fetch after binding failed: KeeperThrottleException"));
+        }
+
+        [Test]
+        public async Task FollowUp_AfterFirstBind_UsesTheProxyOfTheOptions()
+        {
+            var proxies = new List<string>();
+            var script = new Script(BindReply(), Throttled(), Ok());
+            var (plain, _) = MakeOptions((url, tk, payload, proxy) =>
+            {
+                proxies.Add(proxy);
+                return script.Run(url, tk, payload, proxy);
+            });
+            var options = new SecretsManagerOptions(plain.Storage, plain.QueryFunction, false, "http://proxy.invalid:3128", ms => Task.CompletedTask);
+
+            await CaptureStandardError(async () => await SecretsManagerClient.GetSecrets(options));
+
+            Assert.That(proxies, Is.EqualTo(new[] { "http://proxy.invalid:3128", "http://proxy.invalid:3128", "http://proxy.invalid:3128" }));
+        }
+
+        [Test]
+        public async Task FirstBindRequest_Throttled_KeepsTheFullWaitSchedule()
+        {
+            // Only the follow-up request has a limit. The request that binds the client waits as before.
+            var script = new Script(Throttled(), Throttled(), Throttled(), BindReply(), Ok());
+            var (options, sleeps) = MakeOptions(script.Run);
+
+            await CaptureStandardError(async () => await SecretsManagerClient.GetSecrets(options));
+
+            Assert.That(script.Calls, Is.EqualTo(5));
+            Assert.That(sleeps.Count, Is.EqualTo(3)); // 11, 22, and 44 s: more than 30 s in total
+        }
+
+        [Test]
+        public async Task FirstGetFoldersRequest_Throttled_KeepsTheFullWaitSchedule()
+        {
+            // Only the follow-up request has a limit. The request that binds the client waits as before.
+            var script = new Script(Throttled(), Throttled(), Throttled(), BindReply(), Ok());
+            var (options, sleeps) = MakeOptions(script.Run);
+
+            var folders = await SecretsManagerClient.GetFolders(options);
+
+            Assert.That(folders, Is.Empty);
+            Assert.That(script.Calls, Is.EqualTo(5));
+            Assert.That(sleeps.Count, Is.EqualTo(3)); // 11, 22, and 44 s: more than 30 s in total
+        }
+
+        // --- unit: the options of the follow-up request ---
+
+        [Test]
+        public void FollowUpOptions_KeepEverySetting()
+        {
+            var storage = new InMemoryStorage();
+            QueryFunction query = (url, tk, payload, proxy) => Task.FromResult(new KeeperHttpResponse(Array.Empty<byte>(), false, 200));
+            Func<int, Task> sleep = ms => Task.CompletedTask;
+            var original = new SecretsManagerOptions(storage, query, true, "http://proxy.invalid:3128", sleep);
+
+            var copy = SecretsManagerClient.WithFollowUpWaitCap(original);
+
+            Assert.That(copy, Is.Not.SameAs(original));
+            Assert.That(copy.Storage, Is.SameAs(storage));
+            Assert.That(copy.QueryFunction, Is.SameAs(query));
+            Assert.That(copy.AllowUnverifiedCertificate, Is.True);
+            Assert.That(copy.ProxyUrl, Is.EqualTo("http://proxy.invalid:3128"));
+            Assert.That(copy.ThrottleSleep, Is.Not.Null.And.Not.SameAs(sleep));
+            Assert.That(original.ThrottleSleep, Is.SameAs(sleep)); // the options of the caller do not change
+        }
+
+        [Test]
+        public async Task FollowUpOptions_PassWaitsToTheSleepUpToThirtySeconds_ThenThrow()
+        {
+            var waits = new List<int>();
+            var copy = SecretsManagerClient.WithFollowUpWaitCap(
+                new SecretsManagerOptions(new InMemoryStorage(), null, false, null, ms =>
+                {
+                    waits.Add(ms);
+                    return Task.CompletedTask;
+                }));
+
+            await copy.ThrottleSleep(10000);
+            await copy.ThrottleSleep(20000); // 30 s in total is still inside the limit
+            var ex = Assert.ThrowsAsync<KeeperThrottleException>(async () => await copy.ThrottleSleep(1));
+
+            Assert.That(waits, Is.EqualTo(new[] { 10000, 20000 }));
+            Assert.That(ex.Message, Does.Contain("30 s"));
+        }
+
+        [Test]
+        public async Task FollowUpOptions_EachCopyHasItsOwnLimit()
+        {
+            var options = new SecretsManagerOptions(new InMemoryStorage(), null, false, null, ms => Task.CompletedTask);
+            var first = SecretsManagerClient.WithFollowUpWaitCap(options);
+            var second = SecretsManagerClient.WithFollowUpWaitCap(options);
+
+            await first.ThrottleSleep(30000);
+
+            Assert.ThrowsAsync<KeeperThrottleException>(async () => await first.ThrottleSleep(1));
+            await second.ThrottleSleep(30000);
+        }
+
+        [Test]
+        public async Task FollowUpOptions_WithoutASleep_UseTheDefaultWait()
+        {
+            var copy = SecretsManagerClient.WithFollowUpWaitCap(new SecretsManagerOptions(new InMemoryStorage()));
+            var timer = System.Diagnostics.Stopwatch.StartNew();
+
+            await copy.ThrottleSleep(100);
+
+            // The default sleep is Task.Delay. The test accepts half of the wait as the lower bound.
+            // A coarse timer then does not fail the test.
+            Assert.That(timer.ElapsedMilliseconds, Is.GreaterThanOrEqualTo(50));
         }
 
         // --- real HTTP through PostFunction ---

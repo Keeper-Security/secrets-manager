@@ -670,12 +670,21 @@ namespace SecretsManager
         private const int BaseThrottleDelaySec = 11; // 1 s safety margin over the backend's 10 s window
         private const int MaxThrottleDelaySec = 176; // cap on a server retry_after (BaseThrottleDelaySec * 2^4)
         private const double MaxThrottleJitter = 0.25; // jitter is 0 to +25% of the wait
-        private static readonly Random ThrottleRng = new Random();
+        private const int MaxFollowUpWaitSec = 30; // the follow-up request after a first bind waits this long in total
+        private static readonly object ThrottleRngLock = new object();
+        internal static Random ThrottleRng = new Random(); // unit tests can replace it
 
         // Jitter multiplier in [0, MaxThrottleJitter). It is one-sided, so a wait is never shorter
         // than its base. A retry inside the 10 s window gets a throttle response again. Unit tests
         // can replace this function.
-        internal static Func<double> ThrottleJitter = () => ThrottleRng.NextDouble() * MaxThrottleJitter;
+        internal static Func<double> ThrottleJitter = () =>
+        {
+            // Random is not thread safe. Each draw holds the lock.
+            lock (ThrottleRngLock)
+            {
+                return ThrottleRng.NextDouble() * MaxThrottleJitter;
+            }
+        };
 
         private const string ClientIdHashTag = "KEEPER_SECRETS_MANAGER_CLIENT_ID"; // Tag for hashing the client key to client id
 
@@ -736,7 +745,8 @@ namespace SecretsManager
             {
                 try
                 {
-                    await FetchAndDecryptSecrets(options, queryOptions);
+                    // The total wait of a throttled follow-up has a limit.
+                    await FetchAndDecryptSecrets(WithFollowUpWaitCap(options), queryOptions);
                 }
                 catch (Exception e)
                 {
@@ -762,7 +772,8 @@ namespace SecretsManager
                 // exception type is logged: a server error body can echo request data.
                 try
                 {
-                    await FetchAndDecryptFolders(options);
+                    // The total wait of a throttled follow-up has a limit.
+                    await FetchAndDecryptFolders(WithFollowUpWaitCap(options));
                 }
                 catch (Exception e)
                 {
@@ -2282,7 +2293,8 @@ namespace SecretsManager
                 if (root.TryGetProperty("retry_after", out var raEl))
                 {
                     if (raEl.ValueKind == JsonValueKind.Number) retryAfter = raEl.GetDouble();
-                    else if (raEl.ValueKind == JsonValueKind.String && double.TryParse(raEl.GetString(), out var parsed)) retryAfter = parsed;
+                    else if (raEl.ValueKind == JsonValueKind.String && double.TryParse(raEl.GetString(),
+                        System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var parsed)) retryAfter = parsed;
                 }
                 return Math.Max(retryAfter, 0);
             }
@@ -2318,6 +2330,29 @@ namespace SecretsManager
             return (int)((baseSec + baseSec * jitterFraction) * 1000);
         }
 
+        /// <summary>
+        /// Returns a copy of <paramref name="options"/> for the follow-up request after a first bind.
+        /// The SDK does not use the result of that request. Its throttle waits have a limit of
+        /// MaxFollowUpWaitSec in total. The throttle sleep of the copy throws a
+        /// <see cref="KeeperThrottleException"/> when the next wait passes the limit. Every other
+        /// setting of the copy is the same as in <paramref name="options"/>.
+        /// </summary>
+        internal static SecretsManagerOptions WithFollowUpWaitCap(SecretsManagerOptions options)
+        {
+            var throttleSleep = options.ThrottleSleep ?? (ms => Task.Delay(ms));
+            var remainingMs = MaxFollowUpWaitSec * 1000;
+            return new SecretsManagerOptions(options.Storage, options.QueryFunction, options.AllowUnverifiedCertificate, options.ProxyUrl, ms =>
+            {
+                if (ms > remainingMs)
+                {
+                    throw new KeeperThrottleException($"Request throttled by Keeper backend; the next wait passes the limit of {MaxFollowUpWaitSec} s");
+                }
+
+                remainingMs -= ms;
+                return throttleSleep(ms);
+            });
+        }
+
         private static async Task<byte[]> PostQuery<T>(SecretsManagerOptions options, string path, T payload)
         {
             var hostName = options.Storage.GetString(KeyHostname);
@@ -2351,7 +2386,7 @@ namespace SecretsManager
                                 throw new KeeperThrottleException($"Request throttled by Keeper backend; exhausted {MaxThrottleRetries} retries");
                             }
                             var delayMs = ThrottleDelayMs(throttleAttempt, retryAfter.Value);
-                            Console.Error.WriteLine($"WARNING: Request throttled (attempt {throttleAttempt + 1}/{MaxThrottleRetries}); retrying in {delayMs / 1000.0:F1}s");
+                            Console.Error.WriteLine(FormattableString.Invariant($"WARNING: Request throttled (attempt {throttleAttempt + 1}/{MaxThrottleRetries}); retrying in {delayMs / 1000.0:F1}s"));
                             await throttleSleep(delayMs);
                             throttleAttempt++;
                             continue;
