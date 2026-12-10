@@ -1477,7 +1477,7 @@ module KeeperSecretsManager
 
         @logger.debug("POST URL: #{url}")
         @logger.debug("PublicKeyId header: #{transmission_key.public_key_id}")
-        @logger.debug("TransmissionKey header: #{Utils.bytes_to_base64(transmission_key.encrypted_key)[0..50]}...")
+        @logger.debug("TransmissionKey header (encrypted): #{Utils.bytes_to_base64(transmission_key.encrypted_key)[0..50]}...")
         @logger.debug("TransmissionKey full base64 length: #{Utils.bytes_to_base64(transmission_key.encrypted_key).length}")
         @logger.debug("Signature header: #{Utils.bytes_to_base64(encrypted_payload.signature)[0..50]}...")
         @logger.debug("Request body length: #{encrypted_payload.encrypted_payload.bytesize} bytes")
