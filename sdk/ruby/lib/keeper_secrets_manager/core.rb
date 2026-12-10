@@ -21,6 +21,8 @@ module KeeperSecretsManager
       # Throttle retry. The backend throttles with HTTP 429 (or HTTP 403) and {"error":"throttled"}
       # per clientId+endpoint (100 requests / 10s window; memcached TTL 10s that resets on every
       # request, so the counter only clears after 10s of silence).
+      # Per request, the 5 waits total 341s to 426.25s with no retry_after, and 880s to 1100s when
+      # each reply has retry_after of 176 or more. No deadline bounds a call.
       MAX_THROTTLE_RETRIES = 5
       BASE_THROTTLE_DELAY_SEC = 11  # 1s safety margin over the backend's 10s memcached TTL
       MAX_THROTTLE_DELAY_SEC = 176  # cap on server-supplied retry_after (BASE * 2**4)
@@ -1719,7 +1721,9 @@ module KeeperSecretsManager
       # Backoff delay (seconds) for a 0-based attempt: retry_after when > 0, otherwise exponential
       # backoff (BASE_THROTTLE_DELAY_SEC * 2**attempt -> 11, 22, 44, 88, 176s). A 0 to +25% jitter
       # is applied (one-sided so delay is always >= floor, preventing a retry before the backend's
-      # 10s memcached window expires).
+      # 10s memcached window expires). rand(0.0..0.25) includes 0.25, so the longest wait is 220s.
+      # The 5 waits total 341s to 426.25s, or 880s to 1100s when each retry_after is 176 or more.
+      # No deadline bounds a call.
       def throttle_delay(attempt, retry_after = 0)
         base = retry_after.to_f.positive? ? retry_after.to_f : BASE_THROTTLE_DELAY_SEC * (2**attempt)
         base = MAX_THROTTLE_DELAY_SEC if base > MAX_THROTTLE_DELAY_SEC
