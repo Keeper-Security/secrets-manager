@@ -175,5 +175,40 @@ RSpec.describe 'Proxy Configuration' do
       expect(log.string).not_to include('pr0xyPassw0rd')
       expect(log.string).not_to include('proxyuser')
     end
+
+    {
+      'a space in the password' => 'http://proxyuser:pr0xy Passw0rd@proxy.example.com:8080',
+      'a space in the host' => 'http://proxyuser:pr0xyPassw0rd@proxy example.com:8080',
+      'a bad IPv6 host' => 'http://proxyuser:pr0xyPassw0rd@[::zz]:8080',
+      'a bad percent escape' => 'http://proxyuser:pr0xyPassw0rd@proxy%zz.example.com:8080',
+      'a letter in the port' => 'http://proxyuser:pr0xyPassw0rd@proxy.example.com:80a0'
+    }.each do |shape, bad_url|
+      it "keeps credentials out of the error cause for a proxy_url with #{shape}" do
+        expect {
+          KeeperSecretsManager.new(config: storage, proxy_url: bad_url)
+        }.to raise_error(ArgumentError) do |e|
+          expect(e.cause).to be_nil
+          expect(e.full_message(highlight: false)).not_to include('Passw0rd')
+          expect(e.full_message(highlight: false)).not_to include('proxyuser')
+        end
+      end
+    end
+
+    it 'keeps credentials out of the error cause for a malformed HTTPS_PROXY' do
+      saved = ENV['HTTPS_PROXY']
+      ENV['HTTPS_PROXY'] = 'http://proxyuser:pr0xy Passw0rd@proxy.example.com:8080'
+      begin
+        expect {
+          KeeperSecretsManager.new(config: storage)
+        }.to raise_error(ArgumentError) do |e|
+          expect(e.message).to match(/http or https URL/)
+          expect(e.cause).to be_nil
+          expect(e.full_message(highlight: false)).not_to include('Passw0rd')
+          expect(e.full_message(highlight: false)).not_to include('proxyuser')
+        end
+      ensure
+        saved.nil? ? ENV.delete('HTTPS_PROXY') : ENV['HTTPS_PROXY'] = saved
+      end
+    end
   end
 end
