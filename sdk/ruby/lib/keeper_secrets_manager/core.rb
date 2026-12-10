@@ -822,43 +822,11 @@ module KeeperSecretsManager
         }
       end
 
-      # Get file metadata from server
-      def get_file_data(file_uid)
-        payload = prepare_get_payload(nil)
-        payload.file_uids = [file_uid]
-
-        response = post_query('get_files', payload)
-        response_dict = JSON.parse(response)
-
-        if response_dict['files'] && !response_dict['files'].empty?
-          file_data = response_dict['files'].first
-
-          # Decrypt file metadata
-          # Get app key for decryption
-          app_key_str = @config.get_string(ConfigKeys::KEY_APP_KEY)
-          if app_key_str && !app_key_str.empty?
-            app_key = Utils.base64_to_bytes(app_key_str)
-          else
-            # Decrypt app key with client key
-            app_key_encrypted = Utils.base64_to_bytes(@config.get_string(ConfigKeys::KEY_ENCRYPTED_APP_KEY))
-            client_key = get_client_key
-            app_key = Crypto.decrypt_aes_gcm(app_key_encrypted, client_key)
-          end
-
-          encrypted_data = Utils.base64_to_bytes(file_data['data'])
-          decrypted_json = Crypto.decrypt_aes_gcm(encrypted_data, app_key)
-
-          JSON.parse(decrypted_json).merge('fileKey' => file_data['fileKey'])
-        else
-          raise Error, "File not found: #{file_uid}"
-        end
-      end
-
       # Download encrypted file from URL
       def download_encrypted_file(url)
         uri = URI(url)
 
-        @logger.debug("Downloading file from URL: #{url}")
+        @logger.debug("Downloading file from #{uri.scheme}://#{uri.host}#{uri.path}")
 
         request = Net::HTTP::Get.new(uri)
 
@@ -1388,7 +1356,6 @@ module KeeperSecretsManager
         end
 
         @logger.debug("Using server public key ID: #{key_id}")
-        @logger.debug("Server public key string: #{server_public_key_str[0..20]}...")
 
         # Generate random key
         key = Crypto.generate_encryption_key_bytes
@@ -1413,7 +1380,9 @@ module KeeperSecretsManager
         # Convert payload to JSON
         payload_json = payload.to_json
 
-        @logger.debug("Payload: #{payload_json}")
+        # Log the field names and the size only, never the values
+        fields = payload.respond_to?(:to_h) ? payload.to_h.keys : []
+        @logger.debug("Payload fields: #{fields.join(', ')} (#{payload_json.bytesize} bytes)")
 
         # Encrypt payload
         encrypted_payload = Crypto.encrypt_aes_gcm(payload_json, transmission_key.key)
@@ -1509,9 +1478,7 @@ module KeeperSecretsManager
 
         @logger.debug("POST URL: #{url}")
         @logger.debug("PublicKeyId header: #{transmission_key.public_key_id}")
-        @logger.debug("TransmissionKey header: #{Utils.bytes_to_base64(transmission_key.encrypted_key)[0..50]}...")
-        @logger.debug("TransmissionKey full base64 length: #{Utils.bytes_to_base64(transmission_key.encrypted_key).length}")
-        @logger.debug("Signature header: #{Utils.bytes_to_base64(encrypted_payload.signature)[0..50]}...")
+        @logger.debug("TransmissionKey header length: #{Utils.bytes_to_base64(transmission_key.encrypted_key).length} base64 characters")
         @logger.debug("Request body length: #{encrypted_payload.encrypted_payload.bytesize} bytes")
 
         request = Net::HTTP::Post.new(uri)
