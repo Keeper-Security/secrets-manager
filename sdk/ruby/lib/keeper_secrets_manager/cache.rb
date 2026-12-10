@@ -1,18 +1,23 @@
 require 'fileutils'
+require 'uri'
 
 module KeeperSecretsManager
   # File-based caching for disaster recovery
   # Stores encrypted API responses to allow offline access when network is unavailable
   class Cache
-    # Default cache file location - can be overridden with KSM_CACHE_DIR environment variable
+    # Default cache file location - can be overridden with KSM_CACHE_DIR environment variable.
+    # An empty or blank KSM_CACHE_DIR counts as not set.
     def self.cache_file_path
-      cache_dir = ENV['KSM_CACHE_DIR'] || '.'
+      cache_dir = ENV['KSM_CACHE_DIR']
+      cache_dir = '.' if cache_dir.nil? || cache_dir.strip.empty?
       File.join(cache_dir, 'ksm_cache.bin')
     end
 
-    # Save encrypted cache data (transmission key + encrypted response)
+    # Save encrypted cache data (transmission key + encrypted response).
+    # The file is owner-only (0600). A rewrite also narrows a file that has a wider mode.
     def self.save_cache(data)
-      File.open(cache_file_path, 'wb') do |file|
+      File.open(cache_file_path, File::WRONLY | File::CREAT | File::TRUNC | File::BINARY, 0o600) do |file|
+        file.chmod(0o600)
         file.write(data)
       end
     rescue StandardError => e
@@ -57,6 +62,10 @@ module KeeperSecretsManager
     # @param verify_ssl_certs [Boolean] Whether to verify SSL certificates
     # @return [Dto::KSMHttpResponse] Response object
     def self.call(url, transmission_key, encrypted_payload, verify_ssl_certs = true)
+      # Only get_secret replies use the cache. Other requests (for example get_folders)
+      # go to the network, and they do not read or replace the cached reply.
+      return make_http_request(url, transmission_key, encrypted_payload, verify_ssl_certs) unless cacheable_url?(url)
+
       # Try network request first
       begin
         # Call the static post_function
@@ -93,6 +102,14 @@ module KeeperSecretsManager
         end
       end
     end
+
+    # True when the URL is a get_secret request
+    def self.cacheable_url?(url)
+      URI.parse(url.to_s).path.to_s.end_with?('/get_secret')
+    rescue URI::InvalidURIError
+      false
+    end
+    private_class_method :cacheable_url?
 
     # Make HTTP request - extracted to be testable
     # This duplicates some logic from Core::SecretsManager#post_function
