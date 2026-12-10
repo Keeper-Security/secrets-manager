@@ -128,5 +128,13 @@ RSpec.describe KeeperSecretsManager::Core::SecretsManager, 'root folder with an 
         end
       end
     end
+
+    it 'stops after GCM_TAG_LENGTH + 1 GCM tries for data with long zero padding' do
+      data = junk.call(app_key) + ("\x00".b * 10_000)
+      allow(crypto).to receive(:decrypt_aes_gcm).and_call_original
+
+      expect(sm.send(:decrypt_root_folder_data, data, app_key)).to be_nil
+      expect(crypto).to have_received(:decrypt_aes_gcm).exactly(crypto::GCM_TAG_LENGTH + 1).times
+    end
   end
 end

@@ -1344,11 +1344,14 @@ module KeeperSecretsManager
       # A root folder's data is AES-GCM for an NSF folder and AES-CBC for a classic one. Try GCM first,
       # then CBC. Do not pick the cipher from the data length. The server pads an NSF name with zero bytes
       # up to 255, and a GCM tag or a CBC block can end in 0x00, so trimming the zeros can cut real bytes.
-      # A GCM tag check passes only at the true length, so try each length from the trimmed value up to
-      # the full value. Returns [json, use_gcm], or nil when neither cipher reads the data.
+      # A GCM tag check passes only at the true length. Real data ends in more than GCM_TAG_LENGTH zero
+      # bytes only if the whole tag is zero, so try each length from the trimmed value up to
+      # GCM_TAG_LENGTH bytes more. Returns [json, use_gcm], or nil when neither cipher reads the data.
       def decrypt_root_folder_data(data, folder_key)
-        trimmed = data.sub(/\x00+\z/n, '').bytesize
-        (trimmed..data.bytesize).each do |length|
+        trimmed = data.bytesize
+        trimmed -= 1 while trimmed.positive? && data.getbyte(trimmed - 1).zero?
+        last = [data.bytesize, trimmed + Crypto::GCM_TAG_LENGTH].min
+        (trimmed..last).each do |length|
           return [Crypto.decrypt_aes_gcm(data.byteslice(0, length), folder_key), true]
         rescue StandardError
           next
