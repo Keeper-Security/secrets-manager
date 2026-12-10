@@ -6,6 +6,7 @@
 - **KSM-1869**: **BREAKING**: The minimum Ruby version is now 3.3. Ruby 3.1 and 3.2 are end of life. The `json` gem is now a runtime dependency at version 2.21.2 or later, which removes the older versions with published advisories and limits how much input a parse error message quotes.
 
 ### Fixed
+- **KSM-1398**: The automatic throttle retry now also runs when the backend answers HTTP 429 with `{"error":"throttled"}`. Earlier versions retried only HTTP 403, so a 429 response raised `ThrottledError` at once with no retry.
 - **KSM-1848**: `create_folder` writes classic subfolders with AES-CBC for both the folder key and the folder data. Earlier SDK versions, Commander, and the Web Vault can read the new folder.
 - **KSM-1062**: `get_folders` reads subfolders whose keys use AES-GCM or AES-CBC, and `update_folder` writes the new name with the folder's own cipher. Debug logs no longer include folder names.
 - **KSM-1892**: `update_folder` keeps the other folder data, such as the color, when it renames a classic subfolder. It reads the folders again when the data is missing, and raises an error without sending an update if the data stays missing.

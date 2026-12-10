@@ -93,6 +93,23 @@ RSpec.describe KeeperSecretsManager::Core::SecretsManager do
       expect(calls).to eq(2)
     end
 
+    it 'retries a 429 throttled response then succeeds' do
+      calls = 0
+      manager = build_sm do |_url, transmission_key, _payload, _ssl|
+        calls += 1
+        if calls == 1
+          resp(429, throttle_body)
+        else
+          data = KeeperSecretsManager::Crypto.encrypt_aes_gcm('{"records":[],"folders":[]}', transmission_key.key)
+          resp(200, data)
+        end
+      end
+
+      expect(manager.get_secrets).to eq([])
+      expect(manager).to have_received(:sleep).once
+      expect(calls).to eq(2)
+    end
+
     it 'raises ThrottledError after exhausting retries' do
       calls = 0
       manager = build_sm do |_url, _tk, _payload, _ssl|
