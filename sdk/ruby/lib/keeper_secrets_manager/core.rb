@@ -62,7 +62,7 @@ module KeeperSecretsManager
         @proxy_url = options[:proxy_url] || ENV['HTTPS_PROXY'] || ENV['https_proxy']
 
         # The URL can carry user:password, and URI::InvalidURIError echoes the whole
-        # string, so no error or log line below may include @proxy_url or e.message.
+        # string, so no error, error cause or log line below may include @proxy_url or e.message.
         if @proxy_url
           invalid_proxy_message =
             'Invalid proxy_url: must be a valid http or https URL with a host (e.g., http://proxy.example.com:8080)'
@@ -70,7 +70,7 @@ module KeeperSecretsManager
             proxy_uri = URI.parse(@proxy_url)
             raise ArgumentError, invalid_proxy_message unless proxy_uri.is_a?(URI::HTTP) && !proxy_uri.host.to_s.empty?
           rescue URI::InvalidURIError
-            raise ArgumentError, invalid_proxy_message
+            raise ArgumentError, invalid_proxy_message, cause: nil
           end
         end
 
@@ -1392,7 +1392,7 @@ module KeeperSecretsManager
 
         # Generate random key
         key = Crypto.generate_encryption_key_bytes
-        @logger.debug("Generated transmission key: #{Utils.bytes_to_base64(key)[0..20]}...")
+        @logger.debug('Generated transmission key')
 
         # Encrypt key with server public key
         server_public_key = Utils.url_safe_str_to_bytes(server_public_key_str)
