@@ -3,10 +3,12 @@
 ## [18.0.0]
 
 ### Changed
+- **KSM-1224**: **BREAKING**: `get_file_data` is removed. It could not return usable file data. To download a file, pass an entry of `record.files` to `download_file`.
 - **KSM-1869**: **BREAKING**: The minimum Ruby version is now 3.3. Ruby 3.1 and 3.2 are end of life. The `json` gem is now a runtime dependency at version 2.21.2 or later, which removes the older versions with published advisories and limits how much input a parse error message quotes.
 - **KSM-1992**: **BREAKING**: `CachingPostFunction` no longer caches `get_folders` replies. A `get_folders` call always goes to the network, and with the network off it raises `NetworkError`. The cache holds `get_secret` replies only, as in the Python SDK.
 
 ### Fixed
+- **KSM-1702**: File notation (`keeper://<UID>/file/<name>`) now works on records from the server. It finds a file by its name, title or file UID. Earlier versions raised `NoMethodError`, and `try_get_notation_results` returned an empty list. With `auto_process: true` and `auto_download: true`, `get_value` now returns the file content.
 - **KSM-1398**: The automatic throttle retry now also runs when the backend answers HTTP 429 with `{"error":"throttled"}`. Earlier versions retried only HTTP 403, so a 429 response raised `ThrottledError` at once with no retry.
 - **KSM-1992**: With `CachingPostFunction`, an offline `get_secrets` call now returns the cached records also when the last online call was `get_folders`. Earlier versions kept one cached reply for both calls, so the offline call could return no records. An empty or blank `KSM_CACHE_DIR` now puts the cache file in the current folder instead of `/ksm_cache.bin`.
 - **KSM-1848**: `create_folder` writes classic subfolders with AES-CBC for both the folder key and the folder data. Earlier SDK versions, Commander, and the Web Vault can read the new folder.
@@ -16,6 +18,7 @@
 ### Security
 - **KSM-1964**: `inspect` on `SecretsManager` and on the storage classes no longer prints the application key, the private key or the proxy credentials. `SecretsManager#inspect` now shows the hostname only, and a storage object shows its class name only. Values that reach irb, test failure messages or a log line through `inspect` no longer carry key material.
 - **KSM-1279**: A `proxy_url` that contains a user name and password no longer appears in `ArgumentError` messages or in the DEBUG log. The validation errors now describe the expected form, and the DEBUG line logs the scheme, host and port only.
+- **KSM-1225**: The DEBUG log no longer shows part of the transmission key. The DEBUG line for a file download no longer shows the URL query.
 - **KSM-1872**: The error log for a record, file or folder that fails to decrypt now shows the UID and the exception class only. It no longer includes the exception message, which for a JSON parse error quotes part of the decrypted text.
 - **KSM-1992**: The disaster-recovery cache file `ksm_cache.bin` is now created with mode 0600, and a rewrite also sets 0600 on an existing file that has a wider mode. Other accounts on the host can no longer read the file.
 
