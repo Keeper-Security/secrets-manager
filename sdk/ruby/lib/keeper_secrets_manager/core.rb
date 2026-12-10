@@ -31,6 +31,12 @@ module KeeperSecretsManager
         'cardRef' => %w[paymentCard text pinCode addressRef]
       }.freeze
 
+      # The SDK does not write to an NSF (Keeper Drive) folder; the texts match the other SDKs.
+      DRIVE_FOLDER_CREATE_REFUSED =
+        'Unable to create folder - the SDK cannot create a folder in an NSF (Keeper Drive) folder.'.freeze
+      DRIVE_FOLDER_UPDATE_REFUSED =
+        'Unable to update folder - the SDK cannot update an NSF (Keeper Drive) folder.'.freeze
+
       def initialize(options = {})
         # Check Ruby version
         raise Error, 'KSM SDK requires Ruby 3.3 or greater' if Gem::Version.new(RUBY_VERSION) < Gem::Version.new('3.3')
@@ -161,19 +167,23 @@ module KeeperSecretsManager
         full_response ? records_resp : (records_resp.records || [])
       end
 
-      # Get all folders
-      def get_folders
-        fetch_and_decrypt_folders
+      # Get all folders. Today the get_folders endpoint does not list an NSF (Keeper Drive) folder, so this list marks
+      # none as NSF. The write guards do not rely on that: delete_folder and update_folder act only on a folder that
+      # has a parent. With include_nsf: true the SDK also sends one unfiltered get_secret request and adds each NSF
+      # folder it returns with is_drive true. An NSF folder entry has no parent. That request downloads every record
+      # the application can access, and it fails when the application holds more records than the server limit.
+      def get_folders(include_nsf: false)
+        folders = fetch_and_decrypt_folders
+        return folders unless include_nsf
+
+        # A UID in both lists keeps the get_secret copy, because only that copy has is_drive set.
+        drive_folders = get_secrets(full_response: true).folders.select(&:is_drive).uniq(&:uid)
+        folders.reject { |f| drive_folders.any? { |d| d.uid == f.uid } } + drive_folders
       end
 
       # Fetch and decrypt folders from dedicated endpoint
       def fetch_and_decrypt_folders
-        # Prepare payload for get_folders endpoint (no filters)
-        payload = prepare_get_payload(nil)
-
-        # Make request to get_folders endpoint
-        response_json = post_query('get_folders', payload)
-        response_dict = JSON.parse(response_json)
+        response_dict = request_folders
 
         if response_dict['encryptedAppKey']
           encrypted_app_key = Utils.url_safe_str_to_bytes(response_dict['encryptedAppKey'])
@@ -185,6 +195,10 @@ module KeeperSecretsManager
             app_owner_public_key_bytes = Utils.url_safe_str_to_bytes(response_dict['appOwnerPublicKey'])
             @config.save_bytes(ConfigKeys::KEY_OWNER_PUBLIC_KEY, app_owner_public_key_bytes)
           end
+
+          # The bind reply is not the folder list. A second request finishes the bind on the
+          # server, so a write right after the first get_folders call works (same as get_secrets).
+          response_dict = request_folders
         end
 
         # Get app key for decryption
@@ -233,16 +247,27 @@ module KeeperSecretsManager
             end
           end
 
-          # Decrypt folder data if present. Root folders keep the existing CBC path -
-          # all current NSF roots have CBC-encrypted data, so use_gcm stays false there.
           folder_name = ''
           folder_data = nil
           if encrypted_folder['data'] && !encrypted_folder['data'].empty?
             data_encrypted = Utils.base64_to_bytes(encrypted_folder['data'])
-            data_json = use_gcm ? Crypto.decrypt_aes_gcm(data_encrypted, folder_key) : Crypto.decrypt_aes_cbc(data_encrypted, folder_key)
-            data = JSON.parse(data_json)
-            folder_name = data['name'] || ''
-            folder_data = data
+            root = !folder_parent || folder_parent.empty?
+            if root
+              data_json, use_gcm = decrypt_root_folder_data(data_encrypted, folder_key)
+              unless data_json
+                @logger.error("Cannot read the data of folder #{folder_uid}")
+                next
+              end
+            else
+              data_json = use_gcm ? Crypto.decrypt_aes_gcm(data_encrypted, folder_key) : Crypto.decrypt_aes_cbc(data_encrypted, folder_key)
+            end
+            begin
+              data = JSON.parse(data_json)
+              folder_name = data['name'] || ''
+              folder_data = data
+            rescue StandardError
+              raise unless root && use_gcm
+            end
           end
 
           # Create folder object
@@ -283,6 +308,13 @@ module KeeperSecretsManager
         folders ||= get_folders
 
         folder = folders.find { |f| f.uid == create_options.folder_uid }
+        # An NSF record is wrapped with the key of the folder that holds it, the subfolder when one is given.
+        # A classic subfolder record stays wrapped with the shared folder key.
+        subfolder_uid = create_options.subfolder_uid.to_s
+        if folder&.is_drive && !subfolder_uid.empty?
+          folder = folders.find { |f| f.uid == subfolder_uid && f.is_drive } || find_drive_folder(create_options)
+        end
+        folder ||= find_drive_folder(create_options)
         raise Error, "Folder #{create_options.folder_uid} not found or not accessible" unless folder
 
         folder_key = folder.folder_key
@@ -293,9 +325,13 @@ module KeeperSecretsManager
 
         record = record_data.is_a?(Dto::KeeperRecord) ? record_data.to_h : record_data
 
-        encrypted_data = Crypto.encrypt_aes_gcm(Utils.dict_to_json(record), record_key)
+        record_json = Utils.dict_to_json(record)
+        record_json = Utils.pad_aes_gcm(record_json) if folder.is_drive
+        encrypted_data = Crypto.encrypt_aes_gcm(record_json, record_key)
 
-        payload = prepare_create_payload(
+        payload_builder = folder.is_drive ? :prepare_drive_create_payload : :prepare_create_payload
+        payload = send(
+          payload_builder,
           record_uid:    record_uid,
           record_key:    record_key,
           folder_uid:    create_options.folder_uid,
@@ -306,6 +342,18 @@ module KeeperSecretsManager
 
         post_query('create_secret', payload)
         record_uid
+      end
+
+      # get_folders does not list an NSF (Keeper Drive) folder today, so a target that it does not list gets one get_secret
+      # lookup. The server lists an NSF folder only when the folder filter names it. A custom post function, such as
+      # a cache, gets the unfiltered request, as get_secrets sends it. The folder that holds the record decides the
+      # payload and the key: the subfolder when one is given, else the folder.
+      def find_drive_folder(create_options)
+        uids = [create_options.folder_uid, create_options.subfolder_uid].compact.reject(&:empty?)
+        response = get_secrets_with_options(Dto::QueryOptions.new(folders: @custom_post_function ? nil : uids),
+                                            full_response: true)
+        target_uid = uids.last
+        response.folders.find { |f| f.is_drive && f.uid == target_uid }
       end
 
       def create_secret(record_data, options = nil)
@@ -507,16 +555,18 @@ module KeeperSecretsManager
         []
       end
 
-      # Create folder
-      def create_folder(folder_name, parent_uid: nil)
+      # Create folder. Only get_folders(include_nsf: true) lists an NSF folder, so pass that result as
+      # folders: to get the NSF refusal; any other list reports an NSF parent as not found. Both send no request.
+      def create_folder(folder_name, parent_uid: nil, folders: nil)
         raise ArgumentError, 'parent_uid is required to create a folder' unless parent_uid
 
         # Get folders to find parent's shared folder key
-        folders = get_folders
+        folders ||= get_folders
 
         # Find parent folder
         parent_folder = folders.find { |f| f.uid == parent_uid }
         raise Error, "Parent folder #{parent_uid} not found" unless parent_folder
+        raise Error, DRIVE_FOLDER_CREATE_REFUSED if parent_folder.is_drive
 
         # Determine if parent is a shared folder root (no parent_uid)
         is_shared_root = parent_folder.parent_uid.nil? || parent_folder.parent_uid.empty?
@@ -581,9 +631,18 @@ module KeeperSecretsManager
         folder_uid
       end
 
-      # Update folder
-      def update_folder(folder_uid, folder_name)
-        folder = find_folder_for_update(folder_uid)
+      # Update folder. Pass get_folders(include_nsf: true) as folders: to get the NSF refusal; any other list
+      # reports an NSF folder as not found. Both send no request. The refusal stays before the refresh below.
+      def update_folder(folder_uid, folder_name, folders: nil)
+        folders ||= get_folders
+        folder = folders.find { |f| f.uid == folder_uid }
+        raise Error, "Folder #{folder_uid} not found" unless folder
+        raise Error, DRIVE_FOLDER_UPDATE_REFUSED if folder.is_drive
+        # A folder without a parent is a shared folder or an NSF folder that the listing did not mark. The SDK
+        # renames subfolders only, and does not trust the listing to leave out an NSF folder.
+        raise Error, "Folder #{folder_uid} is not a subfolder of a shared folder" if folder.parent_uid.to_s.empty?
+
+        folder = find_folder_for_update(folder_uid) unless folder.folder_key && folder.data.is_a?(Hash)
 
         # update_folder replaces the whole encrypted blob on the vault, so every other field
         # (color, unknown fields) must travel with the new name. Do not build this from the name alone.
@@ -618,21 +677,43 @@ module KeeperSecretsManager
       end
       private :find_folder_for_update
 
-      # Delete folders
+      # Delete folders. The SDK sends only a UID that get_folders lists as a subfolder (it has a parent), once.
+      # A listed folder without a parent gets a local access_denied item: it is a shared folder, or an NSF folder
+      # that the server listed, and a delete of an NSF folder trashes its subtree for every member. Any other UID
+      # gets a local doesnt_exist item. Server results are matched by folderUid.
       def delete_folder(folder_uids, force: false)
         folder_uids = [folder_uids] if folder_uids.is_a?(String)
+        parents = folder_uids.empty? ? {} : get_folders.to_h { |f| [f.uid, f.parent_uid.to_s] }
+        sendable = folder_uids.uniq.reject { |uid| parents.fetch(uid, '').empty? }
 
-        payload = prepare_delete_folder_payload(folder_uids, force)
-        response = post_query('delete_folder', payload)
+        server_items = sendable.empty? && !folder_uids.empty? ? [] : post_delete_folder(sendable, force)
+        server_by_uid = server_items.to_h { |item| [item['folderUid'], item] }
+        results = folder_uids.map do |uid|
+          next server_by_uid[uid] if sendable.include?(uid) && server_by_uid[uid]
 
-        result = JSON.parse(response)
-        folders = result['folders'] || []
-        folders.each do |f|
+          local_delete_item(uid, parents.key?(uid))
+        end
+        results.each do |f|
           next if f['responseCode'] == 'ok'
+
           @logger.error("Failed to delete folder #{f['folderUid']}: #{f['responseCode']} #{f['errorMessage']}")
         end
-        folders
+        results
       end
+
+      # The result for a UID that delete_folder does not send. The text names the UID only.
+      def local_delete_item(uid, listed)
+        if listed
+          { 'folderUid' => uid, 'responseCode' => 'access_denied',
+            'errorMessage' => "Folder [#{uid}] is not a subfolder of a shared folder, so the SDK sends no delete " \
+                              'request for it' }
+        else
+          { 'folderUid' => uid, 'responseCode' => 'doesnt_exist',
+            'errorMessage' => "Folder [#{uid}] is either not associated with this device, has already been " \
+                              "deleted, or doesn't exist" }
+        end
+      end
+      private :local_delete_item
 
       # Get folder hierarchy manager
       def folder_manager
@@ -1033,6 +1114,8 @@ module KeeperSecretsManager
           @logger.error("Failed to decrypt folder #{encrypted_folder['folderUid']}: #{e.class}")
         end
 
+        mark_drive_entries(response_folders, folders)
+
         # Build response
         response = Dto::SecretsManagerResponse.new(
           records: records,
@@ -1042,6 +1125,19 @@ module KeeperSecretsManager
 
         response.just_bound = just_bound if response.respond_to?(:just_bound=)
         response
+      end
+
+      # Only an NSF (Keeper Drive) folder entry has "data", also when the SDK cannot decrypt it, so the mark
+      # comes from the raw entry. A legacy shared folder entry has data null. The records of a folder are the same
+      # objects as the ones in the response record list, so marking them here marks both.
+      def mark_drive_entries(response_folders, folders)
+        drive_uids = response_folders.select { |f| f['data'] && !f['data'].empty? }.map { |f| f['folderUid'] }
+        folders.each do |folder|
+          next unless drive_uids.include?(folder.uid)
+
+          folder.is_drive = true
+          folder.records.each { |r| r.is_drive = true }
+        end
       end
 
       # Decrypt record
@@ -1182,6 +1278,7 @@ module KeeperSecretsManager
         # Get folder name - either from encrypted data or direct field
         folder_name = ''
         folder_type = nil
+        root_gcm = false
 
         # Check if there's a direct name field (unencrypted)
         if encrypted_folder['name']
@@ -1191,9 +1288,19 @@ module KeeperSecretsManager
           # Decrypt folder data if present
           begin
             data_encrypted = Utils.base64_to_bytes(encrypted_folder['data'])
-            # Folder data always uses CBC
-            data_json = Crypto.decrypt_aes_cbc(data_encrypted, folder_key)
-            data = JSON.parse(data_json)
+            if folder_parent.nil? || folder_parent.empty?
+              data_json, root_gcm = decrypt_root_folder_data(data_encrypted, folder_key)
+              raise DecryptionError, 'Folder data is neither AES-GCM nor AES-CBC' unless data_json
+            else
+              data_json = Crypto.decrypt_aes_cbc(data_encrypted, folder_key)
+            end
+            begin
+              data = JSON.parse(data_json)
+            rescue StandardError
+              raise unless root_gcm
+
+              data = {}
+            end
             folder_name = data['name'] || ''
             folder_type = data['folderType']
             @logger.debug("Successfully decrypted folder #{folder_uid}")
@@ -1229,8 +1336,30 @@ module KeeperSecretsManager
           'folderType' => folder_type,
           'folderKey' => folder_key,
           'parent' => folder_parent,
-          'records' => folder_records
+          'records' => folder_records,
+          'useGcm' => root_gcm
         )
+      end
+
+      # A root folder's data is AES-GCM for an NSF folder and AES-CBC for a classic one. Try GCM first,
+      # then CBC. Do not pick the cipher from the data length. The server pads an NSF name with zero bytes
+      # up to 255, and a GCM tag or a CBC block can end in 0x00, so trimming the zeros can cut real bytes.
+      # A GCM tag check passes only at the true length, so try each length from the trimmed value up to
+      # the full value. Returns [json, use_gcm], or nil when neither cipher reads the data.
+      def decrypt_root_folder_data(data, folder_key)
+        trimmed = data.sub(/\x00+\z/n, '').bytesize
+        (trimmed..data.bytesize).each do |length|
+          return [Crypto.decrypt_aes_gcm(data.byteslice(0, length), folder_key), true]
+        rescue StandardError
+          next
+        end
+        [Crypto.decrypt_aes_cbc(data, folder_key), false]
+      rescue StandardError
+        nil
+      end
+
+      def request_folders
+        JSON.parse(post_query('get_folders', prepare_get_payload(nil)))
       end
 
       # Prepare get payload
@@ -1281,6 +1410,20 @@ module KeeperSecretsManager
           payload.folder_key = Utils.bytes_to_base64(folder_key_encrypted)
         end
 
+        payload
+      end
+
+      # NSF (Keeper Drive) record: the server keeps the record key wrapped with the key of the folder that holds the
+      # record (AES-GCM, 60 bytes). The owner-key copy and the folderKey field of the classic payload are not sent.
+      def prepare_drive_create_payload(record_uid:, record_key:, folder_uid:, folder_key:, data:, subfolder_uid: nil)
+        payload = Dto::CreatePayload.new
+        payload.client_version = KeeperGlobals.client_version
+        payload.client_id = @config.get_string(ConfigKeys::KEY_CLIENT_ID)
+        payload.record_uid = record_uid
+        payload.record_key = Utils.bytes_to_base64(Crypto.encrypt_aes_gcm(record_key, folder_key))
+        payload.folder_uid = folder_uid
+        payload.sub_folder_uid = subfolder_uid
+        payload.data = Utils.bytes_to_base64(data)
         payload
       end
 
@@ -1719,6 +1862,11 @@ module KeeperSecretsManager
         payload.folder_uid = folder_uid
         payload.data = Utils.bytes_to_url_safe_str(data)
         payload
+      end
+
+      def post_delete_folder(folder_uids, force)
+        response = post_query('delete_folder', prepare_delete_folder_payload(folder_uids, force))
+        JSON.parse(response)['folders'] || []
       end
 
       def prepare_delete_folder_payload(folder_uids, force)

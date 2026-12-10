@@ -8,8 +8,9 @@ require 'base64'
 # AES-CBC. A subfolder key is wrapped with the shared folder (root) key: 64 bytes for AES-CBC,
 # 60 bytes for AES-GCM. Subfolder data uses the same cipher as its key wrap.
 module FolderFixtures
-  # folders: array of { uid:, parent: (nil for a root), name:, cipher: :cbc or :gcm (subfolders only),
+  # folders: array of { uid:, parent: (nil for a root), name:, cipher: :cbc or :gcm,
   #                     data: (optional hash that replaces the default { 'name' => name }),
+  #                     pad_to:, data_for: (roots only, see root_data),
   #                     omit_data: true leaves the data field out of the response }
   # Returns { json: <response body>, keys: { uid => raw folder key } }.
   def build_folders_response(app_key:, folders:)
@@ -24,7 +25,7 @@ module FolderFixtures
 
       if f[:parent].nil?
         wrapped = crypto.encrypt_aes_gcm(folder_key, app_key)
-        data = crypto.encrypt_aes_cbc(data_json, folder_key)
+        data = root_data(f, data_json, folder_key)
       else
         root_key = keys.fetch(shared_folder_uid(folders, f))
         if f.fetch(:cipher) == :gcm
@@ -46,6 +47,18 @@ module FolderFixtures
   end
 
   private
+
+  # Root data is AES-CBC by default. A root can also use cipher: :gcm, a pad_to: length (zero bytes
+  # appended, as the server pads an NSF folder name), or data_for: a proc that gets the folder key and
+  # returns the raw data bytes.
+  def root_data(folder, data_json, folder_key)
+    crypto = KeeperSecretsManager::Crypto
+    return folder[:data_for].call(folder_key) if folder[:data_for]
+
+    data = folder[:cipher] == :gcm ? crypto.encrypt_aes_gcm(data_json, folder_key) : crypto.encrypt_aes_cbc(data_json, folder_key)
+    data += "\x00".b * (folder[:pad_to] - data.bytesize) if folder[:pad_to]
+    data
+  end
 
   def shared_folder_uid(folders, folder)
     current = folder

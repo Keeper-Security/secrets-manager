@@ -2,6 +2,9 @@
 
 ## [18.0.0]
 
+### Added
+- **KSM-1054**: `create_secret` and the other record calls work in an NSF (Keeper Drive) folder that is shared directly to the application. `get_folders(include_nsf: true)` lists NSF folders, and `KeeperFolder` and `KeeperRecord` have an `is_drive` flag. `create_folder` and `update_folder` raise an error for an NSF folder and send no request. `delete_folder` sends a request only for a subfolder. It returns `access_denied` for a folder without a parent, such as a shared folder or an NSF folder, and `doesnt_exist` for a UID that `get_folders` does not list, with no request for either. `update_folder` raises for a folder without a parent.
+
 ### Changed
 - **KSM-1224**: **BREAKING**: `get_file_data` is removed. It could not return usable file data. To download a file, pass an entry of `record.files` to `download_file`.
 - **KSM-1869**: **BREAKING**: The minimum Ruby version is now 3.3. Ruby 3.1 and 3.2 are end of life. The `json` gem is now a runtime dependency at version 2.21.2 or later, which removes the older versions with published advisories and limits how much input a parse error message quotes.
@@ -14,6 +17,8 @@
 - **KSM-1848**: `create_folder` writes classic subfolders with AES-CBC for both the folder key and the folder data. Earlier SDK versions, Commander, and the Web Vault can read the new folder.
 - **KSM-1062**: `get_folders` reads subfolders whose keys use AES-GCM or AES-CBC, and `update_folder` writes the new name with the folder's own cipher. Debug logs no longer include folder names.
 - **KSM-1892**: `update_folder` keeps the other folder data, such as the color, when it renames a classic subfolder. It reads the folders again when the data is missing, and raises an error without sending an update if the data stays missing.
+- **KSM-1686**: `get_folders` and `get_secrets` read the name of a top-level folder that is encrypted with AES-GCM, including a name that the server zero-padded to 255 bytes, and set `use_gcm` on the folder. A top-level folder with AES-CBC data reads as before.
+- **KSM-1046**: `get_folders` now works as the first call on a newly bound application. After the bind reply it sends one more request, so a write right after that first call (for example `create_secret` in a classic folder) succeeds.
 
 ### Security
 - **KSM-1964**: `inspect` on `SecretsManager` and on the storage classes no longer prints the application key, the private key or the proxy credentials. `SecretsManager#inspect` now shows the hostname only, and a storage object shows its class name only. Values that reach irb, test failure messages or a log line through `inspect` no longer carry key material.

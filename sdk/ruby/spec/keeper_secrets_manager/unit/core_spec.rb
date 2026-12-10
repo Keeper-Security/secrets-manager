@@ -372,6 +372,7 @@ RSpec.describe KeeperSecretsManager::Core::SecretsManager do
     end
 
     it 'raises Error when folder not found in provided folders list' do
+      allow(manager).to receive(:get_secrets_with_options).and_return(KeeperSecretsManager::Dto::SecretsManagerResponse.new)
       expect {
         manager.create_secret_with_options(create_options, record_data, folders: [])
       }.to raise_error(KeeperSecretsManager::Error, /Folder folder-uid-123 not found/)
@@ -468,6 +469,7 @@ RSpec.describe KeeperSecretsManager::Core::SecretsManager do
         options = KeeperSecretsManager::Dto::CreateOptions.new(folder_uid: 'nonexistent_folder')
 
         allow(manager).to receive(:get_folders).and_return([])
+        allow(manager).to receive(:get_secrets_with_options).and_return(KeeperSecretsManager::Dto::SecretsManagerResponse.new)
 
         expect {
           manager.create_secret(record_data, options)
