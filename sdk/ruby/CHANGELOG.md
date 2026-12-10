@@ -18,7 +18,7 @@
 ### Security
 - **KSM-1964**: `inspect` on `SecretsManager` and on the storage classes no longer prints the application key, the private key or the proxy credentials. `SecretsManager#inspect` now shows the hostname only, and a storage object shows its class name only. Values that reach irb, test failure messages or a log line through `inspect` no longer carry key material.
 - **KSM-1279**: A `proxy_url` that contains a user name and password no longer appears in `ArgumentError` messages or in the DEBUG log. The validation errors now describe the expected form, and the DEBUG line logs the scheme, host and port only.
-- **KSM-1225**: The DEBUG log no longer shows part of the transmission key. The DEBUG line for a file download no longer shows the URL query.
+- **KSM-1225**: The DEBUG log no longer shows keys, signatures or payload values. The payload line shows the field names and the size only. The DEBUG line for a file download no longer shows the URL query.
 - **KSM-1872**: The error log for a record, file or folder that fails to decrypt now shows the UID and the exception class only. It no longer includes the exception message, which for a JSON parse error quotes part of the decrypted text.
 - **KSM-1992**: The disaster-recovery cache file `ksm_cache.bin` is now created with mode 0600, and a rewrite also sets 0600 on an existing file that has a wider mode. Other accounts on the host can no longer read the file.
 

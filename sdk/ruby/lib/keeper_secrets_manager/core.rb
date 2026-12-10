@@ -1356,7 +1356,6 @@ module KeeperSecretsManager
         end
 
         @logger.debug("Using server public key ID: #{key_id}")
-        @logger.debug("Server public key string: #{server_public_key_str[0..20]}...")
 
         # Generate random key
         key = Crypto.generate_encryption_key_bytes
@@ -1381,7 +1380,9 @@ module KeeperSecretsManager
         # Convert payload to JSON
         payload_json = payload.to_json
 
-        @logger.debug("Payload: #{payload_json}")
+        # Log the field names and the size only, never the values
+        fields = payload.respond_to?(:to_h) ? payload.to_h.keys : []
+        @logger.debug("Payload fields: #{fields.join(', ')} (#{payload_json.bytesize} bytes)")
 
         # Encrypt payload
         encrypted_payload = Crypto.encrypt_aes_gcm(payload_json, transmission_key.key)
@@ -1477,9 +1478,7 @@ module KeeperSecretsManager
 
         @logger.debug("POST URL: #{url}")
         @logger.debug("PublicKeyId header: #{transmission_key.public_key_id}")
-        @logger.debug("TransmissionKey header (encrypted): #{Utils.bytes_to_base64(transmission_key.encrypted_key)[0..50]}...")
-        @logger.debug("TransmissionKey full base64 length: #{Utils.bytes_to_base64(transmission_key.encrypted_key).length}")
-        @logger.debug("Signature header: #{Utils.bytes_to_base64(encrypted_payload.signature)[0..50]}...")
+        @logger.debug("TransmissionKey header length: #{Utils.bytes_to_base64(transmission_key.encrypted_key).length} base64 characters")
         @logger.debug("Request body length: #{encrypted_payload.encrypted_payload.bytesize} bytes")
 
         request = Net::HTTP::Post.new(uri)
