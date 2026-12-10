@@ -18,7 +18,7 @@ module KeeperSecretsManager
       end
       DEFAULT_KEY_ID = '7'.freeze
 
-      # Throttle retry (KSM-876 / KSM-883). The backend throttles HTTP 403 {"error":"throttled"}
+      # Throttle retry. The backend throttles with HTTP 429 (or HTTP 403) and {"error":"throttled"}
       # per clientId+endpoint (100 requests / 10s window; memcached TTL 10s that resets on every
       # request, so the counter only clears after 10s of silence).
       MAX_THROTTLE_RETRIES = 5
@@ -1353,11 +1353,12 @@ module KeeperSecretsManager
               return response.data
             end
           else
-            # Throttle retry with exponential backoff + jitter (KSM-876 / KSM-883). Checked before
-            # handle_http_error (which still drives key-rotation retry), and gated on the 403 status
-            # so a non-403 response carrying a {"error":"throttled"} body is not retried.
+            # Throttle retry with exponential backoff + jitter. Checked before handle_http_error
+            # (which still drives key-rotation retry). The backend answers 429; 403 stays accepted
+            # because a second rate limiter may still use it. Do not narrow this to one status.
+            # Any other status carrying a {"error":"throttled"} body is not retried.
             retry_after = parse_throttle(response)
-            if response.status_code == 403 && !retry_after.nil?
+            if [429, 403].include?(response.status_code) && !retry_after.nil?
               if throttle_attempt >= MAX_THROTTLE_RETRIES
                 raise ThrottledError.new('throttled',
                                          "Request throttled by Keeper backend; exhausted #{MAX_THROTTLE_RETRIES} retries")

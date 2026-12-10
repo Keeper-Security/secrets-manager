@@ -93,11 +93,41 @@ RSpec.describe KeeperSecretsManager::Core::SecretsManager do
       expect(calls).to eq(2)
     end
 
+    it 'retries a 429 throttled response then succeeds' do
+      calls = 0
+      manager = build_sm do |_url, transmission_key, _payload, _ssl|
+        calls += 1
+        if calls == 1
+          resp(429, throttle_body)
+        else
+          data = KeeperSecretsManager::Crypto.encrypt_aes_gcm('{"records":[],"folders":[]}', transmission_key.key)
+          resp(200, data)
+        end
+      end
+
+      expect(manager.get_secrets).to eq([])
+      expect(manager).to have_received(:sleep).once
+      expect(calls).to eq(2)
+    end
+
     it 'raises ThrottledError after exhausting retries' do
       calls = 0
       manager = build_sm do |_url, _tk, _payload, _ssl|
         calls += 1
         resp(403, throttle_body)
+      end
+
+      expect { manager.get_secrets }.to raise_error(KeeperSecretsManager::ThrottledError)
+      expect(manager).to have_received(:sleep).exactly(5).times
+      expect(calls).to eq(6) # 5 retries + the final throttled response
+    end
+
+    it 'raises ThrottledError after exhausting retries on 429' do
+      calls = 0
+      manager = build_sm do |_url, _tk, _payload, _ssl|
+        calls += 1
+        # After 10 calls, answer with a non-throttle error, so a missing retry cap fails fast.
+        calls > 10 ? resp(500, '{"error":"stop","message":"stop"}') : resp(429, throttle_body)
       end
 
       expect { manager.get_secrets }.to raise_error(KeeperSecretsManager::ThrottledError)
@@ -121,6 +151,15 @@ RSpec.describe KeeperSecretsManager::Core::SecretsManager do
 
     it 'does not retry a non-throttle 403' do
       manager = build_sm { |_url, _tk, _payload, _ssl| resp(403, '{"error":"access_denied","message":"nope"}') }
+
+      expect { manager.get_secrets }.to raise_error(KeeperSecretsManager::Error) do |e|
+        expect(e).not_to be_a(KeeperSecretsManager::ThrottledError)
+      end
+      expect(manager).not_to have_received(:sleep)
+    end
+
+    it 'does not retry a non-throttle 429' do
+      manager = build_sm { |_url, _tk, _payload, _ssl| resp(429, '{"error":"access_denied","message":"nope"}') }
 
       expect { manager.get_secrets }.to raise_error(KeeperSecretsManager::Error) do |e|
         expect(e).not_to be_a(KeeperSecretsManager::ThrottledError)
