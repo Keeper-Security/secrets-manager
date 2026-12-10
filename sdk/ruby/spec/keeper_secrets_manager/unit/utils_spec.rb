@@ -215,17 +215,12 @@ RSpec.describe KeeperSecretsManager::Utils do
         expect(chars_used.size).to be >= 20 # At least 20 out of 26
       end
 
-      it 'uses cryptographically secure randomness (no obvious patterns)' do
-        # Generate multiple passwords and check for diversity
+      it 'produces a different password on each call' do
+        # A uniform random source can produce runs such as "aaaa", so this
+        # spec does not check for repeated characters.
         passwords = 10.times.map { described_class.generate_password(length: 20) }
 
-        # All passwords should be different
         expect(passwords.uniq.length).to eq(10)
-
-        # No password should have obvious repeating patterns (like "aaaa")
-        passwords.each do |password|
-          expect(password).not_to match(/(.)\1{3,}/)
-        end
       end
     end
 
