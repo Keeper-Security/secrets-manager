@@ -1,6 +1,7 @@
 # Change Log
 
 ## 18.1.0
+- KSM-1453 - Fixed the `CHANGELOG.md` link on the npm package page. The `repository` field in `package.json` now names the package directory. No API change.
 
 ## 18.0.0
 - KSM-1058 - `getFolders()` now reads a subfolder with the cipher its wrapped key names (60 bytes is AES-GCM, 64 bytes is the legacy AES-CBC) and sets the new `useGcm` field on `KeeperFolder`. A GCM subfolder that fails its tag check is reported to `onDecryptionError` as `integrity`. `updateFolder()` gains an optional last argument, the folder list from `getFolders()`, and writes the folder name in the cipher that folder uses. When the list is omitted or empty, `updateFolder()` sends a `get_folders` request to fetch it, even when the folder's key is already cached, and leaves the record and file keys you cached with `getSecrets()` in place. A custom `queryFunction` must answer `get_folders` for that call. Pass the current list from `getFolders()` to skip the request. This lookup does not call `onDecryptionError`. `updateFolder()` now throws a `KeeperError` for a folder that is not in the list, including a folder that `getFolders()` skips because it does not decrypt. Before, a folder with no cached key threw a `KeeperCryptoError` ("Unable to load the key"), so a catch on `KeeperCryptoError` does not match the new error. `createFolder()` keeps AES-CBC for a classic shared folder, the same format as 17.x. A v18 client needs keeperapp 18.1.13 or later to create a folder with a CBC key.
