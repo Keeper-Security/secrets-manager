@@ -16,3 +16,4 @@ pub mod keeper_globals_tests;
 pub mod ssl_config_tests;
 pub mod storage_tests;
 pub mod utils_tests;
+pub mod write_lookup_tests;

@@ -10,7 +10,7 @@
 // Contact: sm@keepersecurity.com
 //
 
-use std::{collections::HashMap, str::FromStr};
+use std::{collections::HashMap, fmt, str::FromStr};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Error;
@@ -20,7 +20,7 @@ use serde_json::Value;
 use crate::utils::PasswordOptions;
 use crate::{custom_error::KSMRError, enums::Country, enums::StandardFieldTypeEnum, utils};
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct KeeperField {
     #[serde(rename(serialize = "type", deserialize = "field_type"))]
@@ -33,6 +33,16 @@ pub struct KeeperField {
     pub required: bool,
     #[serde(default = "default_boolean")]
     pub privacy_screen: bool,
+}
+
+impl fmt::Debug for KeeperField {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeeperField")
+            .field("field_type", &self.field_type)
+            .field("required", &self.required)
+            .field("privacy_screen", &self.privacy_screen)
+            .finish_non_exhaustive()
+    }
 }
 
 impl KeeperField {
@@ -198,7 +208,7 @@ impl PasswordComplexity {
     }
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize)]
 pub struct Password {
     /// ```ignore
     ///     use keeper_secrets_manager_core::dto::field_structs;
@@ -218,6 +228,19 @@ pub struct Password {
     #[serde(default = "default_boolean")]
     privacy_screen: bool,
     complexity: Option<PasswordComplexity>,
+}
+
+// Use explicit Debug implementations to omit password and key values.
+impl std::fmt::Debug for Password {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Password").finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for KeyPair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeyPair").finish_non_exhaustive()
+    }
 }
 
 impl Password {
@@ -1282,7 +1305,7 @@ impl BankAccounts {
     }
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KeyPair {
     public_key: Option<String>,  // Public key
@@ -2252,17 +2275,138 @@ impl PamRemoteBrowserSettings {
     }
 }
 
+/// Keys that a typed `pamSettings` struct does not model.
+/// The SDK keeps these keys during a typed edit. `Debug` shows key names, not values.
+#[derive(Serialize, Deserialize, Default, Clone, PartialEq)]
+#[serde(transparent)]
+pub struct UnmodeledKeys(serde_json::Map<String, Value>);
+
+impl UnmodeledKeys {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn get(&self, key: &str) -> Option<&Value> {
+        self.0.get(key)
+    }
+
+    pub fn insert(&mut self, key: String, value: Value) -> Option<Value> {
+        self.0.insert(key, value)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&String, &Value)> {
+        self.0.iter()
+    }
+}
+
+impl std::fmt::Debug for UnmodeledKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.0.keys()).finish()
+    }
+}
+
+/// `colorDepth` as the Web Vault writes it: a number for RDP and a string for VNC.
+/// The variant read is the variant written.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(untagged)]
+pub enum ColorDepth {
+    Number(i32),
+    Text(String),
+}
+
+// Rust 17.4.0 and .NET wrote `connection` and `portForward` as one-element arrays. The
+// Web Vault and the Java model write one object. Reads accept both and writes use the
+// object. More than one element returns an error because a single field cannot hold them.
+fn deserialize_one_or_array<T, E>(value: Value, field: &'static str) -> Result<Option<T>, E>
+where
+    T: serde::de::DeserializeOwned,
+    E: serde::de::Error,
+{
+    match value {
+        Value::Null => Ok(None),
+        Value::String(text) if text.is_empty() => Ok(None),
+        Value::Array(mut items) => match items.len() {
+            0 => Ok(None),
+            1 => serde_json::from_value(items.remove(0))
+                .map(Some)
+                .map_err(E::custom),
+            n => Err(E::custom(format!(
+                "`{field}` has {n} array elements, expected at most 1"
+            ))),
+        },
+        other => serde_json::from_value(other).map(Some).map_err(E::custom),
+    }
+}
+
+// Commander saves ports as integers, and the Web Vault can omit a port or write "".
+// Reads take a string or an integer and treat null and "" as unset. Writes use the string.
+fn deserialize_port<'de, D>(d: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error;
+    match Value::deserialize(d)? {
+        Value::Null => Ok(None),
+        Value::String(text) if text.is_empty() => Ok(None),
+        Value::String(text) => Ok(Some(text)),
+        Value::Number(number) if number.is_i64() || number.is_u64() => Ok(Some(number.to_string())),
+        _ => Err(D::Error::custom("expected a string or an integer port")),
+    }
+}
+
+// Commander writes "" for a boolean it omits. Reads treat null and "" as unset.
+fn deserialize_optional_bool<'de, D>(d: D) -> Result<Option<bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error;
+    match Value::deserialize(d)? {
+        Value::Null => Ok(None),
+        Value::String(text) if text.is_empty() => Ok(None),
+        Value::Bool(value) => Ok(Some(value)),
+        _ => Err(D::Error::custom("expected a boolean")),
+    }
+}
+
+fn deserialize_connection<'de, D>(d: D) -> Result<Option<PamSettingsConnection>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_one_or_array(Value::deserialize(d)?, "connection")
+}
+
 #[derive(Serialize, Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
 pub struct PamSettingsPortForward {
-    #[serde(default = "default_boolean")]
-    pub reuse_port: bool,
-    #[serde(default = "default_empty_string")]
-    pub port: String,
+    #[serde(default, alias = "reuse_port", skip_serializing_if = "Option::is_none")]
+    pub reuse_port: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_port",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub port: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_specified_local_port: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_port",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub local_port: Option<String>,
+    #[serde(flatten, default, skip_serializing_if = "UnmodeledKeys::is_empty")]
+    pub extra: UnmodeledKeys,
 }
 
 impl PamSettingsPortForward {
     pub fn new(port: String, reuse_port: bool) -> Self {
-        PamSettingsPortForward { reuse_port, port }
+        PamSettingsPortForward {
+            reuse_port: Some(reuse_port),
+            port: Some(port).filter(|port| !port.is_empty()),
+            use_specified_local_port: None,
+            local_port: None,
+            extra: UnmodeledKeys::default(),
+        }
     }
 
     pub fn new_pam_settings_port_forward(port: String) -> Self {
@@ -2270,20 +2414,305 @@ impl PamSettingsPortForward {
     }
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SftpConnection {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_sftp: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sftp_root_directory: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sftp_resource_uid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sftp_user_uid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sftp_directory: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sftp_server_alive_interval: Option<i32>,
+    #[serde(flatten, default, skip_serializing_if = "UnmodeledKeys::is_empty")]
+    pub extra: UnmodeledKeys,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PamSettingsConnection {
-    #[serde(default = "default_empty_option_string")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol: Option<String>,
-    #[serde(default = "default_empty_vector")]
-    pub user_records: Vec<String>,
-    #[serde(default = "default_empty_option_string")]
-    pub security: Option<String>,
-    #[serde(default = "default_boolean")]
-    pub ignore_cert: bool,
-    #[serde(default = "default_empty_option_string")]
-    pub resize_method: Option<String>,
-    #[serde(default = "default_empty_option_string")]
+    #[serde(
+        default,
+        alias = "user_records",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub user_records: Option<Vec<String>>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_port",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub port: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_supply_user: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_bool",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub allow_supply_host: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording_include_keys: Option<bool>,
+    #[serde(
+        default,
+        alias = "color_scheme",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub color_scheme: Option<String>,
+    #[serde(
+        default,
+        alias = "resize_method",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub resize_method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security: Option<String>,
+    // The Web Vault RDP editor treats an absent key as true, so None must stay absent.
+    #[serde(
+        default,
+        alias = "ignore_cert",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ignore_cert: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disable_copy: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disable_paste: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub db_connection_method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disable_csv_export: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disable_csv_import: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_size: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scrollback: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backspace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clipboard_encoding: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locale: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_alive_interval: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dest_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dest_port: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_audio: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_servername: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swap_red_blue: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub force_lossless: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disable_auth: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_balance_info: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preconnection_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preconnection_blob: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disable_audio: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_wallpaper: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_full_window_drag: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sftp: Option<SftpConnection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_program: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normalize_clipboard: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_layout: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_touch: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub console: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dpi: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_depth: Option<ColorDepth>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub console_audio: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_audio_input: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_printing: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_theming: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_font_smoothing: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_desktop_composition: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_menu_animations: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disable_bitmap_caching: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disable_offscreen_caching: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disable_glyph_caching: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_app: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_app_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_app_args: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redirected_printer_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username_regex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_regex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_success_regex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_failure_regex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_cert: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pod: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_cert: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_key: Option<String>,
+    #[serde(rename = "useSSL", default, skip_serializing_if = "Option::is_none")]
+    pub use_ssl: Option<bool>,
+    #[serde(flatten, default, skip_serializing_if = "UnmodeledKeys::is_empty")]
+    pub extra: UnmodeledKeys,
+}
+
+// Written by hand so `client_key` stays out of Debug output and logs. A derive would print it.
+// Keep every field listed here when one is added to the struct.
+impl std::fmt::Debug for PamSettingsConnection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PamSettingsConnection")
+            .field("protocol", &self.protocol)
+            .field("user_records", &self.user_records)
+            .field("port", &self.port)
+            .field("allow_supply_user", &self.allow_supply_user)
+            .field("allow_supply_host", &self.allow_supply_host)
+            .field("recording_include_keys", &self.recording_include_keys)
+            .field("color_scheme", &self.color_scheme)
+            .field("resize_method", &self.resize_method)
+            .field("security", &self.security)
+            .field("ignore_cert", &self.ignore_cert)
+            .field("disable_copy", &self.disable_copy)
+            .field("disable_paste", &self.disable_paste)
+            .field("database", &self.database)
+            .field("db_connection_method", &self.db_connection_method)
+            .field("disable_csv_export", &self.disable_csv_export)
+            .field("disable_csv_import", &self.disable_csv_import)
+            .field("host_key", &self.host_key)
+            .field("command", &self.command)
+            .field("font_size", &self.font_size)
+            .field("font_name", &self.font_name)
+            .field("scrollback", &self.scrollback)
+            .field("backspace", &self.backspace)
+            .field("terminal_type", &self.terminal_type)
+            .field("clipboard_encoding", &self.clipboard_encoding)
+            .field("locale", &self.locale)
+            .field("timezone", &self.timezone)
+            .field("server_alive_interval", &self.server_alive_interval)
+            .field("dest_host", &self.dest_host)
+            .field("dest_port", &self.dest_port)
+            .field("enable_audio", &self.enable_audio)
+            .field("audio_servername", &self.audio_servername)
+            .field("swap_red_blue", &self.swap_red_blue)
+            .field("cursor", &self.cursor)
+            .field("force_lossless", &self.force_lossless)
+            .field("disable_auth", &self.disable_auth)
+            .field("load_balance_info", &self.load_balance_info)
+            .field("preconnection_id", &self.preconnection_id)
+            .field("preconnection_blob", &self.preconnection_blob)
+            .field("disable_audio", &self.disable_audio)
+            .field("enable_wallpaper", &self.enable_wallpaper)
+            .field("enable_full_window_drag", &self.enable_full_window_drag)
+            .field("sftp", &self.sftp)
+            .field("initial_program", &self.initial_program)
+            .field("normalize_clipboard", &self.normalize_clipboard)
+            .field("client_name", &self.client_name)
+            .field("server_layout", &self.server_layout)
+            .field("enable_touch", &self.enable_touch)
+            .field("console", &self.console)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("dpi", &self.dpi)
+            .field("color_depth", &self.color_depth)
+            .field("read_only", &self.read_only)
+            .field("console_audio", &self.console_audio)
+            .field("enable_audio_input", &self.enable_audio_input)
+            .field("enable_printing", &self.enable_printing)
+            .field("enable_theming", &self.enable_theming)
+            .field("enable_font_smoothing", &self.enable_font_smoothing)
+            .field(
+                "enable_desktop_composition",
+                &self.enable_desktop_composition,
+            )
+            .field("enable_menu_animations", &self.enable_menu_animations)
+            .field("disable_bitmap_caching", &self.disable_bitmap_caching)
+            .field("disable_offscreen_caching", &self.disable_offscreen_caching)
+            .field("disable_glyph_caching", &self.disable_glyph_caching)
+            .field("remote_app", &self.remote_app)
+            .field("remote_app_dir", &self.remote_app_dir)
+            .field("remote_app_args", &self.remote_app_args)
+            .field("redirected_printer_name", &self.redirected_printer_name)
+            .field("username_regex", &self.username_regex)
+            .field("password_regex", &self.password_regex)
+            .field("login_success_regex", &self.login_success_regex)
+            .field("login_failure_regex", &self.login_failure_regex)
+            .field("ca_cert", &self.ca_cert)
+            .field("namespace", &self.namespace)
+            .field("pod", &self.pod)
+            .field("container", &self.container)
+            .field("client_cert", &self.client_cert)
+            .field(
+                "client_key",
+                &self.client_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field("use_ssl", &self.use_ssl)
+            .field("extra", &self.extra)
+            .finish()
+    }
 }
 
 impl PamSettingsConnection {
@@ -2297,29 +2726,149 @@ impl PamSettingsConnection {
     ) -> Self {
         PamSettingsConnection {
             protocol,
-            user_records,
+            user_records: Some(user_records).filter(|records| !records.is_empty()),
             security,
-            ignore_cert,
+            ignore_cert: Some(ignore_cert),
             resize_method,
             color_scheme,
+            port: None,
+            allow_supply_user: None,
+            allow_supply_host: None,
+            recording_include_keys: None,
+            disable_copy: None,
+            disable_paste: None,
+            database: None,
+            db_connection_method: None,
+            disable_csv_export: None,
+            disable_csv_import: None,
+            host_key: None,
+            command: None,
+            font_size: None,
+            font_name: None,
+            scrollback: None,
+            backspace: None,
+            terminal_type: None,
+            clipboard_encoding: None,
+            locale: None,
+            timezone: None,
+            server_alive_interval: None,
+            dest_host: None,
+            dest_port: None,
+            enable_audio: None,
+            audio_servername: None,
+            swap_red_blue: None,
+            cursor: None,
+            force_lossless: None,
+            disable_auth: None,
+            load_balance_info: None,
+            preconnection_id: None,
+            preconnection_blob: None,
+            disable_audio: None,
+            enable_wallpaper: None,
+            enable_full_window_drag: None,
+            sftp: None,
+            initial_program: None,
+            normalize_clipboard: None,
+            client_name: None,
+            server_layout: None,
+            enable_touch: None,
+            console: None,
+            width: None,
+            height: None,
+            dpi: None,
+            color_depth: None,
+            read_only: None,
+            console_audio: None,
+            enable_audio_input: None,
+            enable_printing: None,
+            enable_theming: None,
+            enable_font_smoothing: None,
+            enable_desktop_composition: None,
+            enable_menu_animations: None,
+            disable_bitmap_caching: None,
+            disable_offscreen_caching: None,
+            disable_glyph_caching: None,
+            remote_app: None,
+            remote_app_dir: None,
+            remote_app_args: None,
+            redirected_printer_name: None,
+            username_regex: None,
+            password_regex: None,
+            login_success_regex: None,
+            login_failure_regex: None,
+            ca_cert: None,
+            namespace: None,
+            pod: None,
+            container: None,
+            client_cert: None,
+            client_key: None,
+            use_ssl: None,
+            extra: UnmodeledKeys::default(),
         }
     }
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
 pub struct PamSetting {
-    pub port_forward: Vec<PamSettingsPortForward>,
-    pub connection: Vec<PamSettingsConnection>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port_forward: Option<PamSettingsPortForward>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connection: Option<PamSettingsConnection>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_supply_host: Option<bool>,
+    #[serde(flatten, skip_serializing_if = "UnmodeledKeys::is_empty")]
+    pub extra: UnmodeledKeys,
+}
+
+impl<'de> Deserialize<'de> for PamSetting {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Wire {
+            #[serde(default)]
+            port_forward: Value,
+            #[serde(rename = "port_forward", default)]
+            legacy_port_forward: Value,
+            #[serde(default, deserialize_with = "deserialize_connection")]
+            connection: Option<PamSettingsConnection>,
+            #[serde(default, deserialize_with = "deserialize_optional_bool")]
+            allow_supply_host: Option<bool>,
+            #[serde(flatten, default)]
+            extra: UnmodeledKeys,
+        }
+
+        // Commander can keep `port_forward` after it changes `portForward`.
+        // An empty `portForward` object replaces the legacy value too.
+        let wire = Wire::deserialize(deserializer)?;
+        let port_forward =
+            match deserialize_one_or_array::<_, D::Error>(wire.port_forward, "portForward") {
+                Ok(None) => deserialize_one_or_array(wire.legacy_port_forward, "port_forward"),
+                current => current,
+            }?;
+
+        Ok(Self {
+            port_forward,
+            connection: wire.connection,
+            allow_supply_host: wire.allow_supply_host,
+            extra: wire.extra,
+        })
+    }
 }
 
 impl PamSetting {
     pub fn new(
-        port_forward: Vec<PamSettingsPortForward>,
-        connection: Vec<PamSettingsConnection>,
+        port_forward: Option<PamSettingsPortForward>,
+        connection: Option<PamSettingsConnection>,
     ) -> Self {
         PamSetting {
             port_forward,
             connection,
+            allow_supply_host: None,
+            extra: UnmodeledKeys::default(),
         }
     }
 }
@@ -2508,5 +3057,68 @@ mod tests {
     fn record_field_null_becomes_empty_array() {
         let v = field_value(Value::Null);
         assert_eq!(v, json!([]));
+    }
+}
+
+#[cfg(test)]
+mod debug_redaction_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn assert_field_values_are_hidden(field: &KeeperField, markers: &[&str]) {
+        for out in [format!("{field:?}"), format!("{field:#?}")] {
+            assert!(out.contains(&field.field_type));
+            for &marker in markers {
+                assert!(!out.contains(marker), "Debug includes a field value.");
+            }
+        }
+    }
+
+    #[cfg(feature = "password-gen")]
+    #[test]
+    fn password_constructor_redacts_debug_but_preserves_json() {
+        let marker = "password-field-marker";
+        let field = Password::new(marker.to_string(), None, None, None, None, None).unwrap();
+
+        assert_field_values_are_hidden(&field, &[marker]);
+        let data = serde_json::to_value(&field).unwrap();
+        assert_eq!(data["type"], "password");
+        assert_eq!(data["value"], json!([marker]));
+    }
+
+    #[test]
+    fn key_pairs_constructor_redacts_debug_but_preserves_json() {
+        let public = "public-key-field-marker";
+        let private = "private-key-field-marker";
+        let pair = KeyPair::new(Some(public.to_string()), Some(private.to_string()));
+        let field = KeyPairs::new(vec![pair], None, false, false);
+
+        assert_field_values_are_hidden(&field, &[public, private]);
+        let data = serde_json::to_value(&field).unwrap();
+        assert_eq!(data["type"], "keyPair");
+        assert_eq!(
+            data["value"],
+            json!([{ "publicKey": public, "privateKey": private }])
+        );
+    }
+
+    #[test]
+    fn password_debug_does_not_print_value() {
+        let password: Password =
+            serde_json::from_str(r#"{"field_type":"password","value":["pw-marker-9f3"]}"#).unwrap();
+        for out in [format!("{password:?}"), format!("{password:#?}")] {
+            assert!(!out.contains("pw-marker-9f3"), "leaked: {out}");
+        }
+    }
+
+    #[test]
+    fn key_pair_debug_does_not_print_keys() {
+        let public = "public-marker-1a";
+        let private = "private-marker-2b";
+        let pair = KeyPair::new(Some(public.to_string()), Some(private.to_string()));
+        for out in [format!("{pair:?}"), format!("{pair:#?}")] {
+            assert!(!out.contains(public));
+            assert!(!out.contains(private));
+        }
     }
 }

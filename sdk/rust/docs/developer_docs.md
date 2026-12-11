@@ -724,12 +724,28 @@ Delete Secret
     let mut secrets_manager = SecretsManager::new(client_options)?;
 
     // delete a specific secret by UID
-    let secret_to_delete = secrets_manager.delete_secret(vec!["<RECORD UID>".to_string()])?;
+    let delete_results = secrets_manager.delete_secret(vec!["<RECORD UID>".to_string()])?;
+
+    for result in &delete_results {
+        let response_code = result.get("responseCode").and_then(|v| v.as_str()).unwrap_or("");
+        if response_code != "ok" {
+            println!("Failed to delete {:?}: {} {}",
+                result.get("recordUid"),
+                response_code,
+                result.get("errorMessage").and_then(|v| v.as_str()).unwrap_or(""));
+        }
+    }
 ```
 
 | Parameter | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
-| `record_uid` | `String` | Yes | None | The uid of the record to be deleted |
+| `record_uid` | `Vec<String>` | Yes | None | The UIDs of the records to be deleted |
+
+#### Returns
+
+> Type: `Vec<HashMap<String, Value>>`
+
+One entry per requested UID, each with `recordUid`, `responseCode` (`"ok"` on success), and `errorMessage` (present on failure).
 
   
 
@@ -800,6 +816,38 @@ Downloads full folder hierarchy.
 **Returns**
 > Type: `Vec<KeeperFolder>`
 
+### Read Folders with NSF (Keeper Drive) Folders
+
+`get_folders()` returns only classic folders. To list NSF folders as well, use `get_folders_with_options`.
+
+> get_folders_with_options(options: FolderOptions)
+
+The call sends one unfiltered `get_secret` request, so the server record limit applies.
+
+**Example Usage**
+
+```rust
+    use keeper_secrets_manager_core::dto::FolderOptions;
+
+    let listing = secrets_manager.get_folders_with_options(FolderOptions::default().include_nsf(true))?;
+
+    for folder in &listing.classic_folders {
+        println!("Classic folder: {} ({})", folder.name, folder.folder_uid);
+    }
+    for folder in &listing.nsf_folders {
+        println!("NSF folder: {} ({})", folder.name, folder.folder_uid);
+    }
+```
+
+**Returns**
+> Type: `FolderListing` with `classic_folders: Vec<KeeperFolder>` and `nsf_folders: Vec<NsfFolder>`
+
+NSF folders are read-only. Pass `listing.classic_folders` to `create_folder`, `update_folder` and `delete_folder`. `create_folder` and `update_folder` return an error for an NSF folder.
+
+To check whether a folder or a record belongs to NSF in a secrets response, use `Folder::is_drive()` and `SecretsManagerResponse::is_drive_record(uid)`.
+
+`create_secret` can create a record in an NSF folder that is shared directly to the application and contains at least one record.
+
 ### Create a Folder
 
 Requires `CreateOptions` and folder name to be provided. The folder UID parameter in `CreateOptions` is required—the UID of a shared folder, while sub-folder UID is optional, and if missing, a new regular folder is created directly under the parent (shared folder). There's no requirement for the sub-folder to be a direct descendant of the parent shared folder - it could be many levels deep.
@@ -838,15 +886,15 @@ Requires `CreateOptions` and folder name to be provided. The folder UID paramete
 
 ### Update a Folder
 
-Updates the folder metadata—currently folder name only.
+Renames a folder and keeps its other data. The SDK reads current folder data before it sends the update. Both requests require a live response.
 
-> secrets_manager.update_folder(folder_uid: str, folder_name: str, folders=None)
+> `secrets_manager.update_folder(folder_uid, folder_name, folders)`
 
 | Parameter | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
-| `folder_uid` | `str` | Yes |  | The folder uid |
-| `folder_name` | `str` | Yes |  | The new folder name |
-| `folders` | `Vec<KeeperFolder>` | No | None | List of folders to use in the search for parent folder |
+| `folder_uid` | `impl AsRef<str>` | Yes |  | The folder UID |
+| `folder_name` | `String` | Yes |  | The new folder name |
+| `folders` | `Vec<KeeperFolder>` | Yes |  | A list from `get_folders()` to check the target, or `Vec::new()` |
 
 **Example Usage**
 ```rust
@@ -871,7 +919,7 @@ Removes a list of folders. Use the `force_deletion` flag to remove non-empty fol
 
 When using `force_deletion`, avoid sending parent with its children folder UIDs. Depending on the delete order, you may get an error—ex., if the parent force-deleted the child first. There's no guarantee that the list will always be processed in FIFO order.
 
-Any folder UIDs missing from the vault or not shared with the KSM application will not result in an error.
+The call reads `get_folders` first and sends only classic subfolder UIDs. It returns one result per UID. A classic shared root folder returns `access_denied`. A UID that the application cannot see, including an NSF folder, returns `doesnt_exist`. If the folder lookup fails, the call returns an error and deletes nothing.
 
 > delete_folder(vec![“\<FOLDER_UID\>”.to_string()], false)
 
@@ -895,5 +943,15 @@ Example Usage
     let mut secrets_manager = SecretsManager::new(client_options)?;
 
     let folder_uids = vec!["folder1_uid".to_string(),"folder_2_uid".to_string()];
-    secrets_manager.delete_folder(folder_uids, true)?;
+    let delete_results = secrets_manager.delete_folder(folder_uids, true)?;
+
+    for result in &delete_results {
+        let response_code = result.get("responseCode").and_then(|v| v.as_str()).unwrap_or("");
+        if response_code != "ok" {
+            println!("Failed to delete {:?}: {} {}",
+                result.get("folderUid"),
+                response_code,
+                result.get("errorMessage").and_then(|v| v.as_str()).unwrap_or(""));
+        }
+    }
 ``` 

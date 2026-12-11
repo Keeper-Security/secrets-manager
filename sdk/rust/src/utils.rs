@@ -469,14 +469,16 @@ pub fn dict_to_json<T: Serialize>(dictionary: &T) -> serde_json::Result<String> 
 /// assert!(dict.is_some());
 /// ```
 pub fn json_to_dict(json_str: &str) -> Option<HashMap<String, Value>> {
-    let return_value = serde_json::from_str(json_str).map_err(|err| {
-        warn!("JSON decode error: {}", err);
-    });
-    // return Some(return_value);
-    match return_value {
+    match serde_json::from_str(json_str) {
         Ok(map) => Some(map),
         Err(err) => {
-            warn!("JSON decode error: {:?}", err);
+            // Never log `err` itself. For valid JSON of the wrong type, serde_json
+            // echoes the value ("invalid type: string \"...\""), and the input can be a secret.
+            warn!(
+                "JSON decode error at line {} column {}",
+                err.line(),
+                err.column()
+            );
             None
         }
     }
@@ -1510,4 +1512,17 @@ pub fn generate_password_with_options(options: PasswordOptions) -> Result<String
 pub fn generate_password() -> Result<String, KSMRError> {
     let password_options_default = PasswordOptions::new();
     generate_password_with_options(password_options_default)
+}
+
+/// Pads JSON bytes with trailing spaces before AES-GCM encryption.
+///
+/// AES-GCM does not hide the plaintext length, so the data is padded to at least 384 bytes
+/// and then to a multiple of 16 bytes, the same rule that Commander uses. The server rejects
+/// NSF (Keeper Drive) record data under 412 encrypted bytes (384 bytes plus the 12-byte nonce
+/// and the 16-byte tag). JSON parsers ignore trailing whitespace.
+pub fn pad_aes_gcm(data: &[u8]) -> Vec<u8> {
+    let padded_len = data.len().max(384).next_multiple_of(16);
+    let mut padded = data.to_vec();
+    padded.resize(padded_len, b' ');
+    padded
 }

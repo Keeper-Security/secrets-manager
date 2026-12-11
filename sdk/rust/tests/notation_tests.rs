@@ -32,7 +32,7 @@ mod get_notation_tests {
     // Function to create a sample Record
     fn create_sample_record() -> Record {
         Record {
-            record_key_bytes: vec![1, 2, 3],
+            record_key_bytes: vec![1, 2, 3].into(),
             uid: "record_uid1".to_string(),
             title: "Sample Record".to_string(),
             record_type: "type1".to_string(),
@@ -62,7 +62,7 @@ mod get_notation_tests {
             revision: Some(1),
             is_editable: true,
             folder_uid: "folder_uid1".to_string(),
-            folder_key_bytes: Some(vec![4, 5, 6]),
+            folder_key_bytes: Some(vec![4, 5, 6].into()),
             inner_folder_uid: None,
             links: vec![],
         }
@@ -263,7 +263,7 @@ mod custom_field_notation_tests {
             folder_key_bytes: None,
             inner_folder_uid: None,
             links: vec![],
-            record_key_bytes: vec![],
+            record_key_bytes: vec![].into(),
         };
 
         // Test that we can retrieve standard field from "fields" array
@@ -316,7 +316,7 @@ mod custom_field_notation_tests {
             folder_key_bytes: None,
             inner_folder_uid: None,
             links: vec![],
-            record_key_bytes: vec![],
+            record_key_bytes: vec![].into(),
         };
 
         // Test that non-existing custom field returns error

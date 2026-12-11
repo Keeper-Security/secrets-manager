@@ -20,10 +20,12 @@ Add this to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-keeper-secrets-manager-core = "17.4.0"
+keeper-secrets-manager-core = "18.0.0"
 ```
 
 Version 17.4.0 changes the `p256` and `ecdsa` types in the public API. See the [CHANGELOG](CHANGELOG.md) for the upgrade steps.
+
+Version 18.0.0 removes `Serialize` and `Deserialize` from `Record`, `SecretsManagerResponse`, `Context` and `TransmissionKey`. The key bytes on these types and on `KeeperFolder` and `Folder` now use `SecretBytes`, and `Debug` on the record, file, folder and transmission key types prints identifiers only. See the [CHANGELOG](CHANGELOG.md) for the upgrade steps.
 
 Projects that build with Rust 1.87 on edition 2021 must set `incompatible-rust-versions = "fallback"` in the `[resolver]` table of `.cargo/config.toml`, then run `cargo update`. Edition 2024 projects use this setting by default.
 
@@ -488,11 +490,30 @@ let folders = secrets_manager.get_folders()?;
 
 for folder in folders {
     println!("Folder: {} (UID: {})", folder.name, folder.folder_uid);
-    if let Some(parent_uid) = &folder.parent_uid {
-        println!("  Parent: {}", parent_uid);
+    if !folder.parent_uid.is_empty() {
+        println!("  Parent: {}", folder.parent_uid);
     }
 }
 ```
+
+### List NSF (Keeper Drive) Folders
+
+`get_folders()` returns classic folders only. To list NSF folders as well, use `get_folders_with_options`. The call sends one unfiltered `get_secret` request, so the server record limit applies.
+
+```rust
+use keeper_secrets_manager_core::dto::FolderOptions;
+
+let listing = secrets_manager.get_folders_with_options(FolderOptions::default().include_nsf(true))?;
+
+for folder in &listing.classic_folders {
+    println!("Classic folder: {} ({})", folder.name, folder.folder_uid);
+}
+for folder in &listing.nsf_folders {
+    println!("NSF folder: {} ({})", folder.name, folder.folder_uid);
+}
+```
+
+NSF folders are read-only. Pass `listing.classic_folders` to the folder write methods. `delete_folder` returns `access_denied` for a classic shared root and `doesnt_exist` for a UID that it cannot see, including an NSF folder. Use `Folder::is_drive()` and `SecretsManagerResponse::is_drive_record(uid)` to identify NSF folders and records in a secrets response. `create_secret` can create a record in an NSF folder that is shared directly to the application and contains at least one record.
 
 ### Create Folder
 
@@ -529,17 +550,24 @@ println!("Folder renamed");
 
 ```rust
 // Delete empty folder
-secrets_manager.delete_folder(vec!["FOLDER_UID".to_string()], false)?;
+let results = secrets_manager.delete_folder(vec!["FOLDER_UID".to_string()], false)?;
 
 // Force delete non-empty folder
-secrets_manager.delete_folder(vec!["FOLDER_UID".to_string()], true)?;
+let results = secrets_manager.delete_folder(vec!["FOLDER_UID".to_string()], true)?;
+
+// The call returns one result per folder UID. Check each responseCode.
+for result in &results {
+    if result.get("responseCode").and_then(|v| v.as_str()) != Some("ok") {
+        println!("Failed to delete {:?}: {:?}", result.get("folderUid"), result.get("errorMessage"));
+    }
+}
 ```
 
 ## Advanced Features
 
 ### Disaster Recovery Caching
 
-Automatically cache responses and fall back to cached data on network failures:
+Only `get_secret` requests use the disaster recovery cache. If the network is not available, `get_secrets` can use the last cached response.
 
 ```rust
 use keeper_secrets_manager_core::caching;
@@ -696,7 +724,7 @@ See `examples/manual_tests/README.md` for detailed setup instructions.
 - `KSM_CONFIG` - Base64-encoded JSON configuration (overrides file storage)
 - `KSM_CACHE_DIR` - Cache directory for disaster recovery caching (default: current directory)
 - `KSM_SKIP_VERIFY` - Skip SSL certificate verification (`true`/`false`)
-- `KSM_PROXY_URL` - Proxy URL used by the bare `caching_post_function` (not used by `make_caching_post_function` — configure proxy on the `reqwest::Client` builder instead)
+- `KSM_PROXY_URL` - Proxy URL used by the bare `caching_post_function` (not used by `make_caching_post_function`; configure proxy on the `reqwest::Client` builder instead)
 - `HTTP_PROXY` - HTTP proxy URL (automatically used if `proxy_url` not set)
 - `HTTPS_PROXY` - HTTPS proxy URL (automatically used if `proxy_url` not set)
 - `NO_PROXY` - Comma-separated list of hosts to exclude from proxying

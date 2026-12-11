@@ -13,7 +13,7 @@
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use chrono::DateTime;
 use data_encoding::HEXLOWER;
-use log::{error, info};
+use log::{error, info, warn};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -25,17 +25,19 @@ use std::{
 };
 
 use crate::{
-    crypto::{unpad_data, CryptoUtils},
+    crypto::{unpad_aes_cbc, CryptoUtils},
     custom_error::KSMRError,
     enums::ValueResult,
     utils::{self, json_to_dict},
 };
 
 use super::field_structs::KeeperField;
+use super::folder_data::FolderData;
+use super::secret_bytes::SecretBytes;
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Clone, Default)]
 pub struct Record {
-    pub record_key_bytes: Vec<u8>,
+    pub record_key_bytes: SecretBytes,
     pub uid: String,
     pub title: String,
     pub record_type: String,
@@ -46,9 +48,54 @@ pub struct Record {
     pub revision: Option<i64>,
     pub is_editable: bool,
     pub folder_uid: String,
-    pub folder_key_bytes: Option<Vec<u8>>,
+    pub folder_key_bytes: Option<SecretBytes>,
     pub inner_folder_uid: Option<String>,
     pub links: Vec<HashMap<String, Value>>, // GraphSync linked records (v16.7.0+)
+}
+
+// Hand-written allowlists: a field added later stays out of the output until
+// someone adds it here on purpose. Do not switch these back to derive(Debug).
+impl fmt::Debug for Record {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Record")
+            .field("uid", &self.uid)
+            .field("record_type", &self.record_type)
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for KeeperFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeeperFile")
+            .field("uid", &self.uid)
+            .field("file_type", &self.file_type)
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for KeeperFolder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeeperFolder")
+            .field("folder_uid", &self.folder_uid)
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for Folder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Folder")
+            .field("uid", &self.uid)
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for SecretsManagerResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SecretsManagerResponse")
+            .field("records", &self.records.len())
+            .field("folders", &self.folders.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Record {
@@ -176,7 +223,7 @@ impl Record {
                 .get("innerFolderUid")
                 .and_then(Value::as_str)
                 .map(|s| s.to_string()),
-            record_key_bytes,
+            record_key_bytes: record_key_bytes.into(),
             folder_key_bytes: None,
             links,
         })
@@ -609,7 +656,7 @@ impl Record {
                 let record_key_encrypted = utils::base64_to_bytes(record_key_str)?;
                 match CryptoUtils::decrypt_aes(&record_key_encrypted, secret_key) {
                     Ok(record_key_bytes) => {
-                        record.record_key_bytes = record_key_bytes;
+                        record.record_key_bytes = record_key_bytes.into();
                     }
                     Err(err) => {
                         let error_msg = format!(
@@ -623,7 +670,7 @@ impl Record {
             }
         } else {
             // Single Record Share
-            record.record_key_bytes = secret_key.to_vec();
+            record.record_key_bytes = secret_key.into();
         }
 
         let mut decrypted_data = HashMap::new();
@@ -635,8 +682,17 @@ impl Record {
                 {
                     Ok(record_data_json) => {
                         record.raw_json = record_data_json.clone();
-                        record.record_dict = json_to_dict(&record_data_json).unwrap();
-                        decrypted_data = json_to_dict(&record_data_json).unwrap();
+                        let Some(parsed) = json_to_dict(&record_data_json) else {
+                            // The message names the UID only. Record text can hold secret values.
+                            let error_msg = format!(
+                                "Record data is not a valid JSON object - Record UID: {}",
+                                record.uid
+                            );
+                            error!("{}", error_msg);
+                            return Err(KSMRError::RecordDataError(error_msg));
+                        };
+                        record.record_dict = parsed.clone();
+                        decrypted_data = parsed;
                     }
                     Err(err) => {
                         let error_msg = format!(
@@ -688,7 +744,7 @@ impl Record {
         if let Some(uid) = folder_uid {
             if !uid.trim().is_empty() {
                 record.folder_uid = uid.clone();
-                record.folder_key_bytes = Some(secret_key.to_vec());
+                record.folder_key_bytes = Some(secret_key.into());
             }
         }
 
@@ -1401,7 +1457,7 @@ impl KeeperRecordLink {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct KeeperFile {
     // Define the fields of KeeperFile here
     file_key: String,
@@ -1427,7 +1483,7 @@ pub struct KeeperFile {
     pub(crate) http_client: Option<reqwest::blocking::Client>,
 
     f: HashMap<String, Value>,
-    record_key_bytes: Vec<u8>,
+    record_key_bytes: SecretBytes,
 }
 
 #[allow(clippy::inherent_to_string)]
@@ -1463,8 +1519,13 @@ impl KeeperFile {
         let mut client_builder =
             reqwest::blocking::Client::builder().danger_accept_invalid_certs(self.skip_ssl_verify);
         if let Some(ref proxy_url) = self.proxy_url {
+            // Keep proxy_url out of the message. It can hold the proxy password.
             let url = reqwest::Url::parse(proxy_url).map_err(|e| {
-                KSMRError::FileError(format!("Invalid proxy URL '{}': {}", proxy_url, e))
+                KSMRError::FileError(format!(
+                    "Invalid proxy_url: {}. Use an HTTP or HTTPS proxy URL. \
+                     Credentials are optional. Example: http://user:pass@host:port",
+                    e
+                ))
             })?;
             let mut proxy = reqwest::Proxy::all(proxy_url)
                 .map_err(|e| KSMRError::FileError(format!("Failed to configure proxy: {}", e)))?;
@@ -1688,7 +1749,7 @@ impl KeeperFile {
             skip_ssl_verify: false,
             http_client: None,
             f: file_dict.clone(),
-            record_key_bytes,
+            record_key_bytes: record_key_bytes.into(),
         };
 
         // Extract metadata if present
@@ -1788,25 +1849,38 @@ impl KeeperFile {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct KeeperFolder {
-    pub folder_key: Vec<u8>,
+    pub folder_key: SecretBytes,
     pub folder_uid: String,
     pub parent_uid: String,
     pub name: String,
+    #[serde(default)]
+    pub use_gcm: bool,
 }
 
 impl KeeperFolder {
     pub fn new(
         folder_map: &HashMap<String, serde_json::Value>,
         folder_key: Vec<u8>,
+        use_gcm: bool,
     ) -> Result<Self, KSMRError> {
+        Ok(Self::new_with_data(folder_map, folder_key, use_gcm).0)
+    }
+
+    pub(crate) fn new_with_data(
+        folder_map: &HashMap<String, Value>,
+        folder_key: Vec<u8>,
+        use_gcm: bool,
+    ) -> (Self, Option<FolderData>) {
         let mut folder = KeeperFolder {
-            folder_key,
+            folder_key: folder_key.into(),
             folder_uid: String::new(),
             parent_uid: String::new(),
             name: String::new(),
+            use_gcm,
         };
+        let mut folder_data = None;
 
         if let Some(serde_json::Value::String(val)) = folder_map.get("folderUid") {
             folder.folder_uid = val.clone();
@@ -1817,32 +1891,77 @@ impl KeeperFolder {
         }
 
         if let Some(serde_json::Value::String(val)) = folder_map.get("data") {
-            let data = match CryptoUtils::url_safe_str_to_bytes(val) {
-                Ok(data) => data,
-                Err(e) => {
-                    if e.to_string().contains("Invalid padding") {
-                        CryptoUtils::url_safe_str_to_bytes_trim_padding(val)?
+            let is_root = folder.parent_uid.is_empty();
+            let (data, use_gcm) = Self::read_data(val, &folder.folder_key, folder.use_gcm, is_root);
+            folder.use_gcm = use_gcm;
+            folder_data = data.ok();
+            match folder_data.as_ref().and_then(FolderData::name) {
+                Some(name) => folder.name = name,
+                // The folder key is valid, so the folder and its subfolders stay usable.
+                // Returning an error here would make get_folders drop the folder, and the
+                // subfolders of a root with it, because their keys come from the root.
+                // Do not log the error text or the decrypted bytes: either can hold the
+                // pad byte or name data.
+                None => {
+                    let uid = if folder.folder_uid.is_empty() {
+                        "unknown"
                     } else {
-                        return Err(e);
-                    }
-                }
-            };
-            if let Ok(decrypted_data) = CryptoUtils::decrypt_aes_cbc(&data, &folder.folder_key) {
-                #[derive(Deserialize)]
-                struct FolderName {
-                    name: String,
-                }
-                let decrypted_data_unpadded = unpad_data(decrypted_data.as_slice()).unwrap();
-                if let Ok(folder_name) =
-                    serde_json::from_slice::<FolderName>(&decrypted_data_unpadded)
-                {
-                    folder.name = folder_name.name;
-                } else {
-                    error!("Error parsing folder name from decrypted data");
+                        folder.folder_uid.as_str()
+                    };
+                    warn!(
+                        "Folder {} returned with an empty name: the name cannot be read",
+                        uid
+                    );
                 }
             }
         }
-        Ok(folder)
+        (folder, folder_data)
+    }
+
+    /// Decodes, decrypts, unpads, and parses the folder data. Every failure maps to `()`,
+    /// so no caller can echo the pad byte or the decrypted bytes. The second value is the
+    /// cipher that read the data, which the folder keeps for a later rename.
+    ///
+    /// The server sends no folder-type field, so a root is told apart by whether its data
+    /// authenticates as AES-GCM (NSF) or reads as AES-CBC (classic). Never pick the cipher
+    /// from the data length. For a root the `use_gcm` argument is ignored. GCM plaintext
+    /// needs no unpadding. CBC plaintext does, and CBC has no authentication, so a wrong
+    /// key can still end in a valid pad byte. The folder data must be a JSON object.
+    fn read_data(
+        data: &str,
+        folder_key: &[u8],
+        use_gcm: bool,
+        is_root: bool,
+    ) -> (Result<FolderData, ()>, bool) {
+        let mut gcm = use_gcm && !is_root;
+        let result = (|| {
+            let data = match CryptoUtils::url_safe_str_to_bytes(data) {
+                Ok(data) => data,
+                Err(e) if e.to_string().contains("Invalid padding") => {
+                    CryptoUtils::url_safe_str_to_bytes_trim_padding(data).map_err(|_| ())?
+                }
+                Err(_) => return Err(()),
+            };
+            let read_cbc = |data: &[u8]| -> Result<Vec<u8>, ()> {
+                let decrypted = CryptoUtils::decrypt_aes_cbc(data, folder_key).map_err(|_| ())?;
+                unpad_aes_cbc(decrypted.as_slice()).map_err(|_| ())
+            };
+            let plain = if is_root {
+                match CryptoUtils::decrypt_aes_gcm_padded(&data, folder_key) {
+                    Ok(plain) => {
+                        gcm = true;
+                        plain
+                    }
+                    Err(_) => read_cbc(&data)?,
+                }
+            } else if use_gcm {
+                CryptoUtils::decrypt_aes(&data, folder_key).map_err(|_| ())?
+            } else {
+                read_cbc(&data)?
+            };
+            FolderData::from_bytes(plain).ok_or(())
+        })();
+        (result, gcm)
     }
 
     pub fn to_serialized_string(&self) -> String {
@@ -1864,9 +1983,43 @@ impl KeeperFolder {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+/// Lists classic folders and NSF folders separately.
+#[derive(Clone, Default)]
+#[non_exhaustive]
+pub struct FolderListing {
+    pub classic_folders: Vec<KeeperFolder>,
+    pub nsf_folders: Vec<NsfFolder>,
+}
+
+impl fmt::Debug for FolderListing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FolderListing")
+            .field("classic_folders", &self.classic_folders.len())
+            .field("nsf_folders", &self.nsf_folders.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// An NSF folder in a folder listing.
+#[derive(Clone)]
+#[non_exhaustive]
+pub struct NsfFolder {
+    pub folder_uid: String,
+    pub name: String,
+    pub folder_key: SecretBytes,
+}
+
+impl fmt::Debug for NsfFolder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NsfFolder")
+            .field("folder_uid", &self.folder_uid)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Serialize, Deserialize)]
 pub struct Folder {
-    key: Vec<u8>,
+    key: SecretBytes,
     pub uid: String,
     parent_uid: String,
     name: String,
@@ -1874,10 +2027,24 @@ pub struct Folder {
     folder_records: Vec<HashMap<String, Value>>,
 }
 
+/// Reads the name from the AES-GCM `data` of an NSF folder entry.
+///
+/// The server can pad that ciphertext with zero bytes, so the read goes through
+/// `decrypt_aes_gcm_padded`, which holds the one bounded search. Returns `None` when no
+/// length decrypts, and an empty name when the data decrypts but holds no readable name.
+fn drive_folder_name(data: &str, folder_key: &[u8]) -> Option<String> {
+    let bytes = utils::base64_to_bytes(data).ok()?;
+    let plain = CryptoUtils::decrypt_aes_gcm_padded(&bytes, folder_key).ok()?;
+    let name = serde_json::from_slice::<Value>(&plain)
+        .ok()
+        .and_then(|v| v.get("name").and_then(Value::as_str).map(String::from));
+    Some(name.unwrap_or_default())
+}
+
 impl Folder {
     pub fn new_from_json(folder_dict: HashMap<String, Value>, secret_key: &[u8]) -> Option<Self> {
         let mut folder = Folder {
-            key: vec![],
+            key: SecretBytes::default(),
             uid: String::new(),
             parent_uid: String::new(),
             name: String::new(),
@@ -1892,7 +2059,11 @@ impl Folder {
                 let folder_key_bytes = utils::base64_to_bytes(folder_key_enc).unwrap();
                 match CryptoUtils::decrypt_aes(&folder_key_bytes, secret_key) {
                     Ok(folder_key) => {
-                        folder.key = folder_key;
+                        folder.key = folder_key.into();
+                        folder.name = folder
+                            .drive_data()
+                            .and_then(|data| drive_folder_name(data, &folder.key))
+                            .unwrap_or_default();
 
                         if let Some(Value::Array(records)) = folder_dict.get("records") {
                             for record in records {
@@ -1927,26 +2098,42 @@ impl Folder {
         Some(folder)
     }
 
-    pub fn get_folder_key(&self) -> Vec<u8> {
+    pub fn get_folder_key(&self) -> SecretBytes {
         self.key.clone()
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Returns `true` if the server entry contains an encrypted NSF folder name.
+    pub fn is_drive(&self) -> bool {
+        self.drive_data().is_some()
+    }
+
+    fn drive_data(&self) -> Option<&str> {
+        self.data
+            .get("data")
+            .and_then(Value::as_str)
+            .filter(|data| !data.is_empty())
     }
 
     pub fn records(&self) -> Result<Vec<Record>, KSMRError> {
         let mut records = vec![];
         for record_map in &self.folder_records {
             let record_result =
-                Record::new_from_json(record_map.clone(), &self.key, Some(self.uid.to_string()));
-
-            // if record_result.is_err() {
-            //     log::error!("Error parsing folder record: {:?}", record_map);
-            // } else {
-            //     records.push(record_result.unwrap());
-            // }
+                Record::new_from_json(record_map.clone(), &self.key, Some(self.uid.clone()));
 
             if let Ok(record) = record_result {
                 records.push(record);
             } else {
-                log::error!("Error parsing folder record: {:?}", record_map);
+                let record_uid = record_map
+                    .get("recordUid")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|uid| !uid.is_empty())
+                    .unwrap_or("unknown");
+                log::error!("Cannot read folder record. Record UID: {}", record_uid);
             }
         }
         Ok(records)
@@ -1965,7 +2152,7 @@ impl AppData {
     }
 }
 
-#[derive(Serialize, Deserialize, Debug, Default)]
+#[derive(Default)]
 pub struct SecretsManagerResponse {
     pub app_data: AppData,
     pub folders: Vec<Folder>,
@@ -1976,6 +2163,21 @@ pub struct SecretsManagerResponse {
 }
 
 impl SecretsManagerResponse {
+    /// Returns `true` if the response lists the record in an NSF folder.
+    pub fn is_drive_record(&self, uid: &str) -> bool {
+        self.folders
+            .iter()
+            .filter(|folder| folder.is_drive())
+            .flat_map(|folder| &folder.folder_records)
+            .any(|record| {
+                record
+                    .get("recordUid")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    == Some(uid)
+            })
+    }
+
     pub fn expires_on_str(&self, date_format: Option<&str>) -> String {
         let unix_time_seconds = self.expires_on / 1000;
         let naive_datetime =
@@ -2253,7 +2455,7 @@ mod tests {
             skip_ssl_verify: false,
             http_client: None,
             f: HashMap::new(),
-            record_key_bytes: vec![],
+            record_key_bytes: vec![].into(),
         }
     }
 
@@ -2297,6 +2499,29 @@ mod tests {
         assert!(copied_none.proxy_url.is_none());
     }
 
+    #[test]
+    fn test_resolve_http_client_error_names_proxy_url_and_omits_the_url() {
+        for url in [
+            "http://usr:Zq9xK#w@127.0.0.1:9",
+            "http://usr:Zq9xK/w@127.0.0.1:9",
+            "http://usr:Zq9xK@[::1:80",
+            "http://usr:Zq9xK@127.0.0.1:99999",
+        ] {
+            let file = make_test_file(Some(url.to_string()));
+            let msg = match file.resolve_http_client() {
+                Ok(_) => panic!("expected a parse error for {url}"),
+                Err(err) => err.to_string(),
+            };
+            assert!(msg.contains("proxy_url"), "message: {msg}");
+            assert!(
+                msg.contains("Example: http://user:pass@host:port"),
+                "message: {msg}"
+            );
+            assert!(!msg.contains("Zq9xK"), "message leaks the password: {msg}");
+            assert!(!msg.contains("usr"), "message leaks the user name: {msg}");
+        }
+    }
+
     /// Regression test for KSM-933: verify_ssl_certs (positive-sense) and
     /// skip_ssl_verify (negative-sense) have opposite conventions. Propagation
     /// from SecretsManager to KeeperFile must negate — not copy directly.
@@ -2319,5 +2544,246 @@ mod tests {
             file.skip_ssl_verify,
             "permissive mode: skip_ssl_verify must be true"
         );
+    }
+
+    const MARKER: &str = "S3cr3t-Pa55w0rd!";
+
+    fn encrypted_record_map(uid: &str, plaintext: &str, key: &[u8]) -> HashMap<String, Value> {
+        let ciphertext = CryptoUtils::encrypt_aes_gcm(plaintext.as_bytes(), key, None).unwrap();
+        let mut map = HashMap::new();
+        map.insert("recordUid".to_string(), Value::String(uid.to_string()));
+        map.insert(
+            "data".to_string(),
+            Value::String(utils::bytes_to_base64(&ciphertext)),
+        );
+        map
+    }
+
+    fn valid_record_text(title: &str) -> String {
+        format!(r#"{{"title":"{}","type":"login","fields":[]}}"#, title)
+    }
+
+    #[test]
+    fn test_new_from_json_returns_err_for_invalid_json_text() {
+        let key = CryptoUtils::generate_random_bytes(32);
+        let text = format!(r#"{{"title":"db","value":[{}]}}"#, MARKER);
+        let map = encrypted_record_map("uid-bad-syntax", &text, &key);
+
+        let err = Record::new_from_json(map, &key, None).unwrap_err();
+
+        assert!(matches!(err, KSMRError::RecordDataError(_)));
+        let msg = err.to_string();
+        assert!(msg.contains("uid-bad-syntax"), "message: {}", msg);
+        assert!(!msg.contains(MARKER), "message leaks record text: {}", msg);
+    }
+
+    #[test]
+    fn test_new_from_json_returns_err_for_json_string_text() {
+        let key = CryptoUtils::generate_random_bytes(32);
+        let text = format!("\"{}\"", MARKER);
+        let map = encrypted_record_map("uid-json-string", &text, &key);
+
+        let err = Record::new_from_json(map, &key, None).unwrap_err();
+
+        assert!(matches!(err, KSMRError::RecordDataError(_)));
+        assert!(
+            !err.to_string().contains(MARKER),
+            "message leaks record text: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_folder_records_skips_undecodable_record_and_keeps_the_rest() {
+        let key = CryptoUtils::generate_random_bytes(32);
+        let folder = Folder {
+            key: key.clone().into(),
+            uid: "folder-uid".to_string(),
+            parent_uid: String::new(),
+            name: String::new(),
+            data: HashMap::new(),
+            folder_records: vec![
+                encrypted_record_map("uid-good-1", &valid_record_text("one"), &key),
+                encrypted_record_map("uid-bad", MARKER, &key),
+                encrypted_record_map("uid-good-2", &valid_record_text("two"), &key),
+            ],
+        };
+
+        let records = folder.records().unwrap();
+
+        let uids: Vec<&str> = records.iter().map(|r| r.uid.as_str()).collect();
+        assert_eq!(uids, vec!["uid-good-1", "uid-good-2"]);
+    }
+
+    #[test]
+    fn is_drive_record_uses_trimmed_uids_from_folder_entries() {
+        let folder = Folder {
+            key: SecretBytes::default(),
+            uid: "nsf-folder".to_string(),
+            parent_uid: String::new(),
+            name: String::new(),
+            data: HashMap::from([("data".to_string(), Value::String("name-data".to_string()))]),
+            folder_records: vec![HashMap::from([(
+                "recordUid".to_string(),
+                Value::String(" nsf-record ".to_string()),
+            )])],
+        };
+        let response = SecretsManagerResponse {
+            folders: vec![folder],
+            ..Default::default()
+        };
+
+        assert!(response.is_drive_record("nsf-record"));
+        assert!(!response.is_drive_record("unknown-record"));
+    }
+}
+
+#[cfg(test)]
+mod debug_redaction_tests {
+    use super::*;
+
+    const KEY: [u8; 4] = [241, 242, 243, 244];
+    const PASSWORD: &str = "pw-marker-9f3";
+    const RAW_JSON: &str = "raw-json-marker-7c1";
+    const DICT_VALUE: &str = "dict-marker-4b2";
+
+    fn assert_no_secret_text(out: &str) {
+        for needle in ["241", "242", PASSWORD, RAW_JSON, DICT_VALUE] {
+            assert!(!out.contains(needle), "Debug output leaked {needle}: {out}");
+        }
+    }
+
+    fn sample_record() -> Record {
+        let mut dict = HashMap::new();
+        dict.insert("secret".to_string(), Value::String(DICT_VALUE.to_string()));
+        Record {
+            record_key_bytes: KEY.to_vec().into(),
+            uid: "REC_UID".to_string(),
+            record_type: "login".to_string(),
+            raw_json: RAW_JSON.to_string(),
+            record_dict: dict,
+            password: Some(PASSWORD.to_string()),
+            folder_key_bytes: Some(KEY.to_vec().into()),
+            ..Default::default()
+        }
+    }
+
+    fn sample_file() -> KeeperFile {
+        let mut meta = HashMap::new();
+        meta.insert("secret".to_string(), Value::String(DICT_VALUE.to_string()));
+        KeeperFile {
+            file_key: RAW_JSON.to_string(),
+            metadata_dict: meta,
+            data: PASSWORD.as_bytes().to_vec(),
+            uid: "FILE_UID".to_string(),
+            file_type: "text/plain".to_string(),
+            title: String::new(),
+            name: String::new(),
+            last_modified: 0,
+            size: 0,
+            url: None,
+            thumbnail_url: None,
+            proxy_url: None,
+            skip_ssl_verify: false,
+            http_client: None,
+            f: HashMap::new(),
+            record_key_bytes: KEY.to_vec().into(),
+        }
+    }
+
+    #[test]
+    fn record_debug_prints_uid_only() {
+        let record = sample_record();
+        for out in [format!("{record:?}"), format!("{record:#?}")] {
+            assert!(out.contains("REC_UID"));
+            assert_no_secret_text(&out);
+        }
+    }
+
+    #[test]
+    fn vec_of_records_debug_prints_uid_only() {
+        let records = vec![sample_record(), sample_record()];
+        for out in [format!("{records:?}"), format!("{records:#?}")] {
+            assert!(out.contains("REC_UID"));
+            assert_no_secret_text(&out);
+        }
+    }
+
+    #[test]
+    fn keeper_file_debug_prints_uid_and_type_only() {
+        let file = sample_file();
+        assert_eq!(
+            format!("{file:?}"),
+            r#"KeeperFile { uid: "FILE_UID", file_type: "text/plain", .. }"#
+        );
+        assert_eq!(
+            format!("{file:#?}"),
+            "KeeperFile {\n    uid: \"FILE_UID\",\n    file_type: \"text/plain\",\n    ..\n}"
+        );
+    }
+
+    #[test]
+    fn keeper_folder_debug_prints_uid_only() {
+        let folder = KeeperFolder {
+            folder_key: KEY.to_vec().into(),
+            folder_uid: "FOLDER_UID".to_string(),
+            parent_uid: String::new(),
+            name: RAW_JSON.to_string(),
+            use_gcm: false,
+        };
+        for out in [format!("{folder:?}"), format!("{folder:#?}")] {
+            assert!(out.contains("FOLDER_UID"));
+            assert_no_secret_text(&out);
+        }
+    }
+
+    #[test]
+    fn folder_debug_prints_uid_only() {
+        let mut data = HashMap::new();
+        data.insert("secret".to_string(), Value::String(DICT_VALUE.to_string()));
+        let folder = Folder {
+            key: KEY.to_vec().into(),
+            uid: "FOLDER_UID".to_string(),
+            parent_uid: String::new(),
+            name: RAW_JSON.to_string(),
+            data,
+            folder_records: vec![],
+        };
+        for out in [format!("{folder:?}"), format!("{folder:#?}")] {
+            assert!(out.contains("FOLDER_UID"));
+            assert_no_secret_text(&out);
+        }
+    }
+
+    #[test]
+    fn folder_listing_debug_prints_no_secret_text() {
+        let folder = NsfFolder {
+            folder_key: KEY.to_vec().into(),
+            folder_uid: "NSF_UID".to_string(),
+            name: RAW_JSON.to_string(),
+        };
+        for out in [format!("{folder:?}"), format!("{folder:#?}")] {
+            assert!(out.contains("NSF_UID"));
+            assert_no_secret_text(&out);
+        }
+
+        let listing = FolderListing {
+            nsf_folders: vec![folder],
+            ..Default::default()
+        };
+        for out in [format!("{listing:?}"), format!("{listing:#?}")] {
+            assert_no_secret_text(&out);
+        }
+    }
+
+    #[test]
+    fn secrets_manager_response_debug_prints_no_secret_text() {
+        let response = SecretsManagerResponse {
+            records: vec![sample_record()],
+            ..Default::default()
+        };
+        for out in [format!("{response:?}"), format!("{response:#?}")] {
+            assert_no_secret_text(&out);
+        }
     }
 }
