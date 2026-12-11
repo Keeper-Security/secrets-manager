@@ -4,6 +4,7 @@
 
 ### Added
 - **KSM-1054**: `create_secret` and the other record calls work in an NSF (Keeper Drive) folder that is shared directly to the application. `get_folders(include_nsf: true)` lists NSF folders, and `KeeperFolder` and `KeeperRecord` have an `is_drive` flag. `create_folder` and `update_folder` raise an error for an NSF folder and send no request. `delete_folder` sends a request only for a subfolder. It returns `access_denied` for a folder without a parent, such as a shared folder or an NSF folder, and `doesnt_exist` for a UID that `get_folders` does not list, with no request for either. `update_folder` raises for a folder without a parent.
+- **KSM-1979**: The README has a new "Throttled requests" section about the automatic throttle retry. One wait is at most 220 seconds. With no `retry_after` in the reply, the 5 waits of one request total 341 to 426.25 seconds. The SDK sets no overall time limit for a call.
 
 ### Changed
 - **KSM-1224**: **BREAKING**: `get_file_data` is removed. It could not return usable file data. To download a file, pass an entry of `record.files` to `download_file`.

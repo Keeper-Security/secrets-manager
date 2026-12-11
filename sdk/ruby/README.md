@@ -120,6 +120,42 @@ secrets_manager = KeeperSecretsManager.from_file('keeper_config.json')
 
 See `examples/ruby/12_proxy_usage.rb` for complete examples.
 
+## Throttled requests
+
+The SDK retries a Keeper API request when the server throttles it. A throttled reply has HTTP status 429 or 403. Its body has `"throttled"` in `result_code` or `error`. The SDK does not retry a throttled body with a different status.
+
+- The SDK retries a request up to 5 times. The count is per Keeper API request, not per SDK call.
+- The base waits are 11, 22, 44, 88 and 176 seconds.
+- A positive `retry_after` value in the reply replaces the base wait. The SDK caps the base at 176 seconds.
+- The SDK adds a random jitter of 0 to 25 percent of the base. The longest single wait is 220 seconds.
+- When the reply has no positive `retry_after`, the 5 waits total 341 to 426.25 seconds.
+- With `retry_after` at 176 or more on each reply, the 5 waits total 880 to 1100 seconds. One request never waits more than 1100 seconds in total.
+- The SDK sets no overall time limit for a call. A call that sends more than one request can wait longer.
+
+After the last retry, the SDK raises `KeeperSecretsManager::ThrottledError` with the message "Request throttled by Keeper backend; exhausted 5 retries".
+
+Each retry logs a WARNING through the SDK logger: "Request throttled (attempt n/5); retrying in Xs". The message does not include the reply body. Use the `logger:` option to set the logger and the `log_level:` option to set its level. The default is `Logger::WARN` on standard output. If you do not set `log_level:`, the SDK also sets your own logger to `Logger::WARN`. A level of `Logger::ERROR` or higher hides the retry lines.
+
+The retry covers Keeper API requests only. This includes the `add_file` request of `upload_file`. The file data upload of `upload_file` does not retry. The file downloads of `download_file` and `download_thumbnail` do not retry.
+
+```ruby
+require 'keeper_secrets_manager'
+require 'logger'
+
+secrets_manager = KeeperSecretsManager.from_file(
+  'keeper_config.json',
+  logger: Logger.new($stderr),
+  log_level: Logger::WARN
+)
+
+begin
+  records = secrets_manager.get_secrets
+rescue KeeperSecretsManager::ThrottledError => e
+  # All retries are used. Try again later.
+  puts e.message
+end
+```
+
 # Documentation
 
 For complete documentation, see: https://docs.keeper.io/secrets-manager/secrets-manager/developer-sdk-library/ruby-sdk
