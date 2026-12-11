@@ -14,6 +14,7 @@ import {
     randomBytes
 } from 'crypto'
 import * as https from "https";
+import {closeSync, constants, fstatSync, openSync, readSync, statSync} from 'fs'
 
 let customProxyAgent: https.Agent | undefined;
 
@@ -430,6 +431,75 @@ const getProxyAgent = (): https.Agent | undefined => {
     return customProxyAgent || undefined
 }
 
+// A valid token file is much smaller than this. The limit keeps a wrong path from filling memory.
+const MAX_OIDC_TOKEN_FILE_BYTES = 16384
+
+const oidcTokenFileError = (problem: string): KeeperError =>
+    new KeeperError(`The OIDC token file named by KSM_OIDC_TOKEN_FILE ${problem}`)
+
+const readOidcTokenFile = (tokenFile: string): string => {
+    let fd: number | undefined
+    try {
+        // statSync follows symlinks, so a projected Kubernetes token (a symlink) still works.
+        // A FIFO or a device fails this check and is never opened.
+        const stats = statSync(tokenFile)
+        if (!stats.isFile()) {
+            throw oidcTokenFileError('is not a regular file')
+        }
+        if (stats.size > MAX_OIDC_TOKEN_FILE_BYTES) {
+            throw oidcTokenFileError(`is larger than ${MAX_OIDC_TOKEN_FILE_BYTES} bytes`)
+        }
+        // The path can change after statSync. O_NONBLOCK keeps the open from waiting on a FIFO.
+        // fstatSync then checks the file that is open.
+        fd = openSync(tokenFile, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0))
+        if (!fstatSync(fd).isFile()) {
+            throw oidcTokenFileError('is not a regular file')
+        }
+        // Read at most one byte more than the limit, so a file that grew after statSync fails too.
+        const buffer = Buffer.alloc(MAX_OIDC_TOKEN_FILE_BYTES + 1)
+        let length = 0
+        while (length < buffer.length) {
+            const count = readSync(fd, buffer, length, buffer.length - length, null)
+            if (count === 0) {
+                break
+            }
+            length += count
+        }
+        if (length > MAX_OIDC_TOKEN_FILE_BYTES) {
+            throw oidcTokenFileError(`is larger than ${MAX_OIDC_TOKEN_FILE_BYTES} bytes`)
+        }
+        return buffer.toString('utf8', 0, length)
+    } catch (e) {
+        // Any other error gets one fixed text, so the path and the system message stay out of it.
+        throw e instanceof KeeperError ? e : oidcTokenFileError('could not be read')
+    } finally {
+        if (fd !== undefined) {
+            try {
+                closeSync(fd)
+            } catch {
+                // The read is complete. A failed close does not change the result.
+            }
+        }
+    }
+}
+
+// The file is read on every call so a rotated token (a projected Kubernetes token, for example)
+// is picked up without a restart. A set but bad file is an error: missing, unreadable, not a
+// regular file, too large, or empty. It does not fall back to KSM_OIDC_TOKEN, because that would
+// send a different identity than the one configured. Messages name the source and never the path,
+// the content, or the underlying error text.
+const oidcTokenFromEnvironment = async (): Promise<string | undefined> => {
+    const tokenFile = process.env.KSM_OIDC_TOKEN_FILE
+    if (tokenFile) {
+        const token = readOidcTokenFile(tokenFile).trim()
+        if (!token) {
+            throw oidcTokenFileError('is empty')
+        }
+        return token
+    }
+    return process.env.KSM_OIDC_TOKEN?.trim() || undefined
+}
+
 export const nodePlatform: Platform = {
     bytesToBase64: bytesToBase64,
     base64ToBytes: base64ToBytes,
@@ -455,5 +525,6 @@ export const nodePlatform: Platform = {
     getHmacDigest: getHmacDigest,
     getRandomNumber: getRandomNumber,
     getRandomCharacterInCharset: getRandomCharacterInCharset,
-    setCustomProxyAgent: setCustomProxyAgent
+    setCustomProxyAgent: setCustomProxyAgent,
+    oidcTokenFromEnvironment: oidcTokenFromEnvironment
 }
