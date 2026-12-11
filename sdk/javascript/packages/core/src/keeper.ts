@@ -587,8 +587,15 @@ const assertOidcStorage = async (storage: KeyValueStorage): Promise<void> => {
     }
 }
 
+// A token must be a signed JWT in compact form: three base64url parts, joined by dots. The SDK
+// checks the shape and the length for every source. A value that is not a JWT fails before any
+// request.
+const OIDC_TOKEN_MAX_LENGTH = 16384
+const OIDC_TOKEN_SHAPE = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/
+
 // Order: the oidcToken option, then KSM_OIDC_TOKEN_FILE, then KSM_OIDC_TOKEN (Node only). Runs for
-// every attempt so a rotated token is never reused. Messages name the source, never the value.
+// every attempt so a rotated token is never reused. Returns the trimmed token. Messages name the
+// source, never the value.
 const resolveOidcToken = async (option: SecretManagerOptions['oidcToken']): Promise<string> => {
     const token = option === undefined
         ? await platform.oidcTokenFromEnvironment?.()
@@ -598,7 +605,13 @@ const resolveOidcToken = async (option: SecretManagerOptions['oidcToken']): Prom
             ? 'No OIDC token source is configured. Pass oidcToken, or set KSM_OIDC_TOKEN_FILE or KSM_OIDC_TOKEN'
             : 'The oidcToken option returned an empty token')
     }
-    return token
+    const trimmed = token.trim()
+    if (trimmed.length > OIDC_TOKEN_MAX_LENGTH || !OIDC_TOKEN_SHAPE.test(trimmed)) {
+        const source = option === undefined ? 'The OIDC token from KSM_OIDC_TOKEN_FILE or KSM_OIDC_TOKEN'
+            : typeof option === 'function' ? 'The token returned by the oidcToken function' : 'The oidcToken option'
+        throw new KeeperError(`${source} is not a signed JWT (three base64url parts, at most ${OIDC_TOKEN_MAX_LENGTH} characters)`)
+    }
+    return trimmed
 }
 
 const prepareGetPayload = async (storage: KeyValueStorage, queryOptions?: QueryOptions): Promise<GetPayload> => {
