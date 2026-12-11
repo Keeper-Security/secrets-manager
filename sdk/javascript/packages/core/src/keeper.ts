@@ -962,6 +962,19 @@ const readNormalizedString = async (storage: KeyValueStorage, key: string): Prom
     return typeof value === 'string' ? value : String(value)
 }
 
+// This map holds a server key id that a rotation could not save, for each storage. An OIDC
+// config can have no serverPublicKeyId, so a new storage starts at the default key id. In a
+// read-only directory (a mounted Secret, for example), the save of the new id fails. Without
+// this map, every call then starts at the default key id and fails the same way. Only OIDC
+// configs add entries. A signature config still fails when the save fails.
+//
+// An entry applies only to the bundled keys. It applies only while the stored id is the id that
+// the failed save left in storage. If another id is stored later, that stored id wins. A
+// successful save removes the entry.
+const unsavedServerKeyIds = new WeakMap<KeyValueStorage, { stored: string | undefined, rotated: string }>()
+// One warning for each storage, as for the missing appOwnerPublicKey.
+const unsavedServerKeyIdWarned = new WeakSet<KeyValueStorage>()
+
 export const generateTransmissionKey = async (storage: KeyValueStorage): Promise<TransmissionKey> => serializeOn(storage, async () => {
     const transmissionKey = platform.getRandomBytes(32)
     const keyNumberString = await readNormalizedString(storage, KEY_SERVER_PUBLIC_KEY_ID)
@@ -978,7 +991,11 @@ export const generateTransmissionKey = async (storage: KeyValueStorage): Promise
         const encryptedKey = await platform.publicEncrypt(transmissionKey, customPublicKey)
         return { publicKeyId: keyNumber, key: transmissionKey, encryptedKey }
     }
-    const keyNumber = keyNumberString ? Number(keyNumberString) : DEFAULT_KEY_NUMBER
+    // The custom-key branch above returns first, because a custom key pairs only with its own
+    // stored id.
+    const unsaved = unsavedServerKeyIds.get(storage)
+    const idString = unsaved && unsaved.stored === keyNumberString ? unsaved.rotated : keyNumberString
+    const keyNumber = idString ? Number(idString) : DEFAULT_KEY_NUMBER
     const effectiveKeyNumber = keyNumber in keeperPublicKeys ? keyNumber : DEFAULT_KEY_NUMBER
     const encryptedKey = await platform.publicEncrypt(transmissionKey, keeperPublicKeys[effectiveKeyNumber])
     return {
@@ -1185,7 +1202,26 @@ const postQuery = async (options: SecretManagerOptions, path: string, payload: A
                         if (keyRotationAttempt >= MAX_KEY_ROTATION_RETRIES) {
                             throw new KeeperError(`Server key rotation exhausted ${MAX_KEY_ROTATION_RETRIES} retries; transmission key id ${transmissionKey.publicKeyId} was not accepted`)
                         }
-                        await options.storage.saveString(KEY_SERVER_PUBLIC_KEY_ID, suggestedKeyId.toString())
+                        try {
+                            await options.storage.saveString(KEY_SERVER_PUBLIC_KEY_ID, suggestedKeyId.toString())
+                            unsavedServerKeyIds.delete(options.storage)
+                        } catch (e) {
+                            // A signature config keeps the old behavior, and the call fails with the
+                            // save error. An OIDC config keeps the new id in memory (see
+                            // unsavedServerKeyIds). The warning does not include the error message,
+                            // because that message holds the config name.
+                            if (!oidc) {
+                                throw e
+                            }
+                            unsavedServerKeyIds.set(options.storage, {
+                                stored: await readNormalizedString(options.storage, KEY_SERVER_PUBLIC_KEY_ID),
+                                rotated: suggestedKeyId.toString()
+                            })
+                            if (!unsavedServerKeyIdWarned.has(options.storage)) {
+                                unsavedServerKeyIdWarned.add(options.storage)
+                                console.warn('WARNING: Could not save the new serverPublicKeyId to the configuration. The SDK keeps the new id in memory only.')
+                            }
+                        }
                     })
                     keyRotationAttempt++
                     continue
