@@ -26,7 +26,11 @@
     },
     "./package.json": "./package.json"
   },
-  "repository": "https://github.com/Keeper-Security/secrets-manager",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Keeper-Security/secrets-manager.git",
+    "directory": "sdk/javascript/packages/core"
+  },
   "author": "sm@keepersecurity.com",
   "license": "MIT",
   "engines": {
