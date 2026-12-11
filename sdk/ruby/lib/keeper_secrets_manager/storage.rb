@@ -6,6 +6,13 @@ module KeeperSecretsManager
   module Storage
     # Base storage interface
     module KeyValueStorage
+      # Do not remove or widen this. The default inspect prints every instance
+      # variable, which puts appKey and privateKey in irb echoes, test failure
+      # messages and any log line that interpolates the storage.
+      def inspect
+        "#<#{self.class.name}>"
+      end
+
       def get_string(_key)
         raise NotImplementedError, 'Subclass must implement get_string'
       end
