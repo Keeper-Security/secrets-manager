@@ -16,9 +16,10 @@ env:
   # The module requires this PowerShell version. Pin an exact release so the host does not change
   # when the runner image changes. When you change a version here, add the hashes of its archives
   # to .github/scripts/install-powershell.sh.
-  POWERSHELL_FLOOR_VERSION: "7.6.10"
-  # An older host that must reject the module with a manifest error.
-  POWERSHELL_OLD_VERSION: "7.5.13"
+  POWERSHELL_FLOOR_VERSION: "7.6.11"
+  # Older hosts that must reject the module with a manifest error. 7.5.13 is below the 7.6 line.
+  # 7.6.10 is the last release below the floor, and it bundles System.Text.Json 10.0.15, which is older than the 10.0.16 that the module ships.
+  POWERSHELL_OLD_VERSIONS: "7.5.13 7.6.10"
 
 jobs:
   test-powershell-module:
@@ -54,8 +55,8 @@ jobs:
         run: |
           Write-Host "PowerShell Version: $($PSVersionTable.PSVersion)"
           Write-Host ".NET Version: $([System.Runtime.InteropServices.RuntimeInformation]::FrameworkDescription)"
-          if ($PSVersionTable.PSVersion.Major -ne 7 -or $PSVersionTable.PSVersion.Minor -ne 6) {
-            throw "Expected PowerShell 7.6, found $($PSVersionTable.PSVersion)"
+          if ($PSVersionTable.PSVersion.ToString() -ne $env:POWERSHELL_FLOOR_VERSION) {
+            throw "Expected PowerShell $env:POWERSHELL_FLOOR_VERSION, found $($PSVersionTable.PSVersion)"
           }
 
       - name: Install dependencies
@@ -103,24 +104,26 @@ jobs:
             exit 1
           }
 
-      - name: Check that PowerShell ${{ env.POWERSHELL_OLD_VERSION }} rejects the module
+      - name: Check that older PowerShell releases (${{ env.POWERSHELL_OLD_VERSIONS }}) reject the module
         shell: bash
         run: |
-          old_dir="$RUNNER_TEMP/pwsh-old"
-          "$GITHUB_WORKSPACE/.github/scripts/install-powershell.sh" "$POWERSHELL_OLD_VERSION" "$old_dir"
           manifest="$PWD/SecretManagement.Keeper/out/SecretManagement.Keeper/SecretManagement.Keeper.psd1"
           if [ "$RUNNER_OS" = "Windows" ]; then manifest="$(cygpath -w "$manifest")"; fi
-          status=0
-          output="$("$old_dir/pwsh" -NoProfile -NonInteractive -Command "Import-Module -Name '$manifest' -ErrorAction Stop" 2>&1)" || status=$?
-          echo "$output"
-          if [ "$status" -eq 0 ]; then
-            echo "PowerShell $POWERSHELL_OLD_VERSION imported the module, but the manifest requires 7.6." >&2
-            exit 1
-          fi
-          if ! echo "$output" | grep -q "requires a minimum PowerShell version"; then
-            echo "The import failed for a reason other than the manifest version." >&2
-            exit 1
-          fi
+          for old_version in $POWERSHELL_OLD_VERSIONS; do
+            old_dir="$RUNNER_TEMP/pwsh-old-$old_version"
+            "$GITHUB_WORKSPACE/.github/scripts/install-powershell.sh" "$old_version" "$old_dir"
+            status=0
+            output="$("$old_dir/pwsh" -NoProfile -NonInteractive -Command "Import-Module -Name '$manifest' -ErrorAction Stop" 2>&1)" || status=$?
+            echo "$output"
+            if [ "$status" -eq 0 ]; then
+              echo "PowerShell $old_version imported the module, but the manifest requires $POWERSHELL_FLOOR_VERSION." >&2
+              exit 1
+            fi
+            if ! echo "$output" | grep -q "requires a minimum PowerShell version"; then
+              echo "The import on PowerShell $old_version failed for a reason other than the manifest version." >&2
+              exit 1
+            fi
+          done
 
       - name: Run the SDK on .NET Framework 4.8
         if: runner.os == 'Windows'
