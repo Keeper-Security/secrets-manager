@@ -91,12 +91,12 @@ Test-Step "Module ships with compatible System.Text.Json version" {
 
     # PowerShell 7.6 runs on .NET 10 and loads System.Text.Json 10.0.0.0, so the module ships 10.x.
     # A module that ships another major version fails to load with "Could not load file or
-    # assembly" on a host with a different one. The manifest floor (PowerShellVersion 7.6)
+    # assembly" on a host with a different one. The manifest floor (PowerShellVersion 7.6.11)
     # keeps older hosts out. Change this number only together with that floor.
     if ($majorVersion -ne 10) {
         throw @"
 System.Text.Json version incompatibility detected!
-  Expected: 10.x (PowerShell 7.6 floor)
+  Expected: 10.x (PowerShell 7.6.11 floor)
   Found: $productVersion (major version $majorVersion)
 
 This will cause runtime errors when users call SDK methods.
@@ -105,7 +105,7 @@ in SecretManagement.Keeper.psd1 to the host that matches the new version.
 "@
     }
 
-    Write-Host "    ✓ Version matches the PowerShell 7.6 floor" -ForegroundColor Gray
+    Write-Host "    ✓ Version matches the PowerShell 7.6.11 floor" -ForegroundColor Gray
 }
 
 # Test 5: Module exports expected functions
@@ -182,11 +182,13 @@ Test-Step "Required dependency files exist" {
     Write-Host "    All required dependency DLLs present" -ForegroundColor Gray
 }
 
-# Test 10: The manifest floor matches the System.Text.Json major version the module ships
-Test-Step "Manifest requires PowerShell 7.6 or later" {
+# Test 10: 7.6.11 is the first PowerShell release that bundles System.Text.Json 10.0.16 (the fix for
+# CVE-2026-128145). PowerShell uses its own copy, so a lower floor leaves 7.6.0 to 7.6.10 on an
+# older System.Text.Json at run time.
+Test-Step "Manifest requires PowerShell 7.6.11 or later" {
     $manifest = Import-PowerShellDataFile $ManifestPath
-    if (-not $manifest.PowerShellVersion -or [version]$manifest.PowerShellVersion -lt [version]'7.6') {
-        throw "PowerShellVersion is '$($manifest.PowerShellVersion)'. The module ships System.Text.Json 10.x, which loads only on PowerShell 7.6 or later."
+    if (-not $manifest.PowerShellVersion -or [version]$manifest.PowerShellVersion -lt [version]'7.6.11') {
+        throw "PowerShellVersion is '$($manifest.PowerShellVersion)'. The floor must be 7.6.11 or later, the first release that bundles System.Text.Json 10.0.16."
     }
 
     Write-Host "    PowerShellVersion: $($manifest.PowerShellVersion)" -ForegroundColor Gray
@@ -219,7 +221,25 @@ Test-Step "Module code runs on this host" {
     Write-Host "    System.Text.Json loaded: $([System.Text.Json.JsonSerializer].Assembly.GetName().Version)" -ForegroundColor Gray
 }
 
-# Test 13: Module can be removed without errors
+# Test 13: PowerShell loads its own System.Text.Json, not the copy in the module, so the version the
+# module ships only takes effect if the host's copy is at least as new. This fails when someone
+# raises the System.Text.Json pin in SecretsManager.csproj without raising PowerShellVersion.
+Test-Step "Host System.Text.Json is at least the version the module ships" {
+    function Get-DllVersion([string]$Path) {
+        [version](([System.Diagnostics.FileVersionInfo]::GetVersionInfo($Path).ProductVersion -split '[+-]')[0])
+    }
+
+    $shipped = Get-DllVersion (Join-Path $ModulePath 'System.Text.Json.dll')
+    $loadedPath = [System.Text.Json.JsonSerializer].Assembly.Location
+    $loaded = Get-DllVersion $loadedPath
+    Write-Host "    Shipped: $shipped. Loaded: $loaded ($loadedPath)" -ForegroundColor Gray
+
+    if ($loaded -lt $shipped) {
+        throw "This host loads System.Text.Json $loaded, which is older than the $shipped that the module ships. Raise PowerShellVersion to the first PowerShell release that bundles $shipped."
+    }
+}
+
+# Test 14: Module can be removed without errors
 Test-Step "Module can be removed cleanly" {
     Remove-Module -Name SecretManagement.Keeper -Force -ErrorAction Stop
     Remove-Module -Name SecretManagement.Keeper.Extension -Force -ErrorAction SilentlyContinue

@@ -9,6 +9,13 @@ on:
         default: 'true'
         type: boolean
 
+env:
+  # Both PowerShell jobs run on this exact release. The manifest floor is 7.6.11 because PowerShell
+  # loads System.Text.Json from its own install, and 7.6.11 is the first release with 10.0.16.
+  # The image's pwsh is older than this and changes without notice. When you change the version,
+  # add the hashes of its archives to .github/scripts/install-powershell.sh.
+  POWERSHELL_VERSION: "7.6.11"
+
 jobs:
   get-version:
     runs-on: ubuntu-latest
@@ -206,6 +213,19 @@ jobs:
       - name: Get the source code
         uses: actions/checkout@v6.0.2
 
+      - name: Install PowerShell ${{ env.POWERSHELL_VERSION }}
+        run: |
+          pwsh_dir="$RUNNER_TEMP/pwsh"
+          "$GITHUB_WORKSPACE/.github/scripts/install-powershell.sh" "$POWERSHELL_VERSION" "$pwsh_dir"
+          echo "$pwsh_dir" >> "$GITHUB_PATH"
+
+      - name: Check the PowerShell version
+        shell: pwsh
+        run: |
+          if ($PSVersionTable.PSVersion.ToString() -ne $env:POWERSHELL_VERSION) {
+            throw "Expected PowerShell $env:POWERSHELL_VERSION, found $($PSVersionTable.PSVersion)"
+          }
+
       - name: Setup .NET 6
         uses: actions/setup-dotnet@v5.2.0
         with:
@@ -228,6 +248,9 @@ jobs:
         run: |
           $manifestPath = './SecretManagement.Keeper/out/SecretManagement.Keeper/SecretManagement.Keeper.psd1'
           $manifest = Test-ModuleManifest -Path $manifestPath -ErrorAction Stop -WarningAction Stop
+          if ($manifest.PowerShellVersion.ToString() -ne $env:POWERSHELL_VERSION) {
+            throw "The manifest requires PowerShell $($manifest.PowerShellVersion), but this workflow pins $env:POWERSHELL_VERSION."
+          }
           Write-Host "Manifest version: $($manifest.Version)"
           Write-Host "PowerShellVersion: $($manifest.PowerShellVersion)"
 
@@ -245,11 +268,30 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
+      - name: Get the install script
+        uses: actions/checkout@v6.0.2
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+
       - name: Download PowerShell module
         uses: actions/download-artifact@v8.0.1
         with:
           name: powershell-module-${{ github.run_number }}
           path: ./out
+
+      - name: Install PowerShell ${{ env.POWERSHELL_VERSION }}
+        run: |
+          pwsh_dir="$RUNNER_TEMP/pwsh"
+          "$GITHUB_WORKSPACE/.github/scripts/install-powershell.sh" "$POWERSHELL_VERSION" "$pwsh_dir"
+          echo "$pwsh_dir" >> "$GITHUB_PATH"
+
+      - name: Check the PowerShell version
+        shell: pwsh
+        run: |
+          if ($PSVersionTable.PSVersion.ToString() -ne $env:POWERSHELL_VERSION) {
+            throw "Expected PowerShell $env:POWERSHELL_VERSION, found $($PSVersionTable.PSVersion)"
+          }
 
       - name: Retrieve secrets from KSM
         id: ksmsecrets

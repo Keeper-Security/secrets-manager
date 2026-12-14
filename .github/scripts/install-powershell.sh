@@ -20,6 +20,10 @@ esac
 # PowerShell version, add the hashes of its archives here. Take each hash from the hashes.sha256
 # file of the release, and compare it with the digest that GitHub shows for the same file.
 case "${asset}" in
+  powershell-7.6.11-linux-x64.tar.gz) expected="8c0150127a24e1d2058b725d205fde9c64217934f9ff7bb1b5e14ccc68a2d798" ;;
+  powershell-7.6.11-osx-arm64.tar.gz) expected="6af1cfb0751ba648e58a200c25dd90aed7407b4ea07c6b22cb7791fe6ddb5b69" ;;
+  powershell-7.6.11-osx-x64.tar.gz) expected="8d6eece785c833d39c28460c782dbf144b32036d408da5d9c763dca3b85d2a6c" ;;
+  PowerShell-7.6.11-win-x64.zip) expected="6be9b24d7675e053209e4c7a388f01524d95c8eb083523b45ee40523d91a463a" ;;
   powershell-7.6.10-linux-x64.tar.gz) expected="e261cabc91c78a9afe8d1e5f24731ab0d38204735ab2ec94b0af55102652e10d" ;;
   powershell-7.6.10-osx-arm64.tar.gz) expected="fb6f1978c7d3266d4ced9391de6519d971ef92bd036e5b8be62f1ccdfbda9477" ;;
   powershell-7.6.10-osx-x64.tar.gz) expected="aa55bef6375e7b1a61e860866a38af5f2366ceb4189293e6b73b7777cb1d7793" ;;
