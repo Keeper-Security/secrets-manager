@@ -22,4 +22,6 @@ On Node, you can leave out `oidcToken`. The SDK then reads the file named by `KS
 
 Prefer the function or the file over a string. A string stays in the options object for the life of the process.
 
+The config can be in a read-only directory, for example a mounted Secret. The SDK cannot save the server key id there. It keeps the id in memory, logs one warning, and the client works. Each new process makes one extra request to learn the id again.
+
 See [CHANGELOG.md](CHANGELOG.md) for version history.
