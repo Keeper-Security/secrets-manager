@@ -95,6 +95,7 @@ afterEach(() => {
 
 describe('OIDC request format', () => {
     test('sends the token as EncryptedBearer under the transmission key, and no publicKey', async () => {
+        const exportSpy = jest.spyOn(platform, 'exportPublicKey')
         const seen: Seen[] = []
         await getSecrets(recordingOptions(oidcStorage(), seen, undefined, {oidcToken: TOKEN}))
 
@@ -103,9 +104,12 @@ describe('OIDC request format', () => {
         expect(await decryptBearer(payload, tk)).toBe(TOKEN)
         expect(payload.authorization).not.toContain(TOKEN)
 
+        // The body holds only the client fields. No key is exported for it.
         const body = JSON.parse(platform.bytesToString(await platform.decryptWithKey(payload.payload, tk.key)))
         expect(body.clientId).toBe('ZmFrZS1jbGllbnQtaWQ')
         expect(body).not.toHaveProperty('publicKey')
+        expect(Object.keys(body).sort()).toEqual(['clientId', 'clientVersion'])
+        expect(exportSpy).toHaveBeenCalledTimes(0)
     })
 
     test('does not sign, and leaves the signature empty', async () => {
@@ -191,7 +195,7 @@ describe('OIDC token from the environment (Node)', () => {
         const error = await getSecrets(recordingOptions(oidcStorage(), seen)).catch(e => e)
 
         expect(error).toBeInstanceOf(KeeperError)
-        expect(error.message).toContain('KSM_OIDC_TOKEN_FILE')
+        expect(error.message).toBe('The OIDC token file named by KSM_OIDC_TOKEN_FILE is empty')
         expect(seen).toHaveLength(0)
     })
 
@@ -202,7 +206,7 @@ describe('OIDC token from the environment (Node)', () => {
         const error = await getSecrets(recordingOptions(oidcStorage(), seen)).catch(e => e)
 
         expect(error).toBeInstanceOf(KeeperError)
-        expect(error.message).toContain('KSM_OIDC_TOKEN_FILE')
+        expect(error.message).toBe('The OIDC token file named by KSM_OIDC_TOKEN_FILE is empty')
         expect(seen).toHaveLength(0)
     })
 })
@@ -211,13 +215,18 @@ describe('OIDC guards fail before any request', () => {
     test.each([
         ['no clientId', {clientId: undefined}, /client ?id/i, TOKEN],
         ['no appKey', {appKey: undefined}, /app ?key/i, TOKEN],
-        ['no token source', {}, /oidcToken|KSM_OIDC_TOKEN/, undefined],
+        ['no token source', {}, /^No OIDC token source is configured\. Pass oidcToken, or set KSM_OIDC_TOKEN_FILE or KSM_OIDC_TOKEN$/, undefined],
     ] as const)('%s', async (_name, overrides, message, oidcToken) => {
         const seen: Seen[] = []
         const error = await getSecrets(recordingOptions(oidcStorage(overrides), seen, undefined, {oidcToken})).catch(e => e)
 
         expect(error).toBeInstanceOf(KeeperError)
         expect(error.message).toMatch(message)
+        if (oidcToken === undefined) {
+            // On Node, the message names both environment sources.
+            expect(error.message).toContain('KSM_OIDC_TOKEN_FILE')
+            expect(error.message.replace('KSM_OIDC_TOKEN_FILE', '')).toContain('KSM_OIDC_TOKEN')
+        }
         expect(seen).toHaveLength(0)
     })
 
@@ -269,8 +278,8 @@ describe('OIDC token never reaches logs or error text', () => {
         ['server rejects the token', async () => {
             const seen: Seen[] = []
             const error = await getSecrets(recordingOptions(oidcStorage(), seen, () => jsonResponse(401, {result_code: 'access_denied', message: 'Token is invalid'}), {oidcToken: TOKEN})).catch(e => e)
-            expect(error).toBeInstanceOf(Error)
-            expect(error.message).toContain('Token is invalid')
+            expect(error).toBeInstanceOf(KeeperError)
+            expect(error.message).toBe('The server rejected the OIDC request (HTTP 401, access_denied): Token is invalid. The SDK sent the token from the oidcToken option.')
             expect(await decryptBearer(seen[0].payload, seen[0].tk)).toBe(TOKEN)
             return error
         }],
@@ -289,7 +298,7 @@ describe('OIDC token never reaches logs or error text', () => {
                 fs.writeFileSync(process.env.KSM_OIDC_TOKEN_FILE, '')
                 const error = await getSecrets(recordingOptions(oidcStorage(), [])).catch(e => e)
                 expect(error).toBeInstanceOf(KeeperError)
-                expect(error.message).toContain('KSM_OIDC_TOKEN_FILE')
+                expect(error.message).toBe('The OIDC token file named by KSM_OIDC_TOKEN_FILE is empty')
                 return error
             } finally {
                 fs.rmSync(dir, {recursive: true, force: true})
@@ -300,7 +309,7 @@ describe('OIDC token never reaches logs or error text', () => {
             process.env.KSM_OIDC_TOKEN_FILE = path.join(os.tmpdir(), 'ksm-oidc-does-not-exist', 'token')
             const error = await getSecrets(recordingOptions(oidcStorage(), [])).catch(e => e)
             expect(error).toBeInstanceOf(KeeperError)
-            expect(error.message).toContain('KSM_OIDC_TOKEN_FILE')
+            expect(error.message).toBe('The OIDC token file named by KSM_OIDC_TOKEN_FILE could not be read (ENOENT)')
             return error
         }],
     ]

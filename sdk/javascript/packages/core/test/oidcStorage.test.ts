@@ -36,9 +36,24 @@ const sentToken = async (payload: EncryptedPayload, tk: TransmissionKey): Promis
     return platform.bytesToString(await platform.decryptWithKey(cipher, tk.key))
 }
 
+const clearOidcEnv = () => {
+    delete process.env.KSM_OIDC_TOKEN
+    delete process.env.KSM_OIDC_TOKEN_FILE
+}
+
 // The token comes from the environment here, so these tests exercise the storage and not the option.
-beforeEach(() => { process.env.KSM_OIDC_TOKEN = TOKEN })
-afterEach(() => { delete process.env.KSM_OIDC_TOKEN })
+// KSM_OIDC_TOKEN_FILE wins over KSM_OIDC_TOKEN, so each test clears it first.
+let savedEnv: { token?: string; file?: string }
+beforeEach(() => {
+    savedEnv = {token: process.env.KSM_OIDC_TOKEN, file: process.env.KSM_OIDC_TOKEN_FILE}
+    clearOidcEnv()
+    process.env.KSM_OIDC_TOKEN = TOKEN
+})
+afterEach(() => {
+    clearOidcEnv()
+    if (savedEnv.token !== undefined) process.env.KSM_OIDC_TOKEN = savedEnv.token
+    if (savedEnv.file !== undefined) process.env.KSM_OIDC_TOKEN_FILE = savedEnv.file
+})
 
 describe('an OIDC config loaded through loadJsonConfig', () => {
     test.each([

@@ -61,8 +61,10 @@ export type EncryptedPayload = {
     authorization?: string
 }
 
-// One place builds the Authorization header, so a transport cannot send Signature for a payload
-// that carries a bearer token. Custom queryFunction authors should call this too.
+/**
+ * Returns the Authorization header for a payload: the EncryptedBearer header for an OIDC config, or
+ * the Signature header for a config that signs. Use it in a custom queryFunction.
+ */
 export const authorizationHeader = (payload: EncryptedPayload): string =>
     payload.authorization ?? `Signature ${platform.bytesToBase64(payload.signature)}`
 
