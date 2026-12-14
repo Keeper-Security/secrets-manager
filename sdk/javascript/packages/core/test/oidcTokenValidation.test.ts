@@ -11,7 +11,10 @@ import {
     KeeperError,
     SecretManagerOptions,
 } from '../'
-import {EncryptedPayload, TransmissionKey} from '../src/platform'
+import {connectPlatform, inMemoryStorage as srcInMemoryStorage, EncryptedPayload, TransmissionKey} from '../src/platform'
+import {nodePlatform} from '../src/node/nodePlatform'
+import {getSecrets as srcGetSecrets, initialize as srcInitialize} from '../src/keeper'
+import {KeeperError as SrcKeeperError} from '../src/errors'
 
 const enc = new TextEncoder()
 
@@ -22,7 +25,9 @@ const FILE_TOKEN = `${TOKEN}-FROM-FILE`
 const SHAPE_RULE = '(three base64url parts, at most 16384 characters)'
 const OPTION_SHAPE_ERROR = `The oidcToken option is not a signed JWT ${SHAPE_RULE}`
 const FUNCTION_SHAPE_ERROR = `The token returned by the oidcToken function is not a signed JWT ${SHAPE_RULE}`
-const ENV_SHAPE_ERROR = `The OIDC token from KSM_OIDC_TOKEN_FILE or KSM_OIDC_TOKEN is not a signed JWT ${SHAPE_RULE}`
+const FILE_SHAPE_ERROR = `The OIDC token in the file named by KSM_OIDC_TOKEN_FILE is not a signed JWT ${SHAPE_RULE}`
+const ENV_VAR_SHAPE_ERROR = `The OIDC token in KSM_OIDC_TOKEN is not a signed JWT ${SHAPE_RULE}`
+const BACKSTOP_SHAPE_ERROR = `The OIDC token from KSM_OIDC_TOKEN_FILE or KSM_OIDC_TOKEN is not a signed JWT ${SHAPE_RULE}`
 const fileError = (problem: string) => `The OIDC token file named by KSM_OIDC_TOKEN_FILE ${problem}`
 
 // FIFOs, devices, sockets, and symlinks need POSIX.
@@ -79,6 +84,26 @@ const expectRejected = async (extra: Partial<SecretManagerOptions>, message: str
     expect(error).toBeInstanceOf(KeeperError)
     expect(error.message).toBe(message)
     expect(seen).toHaveLength(0)
+}
+
+// The keeper module checks the shape of a token from the platform too, for a custom platform
+// that does not check it. This uses the src modules with a copy of the Node platform whose
+// environment source returns a value that is not a JWT.
+const expectBackstopRejected = async (): Promise<void> => {
+    connectPlatform({...nodePlatform, oidcTokenFromEnvironment: async () => 'not-a-jwt'})
+    srcInitialize()
+    let requests = 0
+    const error = await srcGetSecrets({
+        storage: srcInMemoryStorage(oidcConfig()),
+        throttleSleep: async () => {},
+        queryFunction: async () => {
+            requests++
+            throw new Error('unexpected request')
+        },
+    }).catch(e => e)
+    expect(error).toBeInstanceOf(SrcKeeperError)
+    expect(error.message).toBe(BACKSTOP_SHAPE_ERROR)
+    expect(requests).toBe(0)
 }
 
 // The calls of an fs spy that named the given path.
@@ -195,9 +220,13 @@ describe('the token shape and length are checked for every source', () => {
         await expectRejected({oidcToken: () => 'a.b'}, FUNCTION_SHAPE_ERROR)
     })
 
-    test('KSM_OIDC_TOKEN is rejected with the environment source text', async () => {
+    test('KSM_OIDC_TOKEN is rejected with the KSM_OIDC_TOKEN text', async () => {
         process.env.KSM_OIDC_TOKEN = 'a b.c.d'
-        await expectRejected({}, ENV_SHAPE_ERROR)
+        await expectRejected({}, ENV_VAR_SHAPE_ERROR)
+    })
+
+    test('a custom platform that returns a value that is not a JWT is rejected with the environment text', async () => {
+        await expectBackstopRejected()
     })
 
     test('a token of 16384 characters is sent, also with a trailing newline', async () => {
@@ -221,13 +250,13 @@ describe('KSM_OIDC_TOKEN_FILE checks (Node)', () => {
     test('a file that holds a config JSON is rejected as not a JWT', async () => {
         const file = useTokenFile('config.json')
         fs.writeFileSync(file, JSON.stringify({...oidcConfig(), appKey: 'FAKE-APP-KEY-WP01'}))
-        await expectRejected({}, ENV_SHAPE_ERROR)
+        await expectRejected({}, FILE_SHAPE_ERROR)
     })
 
     test('a UTF-16 file with a byte order mark is rejected as not a JWT', async () => {
         const file = useTokenFile('token')
         fs.writeFileSync(file, Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(FILE_TOKEN, 'utf16le')]))
-        await expectRejected({}, ENV_SHAPE_ERROR)
+        await expectRejected({}, FILE_SHAPE_ERROR)
     })
 
     test('a UTF-8 byte order mark and a CRLF are trimmed from the file', async () => {
@@ -235,9 +264,18 @@ describe('KSM_OIDC_TOKEN_FILE checks (Node)', () => {
         expect(await sentToken()).toBe(FILE_TOKEN)
     })
 
-    test('a missing file is rejected with the read error text', async () => {
+    test('a missing file is rejected with the read error text and the error code', async () => {
         useTokenFile('missing')
-        await expectRejected({}, fileError('could not be read'))
+        await expectRejected({}, fileError('could not be read (ENOENT)'))
+    })
+
+    // The root user can read a file with mode 000, so the test does not apply there.
+    const unreadableTest = process.platform === 'win32' || process.getuid?.() === 0 ? test.skip : test
+    unreadableTest('a file that the process cannot read is rejected with the read error text and the error code', async () => {
+        const file = useTokenFile('token')
+        fs.writeFileSync(file, FILE_TOKEN)
+        fs.chmodSync(file, 0o000)
+        await expectRejected({}, fileError('could not be read (EACCES)'))
     })
 
     test('an empty file is rejected with the empty text', async () => {

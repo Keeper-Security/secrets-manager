@@ -2,6 +2,7 @@ import {KeeperHttpResponse, KeyValueStorage, Platform} from '../platform'
 import {deadlineSignal, timeoutError} from '../deadline'
 import {privateDerToPublicRaw} from '../utils'
 import {KeeperError, KeeperCryptoError} from '../errors'
+import {isOidcTokenShape, OIDC_TOKEN_RULE} from '../oidcToken'
 import {request, RequestOptions} from 'https'
 import {
     createCipheriv,
@@ -470,8 +471,15 @@ const readOidcTokenFile = (tokenFile: string): string => {
         }
         return buffer.toString('utf8', 0, length)
     } catch (e) {
-        // Any other error gets one fixed text, so the path and the system message stay out of it.
-        throw e instanceof KeeperError ? e : oidcTokenFileError('could not be read')
+        if (e instanceof KeeperError) {
+            throw e
+        }
+        // Any other error gets one fixed text with only the error code, such as ENOENT. The path
+        // and the system message stay out of it.
+        const code = (e as { code?: unknown } | null | undefined)?.code
+        throw oidcTokenFileError(typeof code === 'string' && /^[A-Z][A-Z0-9_]*$/.test(code)
+            ? `could not be read (${code})`
+            : 'could not be read')
     } finally {
         if (fd !== undefined) {
             try {
@@ -484,10 +492,12 @@ const readOidcTokenFile = (tokenFile: string): string => {
 }
 
 // The file is read on every call so a rotated token (a projected Kubernetes token, for example)
-// is picked up without a restart. A set but bad file is an error: missing, unreadable, not a
-// regular file, too large, or empty. It does not fall back to KSM_OIDC_TOKEN, because that would
-// send a different identity than the one configured. Messages name the source and never the path,
-// the content, or the underlying error text.
+// is picked up without a restart. An empty variable counts as not set. A set but bad file is an
+// error: missing, unreadable, not a regular file, too large, empty, or not a JWT. It does not fall
+// back to KSM_OIDC_TOKEN, because that would send a different identity than the one configured.
+// A KSM_OIDC_TOKEN of only white space, or not a JWT, is an error too. This function checks the
+// shape, so the message names the variable. Messages name the source and never the path, the
+// content, or the underlying error text.
 const oidcTokenFromEnvironment = async (): Promise<string | undefined> => {
     const tokenFile = process.env.KSM_OIDC_TOKEN_FILE
     if (tokenFile) {
@@ -495,9 +505,23 @@ const oidcTokenFromEnvironment = async (): Promise<string | undefined> => {
         if (!token) {
             throw oidcTokenFileError('is empty')
         }
+        if (!isOidcTokenShape(token)) {
+            throw new KeeperError(`The OIDC token in the file named by KSM_OIDC_TOKEN_FILE is not a signed JWT (${OIDC_TOKEN_RULE})`)
+        }
         return token
     }
-    return process.env.KSM_OIDC_TOKEN?.trim() || undefined
+    const value = process.env.KSM_OIDC_TOKEN
+    if (!value) {
+        return undefined
+    }
+    const token = value.trim()
+    if (!token) {
+        throw new KeeperError('The OIDC token in KSM_OIDC_TOKEN is empty')
+    }
+    if (!isOidcTokenShape(token)) {
+        throw new KeeperError(`The OIDC token in KSM_OIDC_TOKEN is not a signed JWT (${OIDC_TOKEN_RULE})`)
+    }
+    return token
 }
 
 export const nodePlatform: Platform = {

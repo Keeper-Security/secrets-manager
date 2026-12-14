@@ -25,7 +25,7 @@ const APP_KEY = Buffer.alloc(32, 7).toString('base64')
 const FAKE_ONE_TIME_TOKEN = Buffer.alloc(32, 3).toString('base64url')
 const CONFIG_NAME = 'ksm-config.json'
 
-const ROTATION_WARNING = 'WARNING: Could not save the new serverPublicKeyId to the configuration. The SDK keeps the new id in memory only.'
+const ROTATION_WARNING = 'WARNING: Could not save the serverPublicKeyId to the configuration. The SDK keeps the id in memory only.'
 
 // A federated config from Commander: no privateKey and no serverPublicKeyId.
 const oidcConfig = (extra: Record<string, string> = {}) => ({
