@@ -1,9 +1,11 @@
-import {EncryptedPayload, KeeperHttpResponse, KeyValueStorage, platform, TransmissionKey} from './platform'
+import {authorizationHeader, EncryptedPayload, KeeperHttpResponse, KeyValueStorage, platform, TransmissionKey} from './platform'
+export {authorizationHeader} from './platform'
 import {webSafe64FromBytes, webSafe64ToBytes, tryParseInt} from './utils'
 import {parseNotation} from './notation'
 import {KeeperError, KeeperThrottleError, KeeperCryptoError, KeeperCryptoFailureReason, KeeperDecryptionErrorInfo} from './errors'
 import {validateTimeoutMs} from './deadline'
 import {KEY_APP_KEY} from './cache'
+import {isOidcTokenShape, OIDC_TOKEN_RULE} from './oidcToken'
 
 export {KeyValueStorage} from './platform'
 
@@ -15,6 +17,8 @@ const KEY_CLIENT_ID = 'clientId'
 const KEY_CLIENT_KEY = 'clientKey' // The key that is used to identify the client before public key
 const KEY_OWNER_PUBLIC_KEY = 'appOwnerPublicKey' // The application owner public key, to create records
 const KEY_PRIVATE_KEY = 'privateKey' // The client's private key
+const KEY_AUTH_TYPE = 'authType' // 'oauth' marks a federated (OIDC) client, which has no private key
+const AUTH_TYPE_OIDC = 'oauth'
 
 // Throttle retry. The backend throttles HTTP 429 {"error":"throttled"}
 // per clientId+endpoint (100 requests / 10s window; memcached TTL 10s that resets on every
@@ -79,6 +83,13 @@ export type SecretManagerOptions = {
     // Throw from this callback to abort the call instead of returning a partial result (fail closed).
     onDecryptionError?: (info: KeeperDecryptionErrorInfo) => void
     requestTimeoutMs?: number
+    /**
+     * The OIDC token for a config with authType 'oauth'. Pass a string, or a function that returns a
+     * string or a Promise of a string. The SDK calls the function for each request attempt. If you
+     * do not pass this option, the SDK on Node reads KSM_OIDC_TOKEN_FILE, then KSM_OIDC_TOKEN.
+     * In the browser, you must pass this option.
+     */
+    oidcToken?: string | (() => string | Promise<string>)
 }
 
 // Error classes live in a dependency-free module (errors.ts) to avoid a circular import with
@@ -563,7 +574,84 @@ const getUidBytes = (): Uint8Array => {
     return bytes
 }
 
+// Only the exact value 'oauth' marks an OIDC config. A case or space variant of it is an error, so
+// the SDK does not sign requests for a mistyped OIDC config. Other values sign as before.
+const isOidcStorage = async (storage: KeyValueStorage): Promise<boolean> => {
+    const authType = await storage.getString(KEY_AUTH_TYPE)
+    if (authType === AUTH_TYPE_OIDC) {
+        return true
+    }
+    if (typeof authType === 'string' && authType.trim().toLowerCase() === AUTH_TYPE_OIDC) {
+        throw new KeeperError("The authType in the configuration must be 'oauth' in lowercase, with no spaces")
+    }
+    return false
+}
+
+const oidcOwnerKeyWarned = new WeakSet<KeyValueStorage>()
+
+// Checked before any key export or request: an OIDC config has no private key to fall back on, so
+// a missing clientId or appKey would otherwise surface as an unrelated crypto error.
+const assertOidcStorage = async (storage: KeyValueStorage): Promise<void> => {
+    if (!await storage.getString(KEY_CLIENT_ID)) {
+        throw new KeeperError('The OIDC configuration is missing clientId')
+    }
+    if (!await storage.getBytes(KEY_APP_KEY)) {
+        throw new KeeperError('The OIDC configuration is missing appKey')
+    }
+    if (!await storage.getString(KEY_OWNER_PUBLIC_KEY) && !oidcOwnerKeyWarned.has(storage)) {
+        oidcOwnerKeyWarned.add(storage)
+        console.warn('WARNING: The OIDC configuration has no appOwnerPublicKey. Reads work, but creating records in classic shared folders and uploading files will fail.')
+    }
+}
+
+// Order: the oidcToken option, then KSM_OIDC_TOKEN_FILE, then KSM_OIDC_TOKEN (Node only). Runs for
+// every attempt so a rotated token is never reused. An oidcToken of undefined counts as not passed.
+// Returns the trimmed token. Messages name the source, never the value. An error that the oidcToken
+// function or the platform throws passes through unchanged.
+const resolveOidcToken = async (option: SecretManagerOptions['oidcToken']): Promise<string> => {
+    let token: string
+    let source: string
+    if (option === undefined) {
+        if (!platform.oidcTokenFromEnvironment) {
+            throw new KeeperError('No OIDC token source is configured. Pass the oidcToken option')
+        }
+        const value: unknown = await platform.oidcTokenFromEnvironment()
+        if (typeof value !== 'string' || value.trim() === '') {
+            throw new KeeperError('No OIDC token source is configured. Pass oidcToken, or set KSM_OIDC_TOKEN_FILE or KSM_OIDC_TOKEN')
+        }
+        token = value
+        source = 'The OIDC token from KSM_OIDC_TOKEN_FILE or KSM_OIDC_TOKEN'
+    } else if (typeof option === 'function') {
+        const value: unknown = await option()
+        if (typeof value !== 'string') {
+            throw new KeeperError('The oidcToken function did not return a string')
+        }
+        token = value
+        source = 'The token returned by the oidcToken function'
+    } else if (typeof option === 'string') {
+        token = option
+        source = 'The oidcToken option'
+    } else {
+        throw new KeeperError('The oidcToken option is not a string or a function')
+    }
+    const trimmed = token.trim()
+    if (trimmed === '') {
+        throw new KeeperError(typeof option === 'function'
+            ? 'The oidcToken function returned an empty token'
+            : 'The oidcToken option is empty')
+    }
+    // The Node platform checks the shape of an environment token itself. This check also covers
+    // a custom platform.
+    if (!isOidcTokenShape(trimmed)) {
+        throw new KeeperError(`${source} is not a signed JWT (${OIDC_TOKEN_RULE})`)
+    }
+    return trimmed
+}
+
 const prepareGetPayload = async (storage: KeyValueStorage, queryOptions?: QueryOptions): Promise<GetPayload> => {
+    if (await isOidcStorage(storage)) {
+        await assertOidcStorage(storage)
+    }
     const clientId = await storage.getString(KEY_CLIENT_ID)
     if (!clientId) {
         throw new Error('Client Id is missing from the configuration')
@@ -589,7 +677,18 @@ const prepareGetPayload = async (storage: KeyValueStorage, queryOptions?: QueryO
     return payload
 }
 
+// Runs first in each payload builder and before any config write. An OIDC config with a missing
+// value fails here with a KeeperError. Other configs go on to their own checks.
+const assertOidcIfNeeded = async (storage: KeyValueStorage): Promise<boolean> => {
+    const oidc = await isOidcStorage(storage)
+    if (oidc) {
+        await assertOidcStorage(storage)
+    }
+    return oidc
+}
+
 const prepareUpdatePayload = async (storage: KeyValueStorage, record: KeeperRecord, updateOptions?: UpdateOptions): Promise<UpdatePayload> => {
+    await assertOidcIfNeeded(storage)
     const clientId = await storage.getString(KEY_CLIENT_ID)
     if (!clientId) {
         throw new Error('Client Id is missing from the configuration')
@@ -624,6 +723,7 @@ const prepareUpdatePayload = async (storage: KeyValueStorage, record: KeeperReco
 }
 
 const prepareCompleteTransactionPayload = async (storage: KeyValueStorage, recordUid: string): Promise<CompleteTransactionPayload> => {
+    await assertOidcIfNeeded(storage)
     const clientId = await storage.getString(KEY_CLIENT_ID)
     if (!clientId) {
         throw new Error('Client Id is missing from the configuration')
@@ -637,6 +737,7 @@ const prepareCompleteTransactionPayload = async (storage: KeyValueStorage, recor
 }
 
 const prepareDeletePayload = async (storage: KeyValueStorage, recordUids: string[]): Promise<DeletePayload> => {
+    await assertOidcIfNeeded(storage)
     const clientId = await storage.getString(KEY_CLIENT_ID)
     if (!clientId) {
         throw new Error('Client Id is missing from the configuration')
@@ -649,6 +750,7 @@ const prepareDeletePayload = async (storage: KeyValueStorage, recordUids: string
 }
 
 const prepareDeleteFolderPayload = async (storage: KeyValueStorage, folderUids: string[], forceDeletion: boolean = false): Promise<DeleteFolderPayload> => {
+    await assertOidcIfNeeded(storage)
     const clientId = await storage.getString(KEY_CLIENT_ID)
     if (!clientId) {
         throw new Error('Client Id is missing from the configuration')
@@ -666,6 +768,8 @@ const DRIVE_FOLDER_UPDATE_REFUSED = 'Unable to update folder - the SDK cannot up
 
 const DRIVE_FOLDER_HINT = 'An NSF (Keeper Drive) folder must be shared directly to the application and hold at least one record.'
 
+const OIDC_OWNER_KEY_MISSING = 'The OIDC configuration has no appOwnerPublicKey. The SDK needs it to create a record in a classic shared folder or to upload a file.'
+
 // create_secret rejects an NSF record body shorter than 412 encrypted bytes: 384 padded bytes plus
 // the 12-byte nonce and 16-byte tag. Spaces keep the padded JSON parseable.
 const padDriveRecord = (recordBytes: Uint8Array): Uint8Array => {
@@ -677,6 +781,7 @@ const padDriveRecord = (recordBytes: Uint8Array): Uint8Array => {
 // driveKeyUid is set for a record created in an NSF folder: the record key is wrapped with that
 // folder's key (AES-GCM) and the owner public key is not used.
 const prepareCreatePayload = async (storage: KeyValueStorage, createOptions: CreateOptions, recordData: any, driveKeyUid?: string): Promise<CreatePayload> => {
+    await assertOidcIfNeeded(storage)
     const clientId = await storage.getString(KEY_CLIENT_ID)
     if (!clientId) {
         throw new Error('Client Id is missing from the configuration')
@@ -695,6 +800,9 @@ const prepareCreatePayload = async (storage: KeyValueStorage, createOptions: Cre
     }
     const ownerPublicKey = await storage.getBytes(KEY_OWNER_PUBLIC_KEY)
     if (!ownerPublicKey) {
+        if (await isOidcStorage(storage)) {
+            throw new KeeperError(OIDC_OWNER_KEY_MISSING)
+        }
         throw new Error('Application owner public key is missing from the configuration')
     }
     const recordBytes = platform.stringToBytes(JSON.stringify(recordData))
@@ -716,6 +824,7 @@ const prepareCreatePayload = async (storage: KeyValueStorage, createOptions: Cre
 }
 
 const prepareCreateFolderPayload = async (storage: KeyValueStorage, createOptions: CreateOptions, folderName: string): Promise<CreateFolderPayload> => {
+    await assertOidcIfNeeded(storage)
     const clientId = await storage.getString(KEY_CLIENT_ID)
     if (!clientId) {
         throw new Error('Client Id is missing from the configuration')
@@ -748,6 +857,7 @@ const isPlainJsonObject = (value: unknown): value is Record<string, unknown> =>
 
 // Supply the complete folderData to keep its other fields. Without it, the payload holds only the name.
 const prepareUpdateFolderPayload = async (storage: KeyValueStorage, folderUid: string, folderName: string, useGcm?: boolean, folderData?: Record<string, unknown>): Promise<UpdateFolderPayload> => {
+    await assertOidcIfNeeded(storage)
     const clientId = await storage.getString(KEY_CLIENT_ID)
     if (!clientId) {
         throw new Error('Client Id is missing from the configuration')
@@ -772,12 +882,16 @@ const prepareFileUploadPayload = async (storage: KeyValueStorage, ownerRecord: K
     payload: FileUploadPayload,
     encryptedFileData: Uint8Array
 }> => {
+    await assertOidcIfNeeded(storage)
     const clientId = await storage.getString(KEY_CLIENT_ID)
     if (!clientId) {
         throw new Error('Client Id is missing from the configuration')
     }
     const ownerPublicKey = await storage.getBytes(KEY_OWNER_PUBLIC_KEY)
     if (!ownerPublicKey) {
+        if (await isOidcStorage(storage)) {
+            throw new KeeperError(OIDC_OWNER_KEY_MISSING)
+        }
         throw new Error('Application owner public key is missing from the configuration')
     }
     const fileData = {
@@ -827,7 +941,7 @@ export const postFunction = async (url: string, transmissionKey: TransmissionKey
         {
             PublicKeyId: transmissionKey.publicKeyId.toString(),
             TransmissionKey: platform.bytesToBase64(transmissionKey.encryptedKey),
-            Authorization: `Signature ${platform.bytesToBase64(payload.signature)}`
+            Authorization: authorizationHeader(payload)
         }, allowUnverifiedCertificate, timeoutMs)
 }
 
@@ -908,6 +1022,28 @@ const readNormalizedString = async (storage: KeyValueStorage, key: string): Prom
     return typeof value === 'string' ? value : String(value)
 }
 
+// This map holds a server key id that a rotation could not save, for each storage. An OIDC
+// config can have no serverPublicKeyId, so a new storage starts at the default key id. In a
+// read-only directory (a mounted Secret, for example), the save of the new id fails. Without
+// this map, every call then starts at the default key id and fails the same way. Only OIDC
+// configs add entries. A signature config still fails when the save fails.
+//
+// An entry applies only to the bundled keys. It applies only while the stored id is the id that
+// the failed save left in storage. If another id is stored later, that stored id wins. A
+// successful save removes the entry.
+//
+// The map also keeps a serverPublicKeyId option that an OIDC config could not save. The
+// write-once rule then applies to that id, as it applies to a stored id.
+const unsavedServerKeyIds = new WeakMap<KeyValueStorage, { stored: string | undefined, rotated: string }>()
+// One warning for each storage, as for the missing appOwnerPublicKey.
+const unsavedServerKeyIdWarned = new WeakSet<KeyValueStorage>()
+const warnUnsavedServerKeyId = (storage: KeyValueStorage): void => {
+    if (!unsavedServerKeyIdWarned.has(storage)) {
+        unsavedServerKeyIdWarned.add(storage)
+        console.warn('WARNING: Could not save the serverPublicKeyId to the configuration. The SDK keeps the id in memory only.')
+    }
+}
+
 export const generateTransmissionKey = async (storage: KeyValueStorage): Promise<TransmissionKey> => serializeOn(storage, async () => {
     const transmissionKey = platform.getRandomBytes(32)
     const keyNumberString = await readNormalizedString(storage, KEY_SERVER_PUBLIC_KEY_ID)
@@ -924,7 +1060,11 @@ export const generateTransmissionKey = async (storage: KeyValueStorage): Promise
         const encryptedKey = await platform.publicEncrypt(transmissionKey, customPublicKey)
         return { publicKeyId: keyNumber, key: transmissionKey, encryptedKey }
     }
-    const keyNumber = keyNumberString ? Number(keyNumberString) : DEFAULT_KEY_NUMBER
+    // The custom-key branch above returns first, because a custom key pairs only with its own
+    // stored id.
+    const unsaved = unsavedServerKeyIds.get(storage)
+    const idString = unsaved && unsaved.stored === keyNumberString ? unsaved.rotated : keyNumberString
+    const keyNumber = idString ? Number(idString) : DEFAULT_KEY_NUMBER
     const effectiveKeyNumber = keyNumber in keeperPublicKeys ? keyNumber : DEFAULT_KEY_NUMBER
     const encryptedKey = await platform.publicEncrypt(transmissionKey, keeperPublicKeys[effectiveKeyNumber])
     return {
@@ -934,9 +1074,15 @@ export const generateTransmissionKey = async (storage: KeyValueStorage): Promise
     }
 })
 
-const encryptAndSignPayload = async (storage: KeyValueStorage, transmissionKey: TransmissionKey, payload: GetPayload | UpdatePayload | FileUploadPayload): Promise<EncryptedPayload> => {
+const encryptAndSignPayload = async (storage: KeyValueStorage, transmissionKey: TransmissionKey, payload: GetPayload | UpdatePayload | FileUploadPayload, oidcToken?: string): Promise<EncryptedPayload> => {
     const payloadBytes = platform.stringToBytes(JSON.stringify(payload))
     const encryptedPayload = await platform.encryptWithKey(payloadBytes, transmissionKey.key)
+    if (oidcToken !== undefined) {
+        // No private key exists for an OIDC client, so nothing is signed. The token is encrypted
+        // under this request's transmission key and never sent in the clear.
+        const encryptedToken = await platform.encryptWithKey(platform.stringToBytes(oidcToken), transmissionKey.key)
+        return {payload: encryptedPayload, signature: new Uint8Array(), authorization: `EncryptedBearer ${platform.bytesToBase64(encryptedToken)}`}
+    }
     const signatureBase = new Uint8Array(transmissionKey.encryptedKey.length + encryptedPayload.length)
     signatureBase.set(transmissionKey.encryptedKey, 0)
     signatureBase.set(encryptedPayload, transmissionKey.encryptedKey.length)
@@ -1043,7 +1189,26 @@ const persistServerPublicKeyOptions = async (
             // rejected round trip on every call forever. Known cost: a caller who legitimately
             // wants to move a bundled-table pin to a different id later can't do it through this
             // branch alone once any id is stored; they'd need the key+id branch above.
-            await storage.saveString(KEY_SERVER_PUBLIC_KEY_ID, serverPublicKeyId as string)
+            // The same id in memory needs no new save. A different id in memory (from a
+            // rotation) stays when the save fails, so the option does not undo the rotation.
+            const unsaved = unsavedServerKeyIds.get(storage)
+            const inMemory = unsaved !== undefined && unsaved.stored === storedKeyId
+            if (inMemory && unsaved.rotated === serverPublicKeyId) {
+                return
+            }
+            try {
+                await storage.saveString(KEY_SERVER_PUBLIC_KEY_ID, serverPublicKeyId as string)
+            } catch (e) {
+                // A signature config fails with the save error. An OIDC config keeps the id in
+                // memory (see unsavedServerKeyIds).
+                if (!await isOidcStorage(storage).catch(() => false)) {
+                    throw e
+                }
+                if (!inMemory) {
+                    unsavedServerKeyIds.set(storage, {stored: storedKeyId, rotated: serverPublicKeyId as string})
+                }
+                warnUnsavedServerKeyId(storage)
+            }
         }
     })
 }
@@ -1053,6 +1218,7 @@ const postQuery = async (options: SecretManagerOptions, path: string, payload: A
     // fails fast instead of mutating on-disk config first. Resolved once and reused across
     // retries rather than re-validating the same options.requestTimeoutMs on every iteration.
     const requestTimeoutMs = validateTimeoutMs(options.requestTimeoutMs)
+    const oidc = await assertOidcIfNeeded(options.storage)
     await persistServerPublicKeyOptions(options.storage, options.serverPublicKey, options.serverPublicKeyId)
     const hostName = await options.storage.getString(KEY_HOSTNAME)
     if (!hostName) {
@@ -1064,7 +1230,8 @@ const postQuery = async (options: SecretManagerOptions, path: string, payload: A
     let keyRotationAttempt = 0
     while (true) {
         const transmissionKey = await generateTransmissionKey(options.storage)
-        const encryptedPayload = await encryptAndSignPayload(options.storage, transmissionKey, payload)
+        const oidcToken = oidc ? await resolveOidcToken(options.oidcToken) : undefined
+        const encryptedPayload = await encryptAndSignPayload(options.storage, transmissionKey, payload, oidcToken)
         const response = await (transport || options.queryFunction || postFunction)(url, transmissionKey, encryptedPayload, options.allowUnverifiedCertificate, requestTimeoutMs)
         if (response.statusCode !== 200) {
             // .length, not truthiness: browser's empty-body Uint8Array is still truthy, unlike Node's null.
@@ -1120,10 +1287,39 @@ const postQuery = async (options: SecretManagerOptions, path: string, payload: A
                         if (keyRotationAttempt >= MAX_KEY_ROTATION_RETRIES) {
                             throw new KeeperError(`Server key rotation exhausted ${MAX_KEY_ROTATION_RETRIES} retries; transmission key id ${transmissionKey.publicKeyId} was not accepted`)
                         }
-                        await options.storage.saveString(KEY_SERVER_PUBLIC_KEY_ID, suggestedKeyId.toString())
+                        try {
+                            await options.storage.saveString(KEY_SERVER_PUBLIC_KEY_ID, suggestedKeyId.toString())
+                            unsavedServerKeyIds.delete(options.storage)
+                        } catch (e) {
+                            // A signature config keeps the old behavior, and the call fails with the
+                            // save error. An OIDC config keeps the new id in memory (see
+                            // unsavedServerKeyIds). The warning does not include the error message,
+                            // because that message holds the config name.
+                            if (!oidc) {
+                                throw e
+                            }
+                            // A failed read must not hide the save error.
+                            let stored: string | undefined
+                            try {
+                                stored = await readNormalizedString(options.storage, KEY_SERVER_PUBLIC_KEY_ID)
+                            } catch {
+                                throw e
+                            }
+                            unsavedServerKeyIds.set(options.storage, {stored, rotated: suggestedKeyId.toString()})
+                            warnUnsavedServerKeyId(options.storage)
+                        }
                     })
                     keyRotationAttempt++
                     continue
+                }
+                if (oidc) {
+                    const code = resultCode(errorObj)
+                    if (typeof code === 'string' && code !== '') {
+                        throw new KeeperError(oidcRejectionMessage(response.statusCode, code, (errorObj as any)?.message, options.oidcToken))
+                    }
+                    if (response.statusCode === 400 && /^\s*</.test(fullErrorMessage)) {
+                        throw new KeeperError('The server rejected the request with HTTP 400 and an HTML page. A large OIDC token can cause this.')
+                    }
                 }
                 throw new Error(platform.bytesToString(response.data.slice(0, 1000)))
             }
@@ -1133,6 +1329,18 @@ const postQuery = async (options: SecretManagerOptions, path: string, payload: A
             ? platform.decryptWithKey(response.data, transmissionKey.key)
             : new Uint8Array()
     }
+}
+
+// The text names the token source. The SDK never adds the token to it.
+const oidcRejectionMessage = (status: number, code: string, message: unknown, option: SecretManagerOptions['oidcToken']): string => {
+    let detail = ''
+    if (typeof message === 'string' && message.trim() !== '') {
+        detail = ': ' + message.trim().slice(0, 300).trimEnd().replace(/\.$/, '')
+    }
+    const source = typeof option === 'function'
+        ? 'the oidcToken function'
+        : option !== undefined ? 'the oidcToken option' : 'KSM_OIDC_TOKEN_FILE or KSM_OIDC_TOKEN'
+    return 'The server rejected the OIDC request (HTTP ' + status + ', ' + code.slice(0, 100) + ')' + detail + '. The SDK sent the token from ' + source + '.'
 }
 
 // A JSON.parse SyntaxError message can hold a slice of the input. Here the input is decrypted
@@ -1196,7 +1404,9 @@ const fetchAndDecryptSecrets = async (options: SecretManagerOptions, queryOption
     // dynamic key discovered via a one-time token must persist even if, say, clientId then turns
     // out to be missing) - but a caller-input mistake like an unusable requestTimeoutMs is a
     // different kind of failure, one that should produce no side effects at all, not even this one.
+    // The SDK checks an OIDC config first, so an invalid OIDC config gets no write.
     validateTimeoutMs(options.requestTimeoutMs)
+    await assertOidcIfNeeded(storage)
     await persistServerPublicKeyOptions(storage, options.serverPublicKey, options.serverPublicKeyId)
     const payload = await prepareGetPayload(storage, queryOptions)
     const responseData = await postQuery(options, 'get_secret', payload)
@@ -1525,6 +1735,9 @@ export const initializeStorage = async (
     oneTimeToken: string,
     hostName?: string | 'keepersecurity.com' | 'keepersecurity.eu' | 'keepersecurity.au'
       ) => {
+    if (await isOidcStorage(storage)) {
+        throw new KeeperError('This storage holds an OIDC client, which does not use a one-time token')
+    }
     const tokenParts = oneTimeToken.split(':')
     let host, clientKey
     if (tokenParts.length === 1) {
