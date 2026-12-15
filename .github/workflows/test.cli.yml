@@ -111,6 +111,19 @@ jobs:
           python -m pip install -e .
           python -m pip install boto3 pytest pytest-cov
 
+      - name: PROBE icacls on a fresh temp dir and file
+        if: runner.os == 'Windows'
+        run: |
+          python - <<'EOF'
+          import sys, tempfile, os, subprocess
+          d = tempfile.mkdtemp()
+          f = os.path.join(d, "keeper.ini")
+          open(f, "w").write("x")
+          print("PROBE", sys.version)
+          print("PROBE dir:", subprocess.run(["icacls.exe", d], capture_output=True, text=True).stdout)
+          print("PROBE file:", subprocess.run(["icacls.exe", f], capture_output=True, text=True).stdout)
+          EOF
+
       - name: Run CLI tests
         working-directory: ./integration/keeper_secrets_manager_cli
         run: python -m pytest -rs
