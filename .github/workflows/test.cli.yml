@@ -68,6 +68,53 @@ jobs:
         run: |
           PYTHONPATH=$PWD pytest
 
+  # The CLI has shipped Windows-only defects that the Linux job cannot see
+  # (path separators, file permissions, file locking on write). fail-fast is
+  # off so a Windows failure does not hide the macOS result. Installs the
+  # CLI editable so no PYTHONPATH export is needed under Git Bash.
+  test-cli-cross-platform:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+        python-version: ["3.10", "3.13"]
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install SDK and Helper (from source)
+        run: |
+          python -m pip install --upgrade pip setuptools
+          python -m pip install -r sdk/python/core/requirements.txt
+          python -m pip install -e sdk/python/core
+          python -m pip install -r sdk/python/helper/requirements.txt
+          python -m pip install -e sdk/python/helper
+
+      - name: Install CLI and test dependencies
+        working-directory: ./integration/keeper_secrets_manager_cli
+        run: |
+          python -m pip install -r requirements.txt
+          python -m pip install -e .
+          python -m pip install boto3 pytest pytest-cov
+
+      - name: Run CLI tests
+        working-directory: ./integration/keeper_secrets_manager_cli
+        run: python -m pytest -rs
+
   test-cli-keyring:
     runs-on: ubuntu-latest
     timeout-minutes: 15
