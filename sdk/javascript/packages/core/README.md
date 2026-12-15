@@ -4,7 +4,7 @@ For more information see our official documentation page https://docs.keeper.io/
 
 ### OIDC (federated) authentication
 
-A federated client has no key pair. It proves its identity with a token from your identity provider, for example a Kubernetes service account token. The client must be a federated client of your Secrets Manager application. Create it in Commander 18.1.12 or later:
+A federated client has no key pair. It proves its identity with a token from your identity provider, for example a Kubernetes service account token. The client must be a federated client of your Secrets Manager application. Create it in Commander 18.1.11 or later:
 
 ```
 secrets-manager client add --app <APP NAME OR UID> --federated --oidc-issuer <ISSUER URL> --oidc-subject <SUBJECT>
