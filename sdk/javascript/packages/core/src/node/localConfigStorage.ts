@@ -1,4 +1,4 @@
-import {EncryptedPayload, KeeperHttpResponse, KeyValueStorage, platform, TransmissionKey, inMemoryStorage} from "../platform";
+import {authorizationHeader, EncryptedPayload, KeeperHttpResponse, KeyValueStorage, platform, TransmissionKey, inMemoryStorage} from "../platform";
 import {KeeperError, KeeperStorageError} from "../errors";
 import {KEY_APP_KEY, deriveCacheKey, encodeCacheBlob, decodeCacheBlob, DEFAULT_MAX_CACHE_AGE_MS, isRawKeyBytes} from "../cache";
 import {validateTimeoutMs} from "../deadline";
@@ -506,7 +506,7 @@ export const createCachingFunction = (
             response = await platform.post(url, payload.payload, {
                 PublicKeyId: transmissionKey.publicKeyId.toString(),
                 TransmissionKey: platform.bytesToBase64(transmissionKey.encryptedKey),
-                Authorization: `Signature ${platform.bytesToBase64(payload.signature)}`
+                Authorization: authorizationHeader(payload)
             }, allowUnverifiedCertificate, resolvedTimeoutMs)
         } catch (e) {
             // A deliberate client-side timeout is not a transport failure: falling back to stale

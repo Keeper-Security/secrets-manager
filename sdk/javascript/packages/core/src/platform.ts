@@ -33,6 +33,10 @@ export type Platform = {
     post(url: string, request: Uint8Array, headers?: { [key: string]: string }, allowUnverifiedCertificate?: boolean, timeoutMs?: number): Promise<KeeperHttpResponse>
     fileUpload(url: string, uploadParameters: any, data: Uint8Array | Blob, timeoutMs?: number): Promise<any>
     setCustomProxyAgent(proxyAgent: any): void
+
+//  OIDC token from the process environment. Node only: the browser build has no environment
+//  and leaves this out, so callers there must pass oidcToken.
+    oidcTokenFromEnvironment?(): Promise<string | undefined>
 }
 
 export type KeyValueStorage = {
@@ -54,7 +58,15 @@ export type TransmissionKey = {
 export type EncryptedPayload = {
     payload: Uint8Array
     signature: Uint8Array
+    authorization?: string
 }
+
+/**
+ * Returns the Authorization header for a payload: the EncryptedBearer header for an OIDC config, or
+ * the Signature header for a config that signs. Use it in a custom queryFunction.
+ */
+export const authorizationHeader = (payload: EncryptedPayload): string =>
+    payload.authorization ?? `Signature ${platform.bytesToBase64(payload.signature)}`
 
 export type KeeperHttpResponse = {
     statusCode: number

@@ -2,6 +2,7 @@ import {KeeperHttpResponse, KeyValueStorage, Platform} from '../platform'
 import {deadlineSignal, timeoutError} from '../deadline'
 import {privateDerToPublicRaw} from '../utils'
 import {KeeperError, KeeperCryptoError} from '../errors'
+import {isOidcTokenShape, OIDC_TOKEN_RULE} from '../oidcToken'
 import {request, RequestOptions} from 'https'
 import {
     createCipheriv,
@@ -14,6 +15,7 @@ import {
     randomBytes
 } from 'crypto'
 import * as https from "https";
+import {closeSync, constants, fstatSync, openSync, readSync, statSync} from 'fs'
 
 let customProxyAgent: https.Agent | undefined;
 
@@ -430,6 +432,98 @@ const getProxyAgent = (): https.Agent | undefined => {
     return customProxyAgent || undefined
 }
 
+// A valid token file is much smaller than this. The limit keeps a wrong path from filling memory.
+const MAX_OIDC_TOKEN_FILE_BYTES = 16384
+
+const oidcTokenFileError = (problem: string): KeeperError =>
+    new KeeperError(`The OIDC token file named by KSM_OIDC_TOKEN_FILE ${problem}`)
+
+const readOidcTokenFile = (tokenFile: string): string => {
+    let fd: number | undefined
+    try {
+        // statSync follows symlinks, so a projected Kubernetes token (a symlink) still works.
+        // A FIFO or a device fails this check and is never opened.
+        const stats = statSync(tokenFile)
+        if (!stats.isFile()) {
+            throw oidcTokenFileError('is not a regular file')
+        }
+        if (stats.size > MAX_OIDC_TOKEN_FILE_BYTES) {
+            throw oidcTokenFileError(`is larger than ${MAX_OIDC_TOKEN_FILE_BYTES} bytes`)
+        }
+        // The path can change after statSync. O_NONBLOCK keeps the open from waiting on a FIFO.
+        // fstatSync then checks the file that is open.
+        fd = openSync(tokenFile, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0))
+        if (!fstatSync(fd).isFile()) {
+            throw oidcTokenFileError('is not a regular file')
+        }
+        // Read at most one byte more than the limit, so a file that grew after statSync fails too.
+        const buffer = Buffer.alloc(MAX_OIDC_TOKEN_FILE_BYTES + 1)
+        let length = 0
+        while (length < buffer.length) {
+            const count = readSync(fd, buffer, length, buffer.length - length, null)
+            if (count === 0) {
+                break
+            }
+            length += count
+        }
+        if (length > MAX_OIDC_TOKEN_FILE_BYTES) {
+            throw oidcTokenFileError(`is larger than ${MAX_OIDC_TOKEN_FILE_BYTES} bytes`)
+        }
+        return buffer.toString('utf8', 0, length)
+    } catch (e) {
+        if (e instanceof KeeperError) {
+            throw e
+        }
+        // Any other error gets one fixed text with only the error code, such as ENOENT. The path
+        // and the system message stay out of it.
+        const code = (e as { code?: unknown } | null | undefined)?.code
+        throw oidcTokenFileError(typeof code === 'string' && /^[A-Z][A-Z0-9_]*$/.test(code)
+            ? `could not be read (${code})`
+            : 'could not be read')
+    } finally {
+        if (fd !== undefined) {
+            try {
+                closeSync(fd)
+            } catch {
+                // The read is complete. A failed close does not change the result.
+            }
+        }
+    }
+}
+
+// The file is read on every call so a rotated token (a projected Kubernetes token, for example)
+// is picked up without a restart. An empty variable counts as not set. A set but bad file is an
+// error: missing, unreadable, not a regular file, too large, empty, or not a JWT. It does not fall
+// back to KSM_OIDC_TOKEN, because that would send a different identity than the one configured.
+// A KSM_OIDC_TOKEN of only white space, or not a JWT, is an error too. This function checks the
+// shape, so the message names the variable. Messages name the source and never the path, the
+// content, or the underlying error text.
+const oidcTokenFromEnvironment = async (): Promise<string | undefined> => {
+    const tokenFile = process.env.KSM_OIDC_TOKEN_FILE
+    if (tokenFile) {
+        const token = readOidcTokenFile(tokenFile).trim()
+        if (!token) {
+            throw oidcTokenFileError('is empty')
+        }
+        if (!isOidcTokenShape(token)) {
+            throw new KeeperError(`The OIDC token in the file named by KSM_OIDC_TOKEN_FILE is not a signed JWT (${OIDC_TOKEN_RULE})`)
+        }
+        return token
+    }
+    const value = process.env.KSM_OIDC_TOKEN
+    if (!value) {
+        return undefined
+    }
+    const token = value.trim()
+    if (!token) {
+        throw new KeeperError('The OIDC token in KSM_OIDC_TOKEN is empty')
+    }
+    if (!isOidcTokenShape(token)) {
+        throw new KeeperError(`The OIDC token in KSM_OIDC_TOKEN is not a signed JWT (${OIDC_TOKEN_RULE})`)
+    }
+    return token
+}
+
 export const nodePlatform: Platform = {
     bytesToBase64: bytesToBase64,
     base64ToBytes: base64ToBytes,
@@ -455,5 +549,6 @@ export const nodePlatform: Platform = {
     getHmacDigest: getHmacDigest,
     getRandomNumber: getRandomNumber,
     getRandomCharacterInCharset: getRandomCharacterInCharset,
-    setCustomProxyAgent: setCustomProxyAgent
+    setCustomProxyAgent: setCustomProxyAgent,
+    oidcTokenFromEnvironment: oidcTokenFromEnvironment
 }
