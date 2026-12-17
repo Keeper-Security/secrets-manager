@@ -1234,7 +1234,9 @@ mod generate_password_tests {
 
     #[test]
     fn test_generate_password_rejects_empty_result() {
-        assert_invalid_policy(special_only_options(8, "!?").special_characters(0));
+        for length in [8, usize::MAX] {
+            assert_invalid_policy(special_only_options(length, "!?").special_characters(0));
+        }
     }
 
     #[test]
@@ -1348,7 +1350,41 @@ mod generate_password_tests {
         for length in [4097, usize::MAX] {
             assert_invalid_policy(PasswordOptions::new().length(length));
         }
-        assert_invalid_policy(special_only_options(4097, "!?").special_characters(-2));
+        assert_invalid_policy(PasswordOptions::new().length(4097).lowercase(-2));
+        assert_invalid_policy(special_only_options(4097, "!?").special_characters(2));
+    }
+
+    #[test]
+    fn test_generate_password_ignores_requested_length_for_exact_counts() {
+        for length in [4097, usize::MAX] {
+            let options = special_only_options(length, "!?").special_characters(-2);
+            let password = generate_password_with_options(options).unwrap();
+            assert_eq!(password.len(), 2);
+            assert!(password.chars().all(|c| "!?".contains(c)));
+        }
+    }
+
+    #[test]
+    fn test_generate_password_checks_exact_count_limits() {
+        let exact_counts_at_limit = || {
+            PasswordOptions::new()
+                .length(usize::MAX)
+                .lowercase(-2048)
+                .uppercase(-2048)
+                .digits(0)
+                .special_characters(0)
+        };
+        let password = generate_password_with_options(exact_counts_at_limit()).unwrap();
+        assert_eq!(password.len(), 4096);
+        assert_eq!(
+            password.chars().filter(char::is_ascii_lowercase).count(),
+            2048
+        );
+        assert_eq!(
+            password.chars().filter(char::is_ascii_uppercase).count(),
+            2048
+        );
+        assert_invalid_policy(exact_counts_at_limit().digits(-1));
     }
 
     #[test]

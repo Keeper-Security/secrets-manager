@@ -468,11 +468,20 @@ let options = PasswordOptions::new()
 let password = generate_password_with_options(options)?;
 ```
 
-If you set all four counts to `0` or negative values, the output length is the sum of their absolute values.
-Otherwise, the output length is the larger of the requested length and that sum.
+If you set all four counts to `0` or negative values, the generator ignores the requested length.
+It sets the output length to the sum of the absolute values of the counts.
+It returns an error if you set all four counts to `0`.
+
+In other modes, the requested length must be 4096 characters or fewer.
+The output length is the larger of the requested length and the sum of the absolute values of the counts.
 If any count is positive, that sum must not be more than the requested length.
-The requested length and the output length must each be 4096 characters or fewer.
-The generator rejects options that cannot produce a nonempty password, for example if you set all four counts to `0`.
+In all modes, the sum must be 4096 or less.
+The generator returns an error if the options cannot produce a nonempty password.
+
+### Password Fields
+
+When `PasswordComplexity` reads JSON, it accepts `lower` or `lowercase` for the lowercase count.
+When it writes JSON, it uses `lower`.
 
 ## TOTP Code Generation
 

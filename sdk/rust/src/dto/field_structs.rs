@@ -187,7 +187,8 @@ pub struct PasswordComplexity {
     pub length: u8,
     #[serde(default = "default_empty_number")]
     pub caps: u8,
-    #[serde(default = "default_empty_number")]
+    /// Read this count from `lower` or `lowercase` in JSON. Write it as `lower`.
+    #[serde(default = "default_empty_number", alias = "lowercase")]
     pub lower: u8,
     #[serde(default = "default_empty_number")]
     pub digits: u8,
@@ -3125,6 +3126,48 @@ mod password_generation_tests {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()));
         assert!(password.chars().filter(char::is_ascii_lowercase).count() >= 3);
         assert!(password.chars().filter(char::is_ascii_digit).count() >= 2);
+    }
+
+    #[test]
+    fn generates_with_lowercase_complexity_from_json() {
+        for policy in [
+            r#"{"length":16,"lowercase":16}"#,
+            r#"{"length":16,"lower":16}"#,
+        ] {
+            let complexity: PasswordComplexity = serde_json::from_str(policy).unwrap();
+            assert_eq!(complexity.lower, 16);
+            let serialized = serde_json::to_value(&complexity).unwrap();
+            assert_eq!(serialized["lower"].as_u64(), Some(16));
+            assert!(serialized.get("lowercase").is_none());
+
+            let field = Password::new(
+                String::new(),
+                None,
+                None,
+                Some(true),
+                None,
+                Some(complexity),
+            )
+            .unwrap();
+            let password = field.value[0].as_str().unwrap();
+            assert_eq!(password.chars().count(), 16);
+            assert!(password.chars().all(|c| c.is_ascii_lowercase()));
+        }
+    }
+
+    #[test]
+    fn rejects_lowercase_minimum_above_length_from_json() {
+        let complexity = serde_json::from_str(r#"{"length":8,"lowercase":9}"#).unwrap();
+        let result = Password::new(
+            String::new(),
+            None,
+            None,
+            Some(true),
+            None,
+            Some(complexity),
+        );
+
+        assert!(matches!(result, Err(KSMRError::PasswordCreationError(_))));
     }
 
     fn assert_uses_all_classes(complexity: impl Fn() -> PasswordComplexity, length: usize) {

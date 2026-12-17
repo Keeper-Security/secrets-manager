@@ -1300,6 +1300,7 @@ impl PasswordOptions {
 
     /// Set the requested length in characters (Unicode scalar values).
     /// Use `0` for the default length.
+    /// The generator ignores this length if all four counts are `0` or negative.
     pub fn length(mut self, length: usize) -> Self {
         if length > 0 {
             self.length = length;
@@ -1394,12 +1395,15 @@ fn is_rejected_special_character(character: char) -> bool {
 #[cfg(feature = "password-gen")]
 /// Generate a password with the specified options.
 ///
-/// The requested length and the output length must each be 4096 characters
-/// (Unicode scalar values) or fewer. If you set all four counts to `0` or negative
-/// values, the output length is the sum of their absolute values. Otherwise, the output
-/// length is the larger of the requested length and that sum. If any count is positive,
-/// that sum must not be more than the requested length. If you set all four counts to
-/// `0`, the function returns an error.
+/// The output length must be 4096 characters (Unicode scalar values) or fewer.
+/// If you set all four counts to `0` or negative values, the generator ignores the
+/// requested length. The sum of the absolute values of the counts sets the output
+/// length. If all four counts are `0`, the function returns an error.
+///
+/// For other options, the requested length must also be 4096 characters or fewer.
+/// The output length is the larger of the requested length and the sum of the
+/// absolute values of the counts. If any count is positive, that sum must not be
+/// more than the requested length.
 ///
 /// The generator draws each character independently with replacement.
 ///
@@ -1423,18 +1427,21 @@ fn is_rejected_special_character(character: char) -> bool {
 /// Return [`KSMRError::PasswordCreationError`] if the options are not valid
 /// or if the generator cannot get random data from the operating system.
 pub fn generate_password_with_options(options: PasswordOptions) -> Result<String, KSMRError> {
-    if options.length > MAX_PASSWORD_LENGTH {
-        return Err(KSMRError::PasswordCreationError(format!(
-            "The requested password length exceeds {MAX_PASSWORD_LENGTH} characters."
-        )));
-    }
-
     let specified_counts = [
         options.lowercase,
         options.uppercase,
         options.digits,
         options.special_characters,
     ];
+    let all_exact = specified_counts
+        .iter()
+        .all(|count| count.is_some_and(|v| v <= 0));
+    if !all_exact && options.length > MAX_PASSWORD_LENGTH {
+        return Err(KSMRError::PasswordCreationError(format!(
+            "The requested password length exceeds {MAX_PASSWORD_LENGTH} characters."
+        )));
+    }
+
     let count_limit_error = || {
         KSMRError::PasswordCreationError(format!(
             "The specified character counts exceed {MAX_PASSWORD_LENGTH} characters."
@@ -1461,9 +1468,6 @@ pub fn generate_password_with_options(options: PasswordOptions) -> Result<String
         )));
     }
 
-    let all_exact = specified_counts
-        .iter()
-        .all(|count| count.is_some_and(|v| v <= 0));
     let target_length = if all_exact {
         total_specified
     } else {
