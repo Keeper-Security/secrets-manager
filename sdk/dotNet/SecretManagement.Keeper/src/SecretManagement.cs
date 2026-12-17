@@ -21,7 +21,7 @@ namespace SecretManagement.Keeper
             SecretsManagerClient.InitializeStorage(storage, oneTimeToken);
             try
             {
-                await SecretsManagerClient.GetSecrets(new SecretsManagerOptions(storage), new string[] { new string('A', 22) });
+                await SecretsManagerClient.GetSecrets(ThrottleSleep.CreateOptions(storage), new string[] { new string('A', 22) });
             }
             catch (Exception e)
             {
@@ -36,7 +36,7 @@ namespace SecretManagement.Keeper
             var storage = new InMemoryStorage(config);
             try
             {
-                await SecretsManagerClient.GetSecrets(new SecretsManagerOptions(storage), new string[] { new string('A', 22) });
+                await SecretsManagerClient.GetSecrets(ThrottleSleep.CreateOptions(storage), new string[] { new string('A', 22) });
             }
             catch (Exception e)
             {
@@ -118,10 +118,50 @@ namespace SecretManagement.Keeper
             return new string[] { title.ToString(), query.Substring(pos + 1) };
         }
 
+        // Vault clients write label "" (not null) on standard fields, so `label ?? type` would never fall back to the type.
+        internal static string FieldName(KeeperRecordField field)
+        {
+            return string.IsNullOrEmpty(field.label) ? field.type : field.label;
+        }
+
+        // A field with a label comes first in the lookup order.
+        // A field with an empty label comes after it. The type is the name of this field.
+        // A field with a null or empty label and a null type has no name. A lookup skips this field.
+        private static IEnumerable<KeeperRecordField> FieldLookupOrder(IEnumerable<KeeperRecordField> fields)
+        {
+            return fields
+                .Where(x => FieldName(x) != null)
+                .OrderBy(x => string.IsNullOrEmpty(x.label) ? 1 : 0);
+        }
+
+        // This method returns the first field with this name that has a value.
+        // If no field with this name has a value, it returns the first field with this name.
+        // A name that has the same letter case as the requested name comes first.
+        // A name that has a different letter case comes after it.
+        internal static KeeperRecordField FindRecordField(KeeperRecordData data, string fieldName)
+        {
+            var matches = FieldLookupOrder(data.fields.Concat(data.custom ?? Enumerable.Empty<KeeperRecordField>()))
+                .Where(x => FieldName(x).Equals(fieldName, StringComparison.OrdinalIgnoreCase))
+                .OrderBy(x => FieldName(x) == fieldName ? 0 : 1)
+                .ToList();
+            return matches.FirstOrDefault(x => x.value != null && x.value.Length > 0) ?? matches.FirstOrDefault();
+        }
+
+        internal static KeeperRecordField FindSettableField(KeeperRecordData data, string fieldName)
+        {
+            var field = FindRecordField(data, fieldName);
+            return field == null || field.value == null || field.value.Length == 0 ? null : field;
+        }
+
         public static async Task<object> GetSecret(string name, Hashtable config)
         {
-            var parts = ParseQuery(name);
             var (records, _) = await GetKeeperSecrets(config);
+            return ReadSecret(records, name);
+        }
+
+        internal static object ReadSecret(KeeperRecord[] records, string name)
+        {
+            var parts = ParseQuery(name);
             var found = records.FirstOrDefault(x => x.RecordUid == parts[0] || x.Data.title == parts[0]);
             if (found == null)
             {
@@ -147,20 +187,23 @@ namespace SecretManagement.Keeper
                         : SecretsManagerClient.DownloadFile(file);
                 }
 
-                var field = found.Data.fields
-                    .Concat(found.Data.custom)
-                    .FirstOrDefault(x => (x.label ?? x.type).Equals(parts[1], StringComparison.OrdinalIgnoreCase));
+                var field = FindSettableField(found.Data, parts[1]);
                 return field?.value[0].ToString();
             }
 
-            foreach (var field in found.Data.fields.Concat(found.Data.custom))
+            foreach (var field in FieldLookupOrder(found.Data.fields.Concat(found.Data.custom)))
             {
                 if (field.type == "fileRef" || field.value.Length == 0)
                 {
                     continue;
                 }
 
-                dict[field.label ?? field.type] = field.value[0].ToString();
+                // Each name keeps its first value. A read of a single field also gives the first value.
+                var key = FieldName(field);
+                if (!dict.ContainsKey(key))
+                {
+                    dict[key] = field.value[0].ToString();
+                }
             }
 
             if (found.Data.notes != null) {
@@ -209,16 +252,53 @@ namespace SecretManagement.Keeper
             }
 
             var (records, options) = await GetKeeperSecrets(config);
-            var found = records.FirstOrDefault(x => x.RecordUid == parts[0] || x.Data.title == parts[0]);
+            var applied = ApplySecret(records, parts, secret, out var found);
+            if (applied.IsFailure)
+            {
+                return applied;
+            }
+
+            try
+            {
+                await SecretsManagerClient.UpdateSecret(options, found);
+            }
+            catch (Exception e)
+            {
+                return KeeperResult.Error(e.Message);
+            }
+
+            return KeeperResult.Ok();
+        }
+
+        internal static KeeperResult ApplySecret(KeeperRecord[] records, string[] parts, object secret, out KeeperRecord found)
+        {
+            found = records.FirstOrDefault(x => x.RecordUid == parts[0] || x.Data.title == parts[0]);
             if (found == null)
             {
                 return KeeperResult.Error("Set-Secret can only be used to update existing Keeper secrets");
             }
 
-            var field = found.Data.fields.FirstOrDefault(x => (x.label ?? x.type).Equals(parts[1], StringComparison.OrdinalIgnoreCase));
+            // The name Notes means the record notes, as in a read.
+            if (parts[1] == "Notes")
+            {
+                if (!(secret is string))
+                {
+                    return KeeperResult.Error($"The new value for field {parts[1]} does not match the existing type");
+                }
+
+                found.Data.notes = (string)secret;
+                return KeeperResult.Ok();
+            }
+
+            var field = FindRecordField(found.Data, parts[1]);
             if (field == null)
             {
                 return KeeperResult.Error("Set-Secret can only be used to update existing Keeper secrets");
+            }
+
+            if (field.value == null || field.value.Length == 0)
+            {
+                return KeeperResult.Error($"Set-Secret cannot update the field {parts[1]} because it has no value");
             }
 
             var fieldValueJson = (JsonElement)field.value[0];
@@ -251,16 +331,6 @@ namespace SecretManagement.Keeper
             }
 
             field.value[0] = secret;
-
-            try
-            {
-                await SecretsManagerClient.UpdateSecret(options, found);
-            }
-            catch (Exception e)
-            {
-                return KeeperResult.Error(e.Message);
-            }
-
             return KeeperResult.Ok();
         }
 
@@ -280,7 +350,7 @@ namespace SecretManagement.Keeper
         private static async Task<Tuple<KeeperRecord[], SecretsManagerOptions>> GetKeeperSecrets(Hashtable config)
         {
             var storage = new InMemoryStorage(config);
-            var options = new SecretsManagerOptions(storage);
+            var options = ThrottleSleep.CreateOptions(storage);
             var secrets = await SecretsManagerClient.GetSecrets(options);
             return new Tuple<KeeperRecord[], SecretsManagerOptions>(secrets.Records, options);
         }
@@ -288,7 +358,7 @@ namespace SecretManagement.Keeper
         public static async Task<string> GetNotation(string config, string notation)
         {
             var storage = new InMemoryStorage(config);
-            var options = new SecretsManagerOptions(storage);
+            var options = ThrottleSleep.CreateOptions(storage);
             var secrets = await SecretsManagerClient.GetNotationResults(options, notation);
             string result = (secrets != null && secrets.Count > 0) ? secrets[0] : "";
             return result;

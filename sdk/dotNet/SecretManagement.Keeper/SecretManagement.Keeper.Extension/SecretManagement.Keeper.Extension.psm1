@@ -2,8 +2,8 @@ function Get-Config {
     param (
         [string] $LocalVaultName
     )
-    if ($PSVersionTable.PSVersion.Major -lt 6) {
-        Write-Error "Keeper Secrets Manager requires PowerShell version 6 or greater - version ($($PSVersionTable.PSVersion.ToString())) is not supported."
+    if ($PSVersionTable.PSVersion -lt [version]'7.6.11') {
+        Write-Error "Keeper Secrets Manager requires PowerShell version 7.6.11 or greater - version ($($PSVersionTable.PSVersion.ToString())) is not supported."
         return $null
     }
 
