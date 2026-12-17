@@ -1,6 +1,8 @@
 import base64
 import logging
 import os
+import subprocess
+import sys
 import unittest
 from unittest.mock import patch
 from conftest import CliRunner
@@ -175,6 +177,31 @@ color = True
                 self.assertFalse(re.search(r'D_XXXXX_CI', config, re.MULTILINE), 'found the default client id')
             except Exception as err:
                 self.fail("Could not base64 decode the config: {}".format(err))
+
+    @unittest.skipUnless(sys.platform == "win32", "Inherited ACLs only exist on Windows")
+    def test_ini_import_removes_inherited_acl(self):
+
+        # os.chmod does not set an ACL on Windows, so an imported INI file keeps whatever
+        # its directory grants. Give the directory an inheritable BUILTIN\Users entry (by SID,
+        # so it works on any locale), then check that no inherited entry reaches the file.
+        subprocess.run(["icacls.exe", os.getcwd(), "/grant", "*S-1-5-32-545:(OI)(CI)(RX)"],
+                       check=True, capture_output=True)
+
+        ini_config = "[_default]\nclientid = D_XXXXX_CI\nprivatekey = D_XXXXX_PK\nappkey = D_XXXX_AK\nhostname = {}\n".format(
+            MockConfig.make_config().get("hostname"))
+
+        runner = CliRunner()
+        with patch('keeper_secrets_manager_cli.keyring_config.KeyringConfigStorage.is_available', return_value=False):
+            base64_config = base64.urlsafe_b64encode(ini_config.encode()).decode()
+            result = runner.invoke(cli, ['profile', 'import', base64_config], catch_exceptions=False)
+            self.assertEqual(0, result.exit_code, "did not get a success on import")
+
+        acl = subprocess.run(["icacls.exe", "keeper.ini"], capture_output=True, text=True).stdout
+        self.assertNotIn("(I)", acl, "keeper.ini still has inherited ACL entries:\n" + acl)
+
+        # Removing inheritance must not lock the current user out of their own config.
+        with open("keeper.ini", "r") as fh:
+            self.assertIn("D_XXXXX_CI", fh.read())
 
     def test_config_json_import_export(self):
 
