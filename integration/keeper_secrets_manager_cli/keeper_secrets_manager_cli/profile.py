@@ -15,6 +15,7 @@ from keeper_secrets_manager_cli.exception import KsmCliException
 from keeper_secrets_manager_core.storage import InMemoryKeyValueStorage
 from keeper_secrets_manager_core.configkeys import ConfigKeys
 from keeper_secrets_manager_core.exceptions import KeeperError, KeeperAccessDenied
+from keeper_secrets_manager_core.utils import set_config_mode
 from .table import Table, ColumnAlign
 from .export import Export
 from .config import Config
@@ -808,9 +809,12 @@ class Profile:
         else:
             if profile_name:
                 print("Ignored option --profile-name as incompaible with INI file format that can handle multiple profiles.")
-            with open(file, "w") as fh:
+            # Same write path as Config.save(). On Windows os.chmod below sets no ACL, so
+            # without set_config_mode the file keeps the permissions its directory grants.
+            fd = os.open(file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as fh:
                 fh.write(config_data.decode())
-                fh.close()
+            set_config_mode(file, logger=logger)
 
         # Set file permissions to owner-only (0600)
         if file and os.path.exists(file):
