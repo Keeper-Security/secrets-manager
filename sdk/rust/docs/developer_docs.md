@@ -462,57 +462,16 @@ for a list of field types, see the [Record Types](https://docs.keeper.io/en/secr
 
 ### Generate a Random Password
 
-Generate Password
+Use `generate_password()` for a 32-character password with no class minimums.
+Use `generate_password_with_options()` to set a length or character policy.
+See [Password Generation](../README.md#password-generation) for options and examples.
 
-> generate_password_with_options(password_options)
- 
-**Example Usage**  
-```rust
-    use keeper_secrets_manager_core::{
-        core::{ClientOptions, SecretsManager},
-        storage::InMemoryKeyValueStorage,
-        custom_error::KSMRError
-    };
-    // setup secrets manager
-    let config_string = "your_base64_goes_here".to_string();
-    let config = InMemoryKeyValueStorage::new_config_storage(Some(config_string))?;
-    let client_options = ClientOptions::new_client_options(config);
-    let mut secrets_manager = SecretsManager::new(client_options)?;
-
-    // get a specific secret by UID
-    let secret_to_update = secrets_manager.get_secrets(vec!["<RECORD UID>".to_string()])?;
-
-    # generate a random password
-    let charset: String = "$_!?#".to_string();
-    let length = 32;
-    let digits = 2;
-    let lowercase = 2;
-    let uppercase = 2;
-    let special_characters = 2;
-    let password_options = PasswordOptions::new().length(length).digits(digits).lowercase(lowercase).uppercase(uppercase).special_characters(special_characters).special_characterset(charset);
-    let password = generate_password_with_options(password_options).unwrap();
-
-    # update a record with new password
-    let field_type= StandardFieldTypeEnum::PASSWORD.get_type();
-    secret.set_standard_field_value_mut(field_type, password.into())?;
-
-    # Save changes to the secret
-    let transaction_type: Option<UpdateTransactionType> = Some(UpdateTransactionType::None);
-    secrets_manager.save(secret, transaction_type);
-``` 
-  
-
-| Parameter | Type | Required | Default | Description |
-| --- | --- | --- | --- | --- |
-| `password_options` | `PasswordOptions` | Yes |  | Configuration for the password |
-| `charset` | `String` | Optional |  | Set of special characters to be included in the password |
-| `length` | `i32` | Optional | 64 | Length of password |
-| `lowercase` | `i32` | Optional | 0 | Minimum count (positive) or exact count (negative, e.g. `-8` = exactly 8 lowercase) |
-| `uppercase` | `i32` | Optional | 0 | Minimum count (positive) or exact count (negative) |
-| `digits` | `i32` | Optional | 0 | Minimum count (positive) or exact count (negative) |
-| `special_characters` | `i32` | Optional | 0 | Minimum count (positive) or exact count (negative) |
-
-Positive values set a minimum — the generator may include more of that character type to reach the requested length. Negative values set an exact count — for example, `.lowercase(-8)` produces exactly 8 lowercase characters. In exact mode the total password length is the sum of the absolute values and the `length` parameter is ignored.
+To generate a password in a record field, call `Password::new` with an empty value.
+Set `enforce_generation` to `Some(true)`.
+Pass `None` for `password_complexity` to use the default options.
+With explicit complexity, each count sets a minimum.
+A count of `0` excludes that class, unless all four counts are `0`.
+In that case, the generator uses all character classes.
 
 ### Download a File
 

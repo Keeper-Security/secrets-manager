@@ -10,6 +10,8 @@
 // Contact: sm@keepersecurity.com
 //
 
+#![cfg(feature = "totp")]
+
 #[cfg(test)]
 use keeper_secrets_manager_core::utils::{self, TotpCode};
 
