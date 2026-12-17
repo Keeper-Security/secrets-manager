@@ -480,8 +480,9 @@ The generator returns an error if the options cannot produce a nonempty password
 
 ### Password Fields
 
-When `PasswordComplexity` reads JSON, it accepts `lower` or `lowercase` for the lowercase count.
-When it writes JSON, it uses `lower`.
+When `PasswordComplexity` reads JSON, it uses `lower` for the lowercase count if the key is present.
+If `lower` is absent, it uses `lowercase`. A null or absent `lowercase` gives a count of `0`.
+When it writes JSON, it uses only `lower` for this count.
 
 ## TOTP Code Generation
 
