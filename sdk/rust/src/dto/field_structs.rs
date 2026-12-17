@@ -17,8 +17,8 @@ use serde_json::Error;
 use serde_json::Value;
 
 #[cfg(feature = "password-gen")]
-use crate::utils::PasswordOptions;
-use crate::{custom_error::KSMRError, enums::Country, enums::StandardFieldTypeEnum, utils};
+use crate::utils::{self, PasswordOptions};
+use crate::{custom_error::KSMRError, enums::Country, enums::StandardFieldTypeEnum};
 
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -176,6 +176,11 @@ impl Login {
     }
 }
 
+/// Password complexity for a generated password field.
+///
+/// Each count sets a minimum number of characters from its class. A count of `0`
+/// excludes that class, unless all four counts are `0`. In that case, the generator
+/// uses all character classes. A `length` of `0` uses the default length of 32.
 #[derive(Serialize, Deserialize, Debug)]
 pub struct PasswordComplexity {
     #[serde(default = "default_empty_number")]
@@ -191,6 +196,10 @@ pub struct PasswordComplexity {
 }
 
 impl PasswordComplexity {
+    /// Create password complexity settings.
+    ///
+    /// A `None` length becomes 32, and a `None` count becomes `0`.
+    /// See [`PasswordComplexity`] for the meaning of `0`.
     pub fn new(
         length: Option<u8>,
         caps: Option<u8>,
@@ -244,6 +253,19 @@ impl std::fmt::Debug for KeyPair {
 }
 
 impl Password {
+    /// Create a password field.
+    ///
+    /// If `value` is empty and `enforce_generation` is `Some(true)`, generate a
+    /// password. Use the default options when `password_complexity` is `None`.
+    /// With explicit complexity, each count sets a minimum. A count of `0` excludes
+    /// that class, unless all four counts are `0`. In that case, the generator uses
+    /// all character classes.
+    ///
+    /// # Errors
+    ///
+    /// Return an error if `value` is empty and generation is disabled.
+    /// Return an error if the generator cannot satisfy the policy or get random
+    /// data from the operating system.
     #[allow(clippy::new_ret_no_self)]
     #[cfg(feature = "password-gen")]
     pub fn new(
@@ -254,32 +276,36 @@ impl Password {
         privacy_screen: Option<bool>,
         password_complexity: Option<PasswordComplexity>,
     ) -> Result<KeeperField, KSMRError> {
-        let password_value;
-        if value.is_empty() {
-            let enforce_generation_value = enforce_generation.unwrap_or_default();
-            if enforce_generation_value {
-                let pass_complexity = match password_complexity {
-                    Some(password_complexity) => password_complexity,
-                    None => PasswordComplexity::new(None, None, None, None, None),
-                };
-                let password_options = PasswordOptions::new()
-                    .digits(pass_complexity.digits.into())
-                    .length(pass_complexity.length.into())
-                    .lowercase(pass_complexity.lower.into())
-                    .uppercase(pass_complexity.caps.into())
-                    .special_characters(pass_complexity.special.into());
-                let generated_password_value =
-                    utils::generate_password_with_options(password_options)?;
-                password_value = Value::Array(vec![Value::String(generated_password_value)]);
-            } else {
-                return Err(KSMRError::RecordDataError("Password value is empty and enforce generation is false, please make one or other a true value".to_string()));
+        let password = if !value.is_empty() {
+            value
+        } else if enforce_generation.unwrap_or_default() {
+            match password_complexity {
+                None => utils::generate_password()?,
+                Some(complexity) => {
+                    let counts = [
+                        complexity.lower,
+                        complexity.caps,
+                        complexity.digits,
+                        complexity.special,
+                    ];
+                    let mut options = PasswordOptions::new().length(complexity.length.into());
+                    // If no count is positive, leave all classes unset to use all of them.
+                    if counts.iter().any(|&count| count > 0) {
+                        options = options
+                            .lowercase(complexity.lower.into())
+                            .uppercase(complexity.caps.into())
+                            .digits(complexity.digits.into())
+                            .special_characters(complexity.special.into());
+                    }
+                    utils::generate_password_with_options(options)?
+                }
             }
         } else {
-            password_value = Value::Array(vec![Value::String(value)]);
-        }
+            return Err(KSMRError::RecordDataError("Password value is empty and enforce generation is false, please make one or other a true value".to_string()));
+        };
 
         let mut keeper_field = KeeperField::new("password".to_string(), label);
-        keeper_field.value = password_value;
+        keeper_field.value = Value::Array(vec![Value::String(password)]);
         keeper_field.required = required.unwrap_or(false);
         keeper_field.privacy_screen = privacy_screen.unwrap_or(false);
 
@@ -3057,6 +3083,92 @@ mod tests {
     fn record_field_null_becomes_empty_array() {
         let v = field_value(Value::Null);
         assert_eq!(v, json!([]));
+    }
+}
+
+#[cfg(all(test, feature = "password-gen"))]
+mod password_generation_tests {
+    use super::*;
+    use crate::utils::SPECIAL_CHARACTERS;
+
+    #[test]
+    fn generates_with_default_options_when_complexity_is_absent() {
+        let field = Password::new(String::new(), None, None, Some(true), None, None).unwrap();
+
+        assert_eq!(field.field_type, "password");
+        let values = field.value.as_array().unwrap();
+        assert_eq!(values.len(), 1);
+        let password = values[0].as_str().unwrap();
+        assert_eq!(password.chars().count(), 32);
+        assert!(password
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || SPECIAL_CHARACTERS.contains(c)));
+    }
+
+    #[test]
+    fn generates_with_explicit_complexity() {
+        let complexity = PasswordComplexity::new(Some(16), None, Some(3), Some(2), None);
+        let field = Password::new(
+            String::new(),
+            None,
+            None,
+            Some(true),
+            None,
+            Some(complexity),
+        )
+        .unwrap();
+
+        let password = field.value[0].as_str().unwrap();
+        assert_eq!(password.chars().count(), 16);
+        assert!(password
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()));
+        assert!(password.chars().filter(char::is_ascii_lowercase).count() >= 3);
+        assert!(password.chars().filter(char::is_ascii_digit).count() >= 2);
+    }
+
+    fn assert_uses_all_classes(complexity: impl Fn() -> PasswordComplexity, length: usize) {
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..40 {
+            let field = Password::new(
+                String::new(),
+                None,
+                None,
+                Some(true),
+                None,
+                Some(complexity()),
+            )
+            .unwrap();
+            let password = field.value[0].as_str().unwrap();
+            assert_eq!(password.chars().count(), length);
+            assert!(password
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || SPECIAL_CHARACTERS.contains(c)));
+            seen.extend(password.chars());
+        }
+        assert!(seen.iter().any(char::is_ascii_lowercase), "no lowercase");
+        assert!(seen.iter().any(char::is_ascii_uppercase), "no uppercase");
+        assert!(seen.iter().any(char::is_ascii_digit), "no digits");
+        assert!(
+            seen.iter().any(|&c| SPECIAL_CHARACTERS.contains(c)),
+            "no special"
+        );
+    }
+
+    #[test]
+    fn uses_all_classes_when_explicit_counts_are_zero() {
+        assert_uses_all_classes(
+            || PasswordComplexity::new(Some(16), Some(0), Some(0), Some(0), Some(0)),
+            16,
+        );
+    }
+
+    #[test]
+    fn uses_all_classes_when_complexity_sets_only_length() {
+        assert_uses_all_classes(
+            || PasswordComplexity::new(Some(20), None, None, None, None),
+            20,
+        );
     }
 }
 

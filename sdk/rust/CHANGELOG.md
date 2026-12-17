@@ -2,6 +2,21 @@
 
 All notable changes to this project will be documented in this file.
 
+## [18.0.1]
+
+### Fixed
+
+- Fix password generation for default and custom options. Use the same default special character set as the Python SDK.
+- Use the default generation options in `Password::new` when `password_complexity` is `None`. Use all character classes when explicit complexity sets all four counts to `0`.
+- Reject options that cannot produce a nonempty password that meets the specified counts. When the generator uses a custom special character set, it ignores duplicate characters.
+- Return an error instead of crashing when a count is out of range.
+- Fix builds with default features disabled. The synchronous HTTP client remains available. The `blocking` feature still works in existing manifests.
+
+### Changed
+
+- Password generation returns an error if the requested length is more than 4096 characters. It also returns an error if the absolute values of the counts add up to more than 4096.
+- The generator checks a custom special character set when it uses the set. The set must not contain ASCII letters, digits, control characters, or Unicode default ignorable characters. It can contain the ASCII space, but no other whitespace.
+
 ## [18.0.0]
 
 ### Security

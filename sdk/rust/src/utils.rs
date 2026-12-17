@@ -27,15 +27,21 @@ use data_encoding::BASE32;
 use hmac::{Hmac, Mac};
 use log::warn;
 use num_bigint::BigUint;
+use rand::seq::IteratorRandom;
 #[cfg(feature = "password-gen")]
-use rand::seq::SliceRandom;
-use rand::{seq::IteratorRandom, thread_rng};
+use rand::{
+    rngs::{OsRng, StdRng},
+    seq::SliceRandom,
+    SeedableRng,
+};
 use serde::Serialize;
 use serde_json::Value;
 #[cfg(feature = "totp")]
 use sha1::Sha1;
 #[cfg(feature = "totp")]
 use sha2::{Sha256, Sha512};
+#[cfg(feature = "password-gen")]
+use std::collections::BTreeSet;
 use std::process::Output;
 use std::{collections::HashMap, option::Option};
 use std::{env, io};
@@ -61,10 +67,13 @@ pub const ALLOWED_WINDOWS_CONFIG_ADMINS: [&[u8]; 2] = [b"Administrators", b"SYST
 pub const ENCODING: &str = "UTF-8";
 
 /// Special characters used in passwords or other contexts.
-pub const SPECIAL_CHARACTERS: &str = r#"""!@#$%()+;<>=?[]{}^.,"""#;
+pub const SPECIAL_CHARACTERS: &str = "\"!@#$%()+;<>=?[]{}^.,";
 
 /// Default password length.
 pub const DEFAULT_PASSWORD_LENGTH: usize = 32;
+
+#[cfg(feature = "password-gen")]
+const MAX_PASSWORD_LENGTH: usize = 4096;
 
 /// Converts a string representation of truth to a boolean value.
 ///
@@ -720,7 +729,7 @@ pub fn get_otp_url_from_value_obj(val: serde_json::Value) -> Result<String, KSMR
 /// A `String` containing the sampled characters.
 ///
 /// # Errors
-/// Returns an error if `sample_length` is negative or if `sample_string` is empty.
+/// Returns an error if `sample_length` is more than 0 and `sample_string` is empty.
 ///
 /// # Example
 /// ```
@@ -1259,6 +1268,12 @@ fn is_file_accessible(file: &str) -> bool {
 }
 
 #[cfg(feature = "password-gen")]
+/// Options for password generation.
+///
+/// The letter and digit classes use ASCII characters.
+/// Use a positive count to set a minimum. Use a negative count to set an exact count.
+/// Use `0` to exclude a class. A class with a positive count or no count can fill
+/// the remaining length.
 #[derive(Debug)]
 pub struct PasswordOptions {
     length: usize,
@@ -1271,7 +1286,7 @@ pub struct PasswordOptions {
 
 #[cfg(feature = "password-gen")]
 impl PasswordOptions {
-    /// Creates a new PasswordOptions with default values.
+    /// Create options with the default length and all character classes enabled.
     pub fn new() -> Self {
         PasswordOptions {
             length: DEFAULT_PASSWORD_LENGTH,
@@ -1283,41 +1298,54 @@ impl PasswordOptions {
         }
     }
 
-    /// Set the password length.
+    /// Set the requested length in characters (Unicode scalar values).
+    /// Use `0` for the default length.
     pub fn length(mut self, length: usize) -> Self {
         if length > 0 {
             self.length = length;
         } else {
-            self.length = 32
+            self.length = DEFAULT_PASSWORD_LENGTH;
         }
         self
     }
 
-    /// Set the minimum number of lowercase characters.
+    /// Set the lowercase letter count. See [`PasswordOptions`] for the count rules.
     pub fn lowercase(mut self, count: i32) -> Self {
         self.lowercase = Some(count);
         self
     }
 
-    /// Set the minimum number of uppercase characters.
+    /// Set the uppercase letter count. See [`PasswordOptions`] for the count rules.
     pub fn uppercase(mut self, count: i32) -> Self {
         self.uppercase = Some(count);
         self
     }
 
-    /// Set the minimum number of digits.
+    /// Set the digit count. See [`PasswordOptions`] for the count rules.
     pub fn digits(mut self, count: i32) -> Self {
         self.digits = Some(count);
         self
     }
 
-    /// Set the minimum number of special characters.
+    /// Set the special character count. See [`PasswordOptions`] for the count rules.
     pub fn special_characters(mut self, count: i32) -> Self {
         self.special_characters = Some(count);
         self
     }
 
     /// Set the custom set of special characters.
+    ///
+    /// [`generate_password_with_options`] uses this set if the special character count
+    /// is positive or negative. It also uses the set to fill the remaining length if the
+    /// special character count is positive or not set. It checks the set only when it
+    /// uses the set. It ignores duplicate characters in the set. It returns an error if
+    /// the set contains ASCII letters, digits, control characters, or Unicode default
+    /// ignorable characters. Default ignorable characters include zero-width characters
+    /// and text direction marks. Some emoji contain them, for example U+FE0F. The set can
+    /// contain the ASCII space, but no other whitespace.
+    ///
+    /// Prefer ASCII symbols. Some systems normalize Unicode text, and that can change
+    /// non-ASCII characters.
     pub fn special_characterset(mut self, charset: String) -> Self {
         self.special_characterset = charset;
         self
@@ -1331,187 +1359,214 @@ impl Default for PasswordOptions {
     }
 }
 
+/// Return `true` if `character` is not allowed in a custom special character set.
+///
+/// The check rejects ASCII letters and digits, control characters, and whitespace
+/// other than the ASCII space. It also rejects Unicode default ignorable characters
+/// (the `Default_Ignorable_Code_Point` property), for example zero-width characters.
 #[cfg(feature = "password-gen")]
-/// Generates a new password based on the specified options.
+fn is_rejected_special_character(character: char) -> bool {
+    character.is_ascii_alphanumeric()
+        || character.is_control()
+        || (character.is_whitespace() && character != ' ')
+        || matches!(
+            character,
+            '\u{00AD}'
+                | '\u{034F}'
+                | '\u{061C}'
+                | '\u{115F}'..='\u{1160}'
+                | '\u{17B4}'..='\u{17B5}'
+                | '\u{180B}'..='\u{180F}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{3164}'
+                | '\u{FE00}'..='\u{FE0F}'
+                | '\u{FEFF}'
+                | '\u{FFA0}'
+                | '\u{FFF0}'..='\u{FFF8}'
+                | '\u{1BCA0}'..='\u{1BCA3}'
+                | '\u{1D173}'..='\u{1D17A}'
+                | '\u{E0000}'..='\u{E0FFF}'
+        )
+}
+
+#[cfg(feature = "password-gen")]
+/// Generate a password with the specified options.
 ///
-/// The generated password will adhere to the constraints set by the
-/// provided `PasswordOptions`. If the specified character counts exceed
-/// the total desired password length, an error will be returned.
+/// The requested length and the output length must each be 4096 characters
+/// (Unicode scalar values) or fewer. If you set all four counts to `0` or negative
+/// values, the output length is the sum of their absolute values. Otherwise, the output
+/// length is the larger of the requested length and that sum. If any count is positive,
+/// that sum must not be more than the requested length. If you set all four counts to
+/// `0`, the function returns an error.
 ///
-/// # Parameters
-///
-/// - `options`: An instance of `PasswordOptions` that defines the desired
-///   characteristics of the password, such as length and minimum character
-///   counts for lowercase, uppercase, digits, and special characters.
-///
-/// # Returns
-///
-/// - `Ok(String)`: A randomly generated password that meets the specified
-///   criteria.
-/// - `Err(String)`: An error message if the specified character counts
-///   exceed the total password length or if there are any issues during
-///   password generation.
+/// The generator draws each character independently with replacement.
 ///
 /// # Example
 ///
-/// ```rust
-/// use keeper_secrets_manager_core::utils::generate_password_with_options;
-/// use keeper_secrets_manager_core::utils::PasswordOptions;
+/// ```
+/// use keeper_secrets_manager_core::utils::{generate_password_with_options, PasswordOptions};
 ///
 /// let options = PasswordOptions::new()
 ///     .length(16)
 ///     .lowercase(4)
 ///     .uppercase(4)
 ///     .digits(4);
-///
-/// match generate_password_with_options(options) {
-///     Ok(password) => println!("Generated Password: {}", password),
-///     Err(err) => eprintln!("Error: {}", err),
-/// }
+/// let password = generate_password_with_options(options)?;
+/// assert_eq!(password.chars().count(), 16);
+/// # Ok::<(), keeper_secrets_manager_core::custom_error::KSMRError>(())
 /// ```
-///
-/// # Panics
-///
-/// This function does not panic, but will return an error if constraints are not met.
 ///
 /// # Errors
 ///
-/// - If the specified lowercase, uppercase, digits, and special characters
-///   exceed the total length of the password, an error will be returned.
+/// Return [`KSMRError::PasswordCreationError`] if the options are not valid
+/// or if the generator cannot get random data from the operating system.
 pub fn generate_password_with_options(options: PasswordOptions) -> Result<String, KSMRError> {
-    let mut rng = thread_rng();
-
-    // Determine if using pure exact-count mode (ALL four character types explicitly set to exact values)
-    // In pure exact mode, the length parameter is ignored and password length = sum of absolute values
-    // None is treated as "minimum of 0" (include in extra pool), so it counts as minimum mode
-    let all_explicit_exact = options.lowercase.is_some_and(|v| v <= 0)
-        && options.uppercase.is_some_and(|v| v <= 0)
-        && options.digits.is_some_and(|v| v <= 0)
-        && options.special_characters.is_some_and(|v| v <= 0);
-    let has_any_minimum_or_none = options.lowercase.is_none()
-        || options.lowercase.is_some_and(|v| v > 0)
-        || options.uppercase.is_none()
-        || options.uppercase.is_some_and(|v| v > 0)
-        || options.digits.is_none()
-        || options.digits.is_some_and(|v| v > 0)
-        || options.special_characters.is_none()
-        || options.special_characters.is_some_and(|v| v > 0);
-    let is_exact_mode = all_explicit_exact && !has_any_minimum_or_none;
-
-    // Collect the counts for each character type (use abs() to support negative values as exact counts)
-    let lowercase_count = options.lowercase.map_or(0, |v| v.abs());
-    let uppercase_count = options.uppercase.map_or(0, |v| v.abs());
-    let digits_count = options.digits.map_or(0, |v| v.abs());
-    let special_count = options.special_characters.map_or(0, |v| v.abs());
-
-    // Calculate the total number of specified characters
-    let total_specified = lowercase_count + uppercase_count + digits_count + special_count;
-
-    // Determine target password length
-    // In exact mode: use sum of absolute values
-    // In minimum mode: use requested length parameter
-    let target_length = if is_exact_mode {
-        total_specified as usize
-    } else {
-        options.length
-    };
-
-    // In exact mode, warn if length parameter will be ignored
-    if is_exact_mode && (options.length as i32) != total_specified {
-        warn!(
-            "Exact character counts specified (negative values) - password length will be {} instead of requested {}",
-            total_specified, options.length
-        );
+    if options.length > MAX_PASSWORD_LENGTH {
+        return Err(KSMRError::PasswordCreationError(format!(
+            "The requested password length exceeds {MAX_PASSWORD_LENGTH} characters."
+        )));
     }
 
-    // Calculate extra characters needed to reach target length
-    let extra_count = if (target_length as i32) > total_specified {
-        target_length as i32 - total_specified
-    } else {
-        if !is_exact_mode && (options.length as i32) < total_specified {
-            warn!(
-                "Specified character counts ({}) exceed password length ({}) - no extra characters will be added",
-                total_specified, options.length
-            );
-        }
-        0
+    let specified_counts = [
+        options.lowercase,
+        options.uppercase,
+        options.digits,
+        options.special_characters,
+    ];
+    let count_limit_error = || {
+        KSMRError::PasswordCreationError(format!(
+            "The specified character counts exceed {MAX_PASSWORD_LENGTH} characters."
+        ))
     };
+    let mut required_counts = [0; 4];
+    let mut total_specified = 0_usize;
+    for (required, specified) in required_counts.iter_mut().zip(specified_counts) {
+        *required = usize::try_from(specified.unwrap_or_default().unsigned_abs())
+            .map_err(|_| count_limit_error())?;
+        total_specified = total_specified
+            .checked_add(*required)
+            .filter(|&total| total <= MAX_PASSWORD_LENGTH)
+            .ok_or_else(count_limit_error)?;
+    }
 
-    // Error check: only throw error if we have minimum requirements (positive values) that can't be met
-    // If we have exact counts (negative values) that exceed length, just warn and use the exact counts
-    let has_positive_values = options.lowercase.is_some_and(|v| v > 0)
-        || options.uppercase.is_some_and(|v| v > 0)
-        || options.digits.is_some_and(|v| v > 0)
-        || options.special_characters.is_some_and(|v| v > 0);
-    if has_positive_values && total_specified > (options.length as i32) {
+    let has_minimum = specified_counts
+        .iter()
+        .any(|count| count.is_some_and(|v| v > 0));
+    if has_minimum && total_specified > options.length {
         return Err(KSMRError::PasswordCreationError(format!(
             "The specified character counts ({}) exceed the total password length ({})!",
             total_specified, options.length
         )));
     }
 
-    // Build the extra character pool - only include character types with positive (minimum) values
-    // Negative values (exact counts) are excluded from the extra pool
-    let mut extra_chars = String::new();
-    if options.lowercase.is_none() || options.lowercase.is_some_and(|v| v > 0) {
-        extra_chars.push_str("abcdefghijklmnopqrstuvwxyz");
+    let all_exact = specified_counts
+        .iter()
+        .all(|count| count.is_some_and(|v| v <= 0));
+    let target_length = if all_exact {
+        total_specified
+    } else {
+        options.length.max(total_specified)
+    };
+    if target_length == 0 {
+        return Err(KSMRError::PasswordCreationError(
+            "Every character class has a count of 0. Set at least one count to a value \
+             other than 0."
+                .to_string(),
+        ));
     }
-    if options.uppercase.is_none() || options.uppercase.is_some_and(|v| v > 0) {
-        extra_chars.push_str("ABCDEFGHIJKLMNOPQRSTUVWXYZ");
-    }
-    if options.digits.is_none() || options.digits.is_some_and(|v| v > 0) {
-        extra_chars.push_str("0123456789");
-    }
-    if options.special_characters.is_none() || options.special_characters.is_some_and(|v| v > 0) {
-        extra_chars.push_str(&options.special_characterset);
-    }
-    if extra_chars.is_empty() {
-        extra_chars.push_str("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789");
-        extra_chars.push_str(SPECIAL_CHARACTERS);
-    }
+    let extra_count = target_length - total_specified;
 
-    // Initialize the category map
-    let category_map = vec![
-        (lowercase_count as usize, "abcdefghijklmnopqrstuvwxyz"),
-        (uppercase_count as usize, "ABCDEFGHIJKLMNOPQRSTUVWXYZ"),
-        (digits_count as usize, "0123456789"),
-        (special_count as usize, &options.special_characterset),
-        (extra_count.max(0) as usize, &extra_chars),
-    ];
-
-    let mut password_list = Vec::new();
-    for (count, chars) in category_map {
-        let char_slice: Vec<char> = chars.chars().collect();
-        let mut repeated_chars = char_slice.iter().cycle(); // Infinite repetition
-        for _ in 0..count {
-            if let Some(&sample) = repeated_chars.next() {
-                password_list.push(sample);
+    let allow_extra = specified_counts.map(|count| count.is_none_or(|v| v > 0));
+    let [.., special_count] = required_counts;
+    let special_chars: Vec<_> = if special_count > 0 || (extra_count > 0 && allow_extra[3]) {
+        let mut unique = BTreeSet::new();
+        for character in options.special_characterset.chars() {
+            if is_rejected_special_character(character) {
+                return Err(KSMRError::PasswordCreationError(format!(
+                    "The special character set must not contain U+{:04X}. It must not \
+                     contain ASCII letters, digits, control characters, or Unicode default \
+                     ignorable characters. It can contain the ASCII space, but no other \
+                     whitespace.",
+                    u32::from(character)
+                )));
             }
+            unique.insert(character);
+        }
+        unique.into_iter().collect()
+    } else {
+        Vec::new()
+    };
+    if special_count > 0 && special_chars.is_empty() {
+        return Err(KSMRError::PasswordCreationError(
+            "A special character count requires a nonempty special character set.".to_string(),
+        ));
+    }
+
+    let lowercase: Vec<_> = ('a'..='z').collect();
+    let uppercase: Vec<_> = ('A'..='Z').collect();
+    let digits: Vec<_> = ('0'..='9').collect();
+    let classes = [
+        lowercase.as_slice(),
+        uppercase.as_slice(),
+        digits.as_slice(),
+        special_chars.as_slice(),
+    ];
+    let mut extra_chars = Vec::new();
+    if extra_count > 0 {
+        for (characters, allowed) in classes.into_iter().zip(allow_extra) {
+            if allowed {
+                extra_chars.extend_from_slice(characters);
+            }
+        }
+        if extra_chars.is_empty() {
+            return Err(KSMRError::PasswordCreationError(
+                "No character set is available to fill the requested length.".to_string(),
+            ));
         }
     }
 
-    let mut remaining_length = target_length.saturating_sub(password_list.len());
-
-    while remaining_length > 0 {
-        // Randomly select additional characters from the extra characters
-        let extra_char_slice: Vec<char> = extra_chars.chars().collect();
-        let additional_samples: Vec<char> = extra_char_slice
-            .choose_multiple(&mut rng, remaining_length)
-            .cloned()
-            .collect();
-
-        password_list.extend(additional_samples);
-        remaining_length = target_length.saturating_sub(password_list.len())
+    if target_length != options.length {
+        warn!(
+            "Exact character counts set the password length to {target_length} instead of {}.",
+            options.length
+        );
     }
-    password_list.shuffle(&mut rng);
 
-    Ok(password_list.into_iter().collect())
+    let mut rng = StdRng::from_rng(OsRng).map_err(|_| {
+        KSMRError::PasswordCreationError("Cannot get random data from the operating system.".into())
+    })?;
+    let mut password = Vec::with_capacity(target_length);
+    let pools = required_counts
+        .into_iter()
+        .zip(classes)
+        .chain(std::iter::once((extra_count, extra_chars.as_slice())));
+    for (count, characters) in pools {
+        for _ in 0..count {
+            let &character = characters.choose(&mut rng).ok_or_else(|| {
+                KSMRError::PasswordCreationError("A required character set is empty.".to_string())
+            })?;
+            password.push(character);
+        }
+    }
+    password.shuffle(&mut rng);
+
+    Ok(password.into_iter().collect())
 }
 
 #[cfg(feature = "password-gen")]
+/// Generate a password with the default length of 32 characters.
+///
+/// The generator can use all four character classes. A password can omit one or more classes.
+/// Use [`generate_password_with_options`] to set minimum counts.
+///
+/// # Errors
+///
+/// Return [`KSMRError::PasswordCreationError`] if the generator cannot get random data
+/// from the operating system.
 pub fn generate_password() -> Result<String, KSMRError> {
-    let password_options_default = PasswordOptions::new();
-    generate_password_with_options(password_options_default)
+    generate_password_with_options(PasswordOptions::new())
 }
 
 /// Pads JSON bytes with trailing spaces before AES-GCM encryption.

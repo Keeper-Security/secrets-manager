@@ -5,7 +5,7 @@ The Rust SDK for Keeper Secrets Manager provides type-safe, zero-knowledge acces
 ## Features
 
 - **Type-Safe API**: Leverages Rust's type system for compile-time safety
-- **Never Panics**: All operations return `Result<T, KSMRError>` - no unwraps in library code
+- **Error Handling**: Client operations report errors with `KSMRError`
 - **Multiple Storage Options**: File-based, in-memory, and caching support
 - **Comprehensive Crypto**: AES-256-GCM, ECDH (P-256), ECDSA using industry-standard crates
 - **Notation Support**: Access specific fields using `keeper://` URI notation
@@ -236,20 +236,20 @@ fn main() -> Result<(), KSMRError> {
     // Add login field
     let login_field = Login::new(
         "admin@example.com".to_string(),
-        None,    // required
-        Some(false),  // privacyScreen
-        Some(false),  // enforceGeneration
+        None,         // label
+        Some(false),  // required
+        Some(false),  // privacy_screen
     );
     new_record.append_standard_fields(login_field);
 
     // Add password field
     let password_field = Password::new(
-        "SecurePassword123!".to_string(),
-        None,    // required
-        Some(true),   // privacyScreen
-        Some(false),  // enforceGeneration
-        Some(true),   // complexity
-        None,    // matchRegex
+        String::new(), // Generate a password instead of using a supplied value.
+        None,          // label
+        Some(true),    // required
+        Some(true),    // enforce_generation
+        Some(true),    // privacy_screen
+        None,          // Use the default generation options.
     )?;
     new_record.append_standard_fields(password_field);
 
@@ -415,11 +415,16 @@ println!("Upload status: {}", upload_status);
 
 ### Basic Password Generation
 
+`generate_password()` returns 32 characters.
+It draws them from ASCII letters, digits, and the default special character set.
+It does not guarantee a character from each class.
+Set minimum counts if the destination requires them.
+Do not log the generated password.
+
 ```rust
 use keeper_secrets_manager_core::utils::generate_password;
 
 let password = generate_password()?;
-println!("Generated password: {}", password);  // 32 chars, mixed
 ```
 
 ### Custom Password Options
@@ -436,12 +441,21 @@ let options = PasswordOptions::new()
     .special_characterset("!@#$%".to_string());
 
 let password = generate_password_with_options(options)?;
-println!("Generated: {}", password);
 ```
+
+The generator checks a custom special character set only when it uses the set.
+It ignores duplicate characters in the set.
+The set must not contain ASCII letters, digits, or control characters.
+The set also must not contain Unicode default ignorable characters, such as zero-width characters and text direction marks.
+Some emoji contain these characters, for example U+FE0F.
+The set can contain the ASCII space, but no other whitespace.
+The generator returns an error for a set that breaks these rules.
+Prefer ASCII symbols. Some systems normalize Unicode text, and that can change non-ASCII characters.
 
 ### Exact Character Counts
 
-Use negative values to specify exact counts instead of minimums:
+Use negative values for exact counts and `0` to exclude a class.
+A class with a positive count or no count can fill the remaining length.
 
 ```rust
 let options = PasswordOptions::new()
@@ -449,11 +463,16 @@ let options = PasswordOptions::new()
     .uppercase(-8)     // Exactly 8 uppercase
     .digits(-4)        // Exactly 4 digits
     .special_characters(-4);  // Exactly 4 special chars
-// Total length = 8+8+4+4 = 24 (length parameter ignored)
+// The counts set the output length to 24.
 
 let password = generate_password_with_options(options)?;
-println!("Generated 24-char password with exact counts: {}", password);
 ```
+
+If you set all four counts to `0` or negative values, the output length is the sum of their absolute values.
+Otherwise, the output length is the larger of the requested length and that sum.
+If any count is positive, that sum must not be more than the requested length.
+The requested length and the output length must each be 4096 characters or fewer.
+The generator rejects options that cannot produce a nonempty password, for example if you set all four counts to `0`.
 
 ## TOTP Code Generation
 

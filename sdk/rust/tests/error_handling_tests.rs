@@ -125,6 +125,7 @@ mod error_handling_tests {
     }
 
     /// Test: TOTP with invalid URL
+    #[cfg(feature = "totp")]
     #[test]
     fn test_totp_invalid_url() {
         let invalid_url = "not-a-valid-url";
@@ -134,6 +135,7 @@ mod error_handling_tests {
     }
 
     /// Test: TOTP with non-otpauth URL
+    #[cfg(feature = "totp")]
     #[test]
     fn test_totp_non_otpauth_url() {
         let http_url = "https://example.com/secret";
@@ -143,6 +145,7 @@ mod error_handling_tests {
     }
 
     /// Test: TOTP with empty URL
+    #[cfg(feature = "totp")]
     #[test]
     fn test_totp_empty_url() {
         let empty_url = "";
@@ -152,14 +155,14 @@ mod error_handling_tests {
     }
 
     /// Test: Password generation with default options
+    #[cfg(feature = "password-gen")]
     #[test]
     fn test_generate_password_default() {
-        let result = utils::generate_password();
-
-        assert!(result.is_ok());
-        let password = result.unwrap();
-        assert!(!password.is_empty());
-        assert!(password.len() >= 32); // Default length
+        let password = utils::generate_password().unwrap();
+        assert_eq!(password.len(), 32);
+        assert!(password
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || utils::SPECIAL_CHARACTERS.contains(c)));
     }
 
     /// Test: AES-GCM encryption with invalid key length

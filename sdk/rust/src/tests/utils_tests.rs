@@ -419,7 +419,7 @@ mod generate_uid_bytes_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "totp"))]
 mod temp_otp_codes_tests {
     use crate::utils::TotpCode;
 
@@ -483,7 +483,7 @@ mod temp_otp_codes_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "totp"))]
 mod get_totp_code_tests {
     use crate::utils::get_totp_code;
     use crate::utils::TotpCode;
@@ -930,11 +930,13 @@ mod check_config_mode_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "password-gen"))]
 mod generate_password_tests {
     use crate::{
         custom_error::KSMRError,
-        utils::{generate_password_with_options, PasswordOptions},
+        utils::{
+            generate_password, generate_password_with_options, PasswordOptions, SPECIAL_CHARACTERS,
+        },
     };
 
     #[test]
@@ -976,7 +978,7 @@ mod generate_password_tests {
         assert!(
             password
                 .chars()
-                .filter(|c| "!@#$%^&*()-_=+[]{};:,.<>?/|QWERTYUIOPASDFGHJKLZXCVBNM1234567890qwertyuiopasdfghjklzxcvbnm".contains(*c))
+                .filter(|c| SPECIAL_CHARACTERS.contains(*c))
                 .count()
                 >= 4
         );
@@ -998,7 +1000,7 @@ mod generate_password_tests {
         assert!(
             password
                 .chars()
-                .filter(|c| "!@#$%^&*()-_=+[]{};:,.<>?/|QWERTYUIOPASDFGHJKLZXCVBNM1234567890qwertyuiopasdfghjklzxcvbnm".contains(*c))
+                .filter(|c| SPECIAL_CHARACTERS.contains(*c))
                 .count()
                 >= 4
         );
@@ -1011,15 +1013,9 @@ mod generate_password_tests {
             .lowercase(15)
             .uppercase(10)
             .digits(10);
-        let result = generate_password_with_options(options);
-        assert!(result.is_err());
-        assert_eq!(
-            result.unwrap_err(),
-            KSMRError::PasswordCreationError(
-                "The specified character counts (35) exceed the total password length (20)!"
-                    .to_string()
-            )
-        );
+        assert_invalid_policy(options);
+        let options = PasswordOptions::new().length(6).lowercase(-5).uppercase(2);
+        assert_invalid_policy(options);
     }
 
     #[test]
@@ -1046,10 +1042,9 @@ mod generate_password_tests {
         let options = PasswordOptions::new().length(32);
         let password = generate_password_with_options(options).unwrap();
         assert_eq!(password.len(), 32);
-        assert!(password.chars().any(|c| c.is_lowercase()
-            || c.is_uppercase()
-            || c.is_ascii_digit()
-            || "!@#$%^&*()-_=+[]{};:,.<>?/|".contains(c)));
+        assert!(password
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || SPECIAL_CHARACTERS.contains(c)));
     }
 
     #[test]
@@ -1097,12 +1092,19 @@ mod generate_password_tests {
         let options = PasswordOptions::new()
             .length(30)
             .lowercase(-10) // EXACTLY 10
-            .uppercase(5); // AT LEAST 5
+            .uppercase(5) // AT LEAST 5
+            .digits(0); // NO digits
         let password = generate_password_with_options(options).unwrap();
 
         assert_eq!(password.len(), 30);
-        assert_eq!(password.chars().filter(|c| c.is_lowercase()).count(), 10);
-        assert!(password.chars().filter(|c| c.is_uppercase()).count() >= 5);
+        assert_eq!(
+            password.chars().filter(char::is_ascii_lowercase).count(),
+            10
+        );
+        assert!(password.chars().filter(char::is_ascii_uppercase).count() >= 5);
+        assert!(password
+            .chars()
+            .all(|c| c.is_ascii_alphabetic() || SPECIAL_CHARACTERS.contains(c)));
     }
 
     #[test]
@@ -1139,15 +1141,348 @@ mod generate_password_tests {
     }
 
     #[test]
-    fn test_generate_password_exact_ignores_length_param() {
-        // Test that exact mode ignores length parameter (KSM-782)
-        let options = PasswordOptions::new()
-            .length(10) // Length param should be IGNORED
-            .lowercase(-20); // EXACTLY 20 lowercase
+    fn test_generate_password_extends_length_for_exact_counts_without_minimums() {
+        let options = PasswordOptions::new().length(10).lowercase(-20);
         let password = generate_password_with_options(options).unwrap();
 
-        // Password should be 20 chars (sum of exact counts), NOT 10
         assert_eq!(password.len(), 20);
-        assert_eq!(password.chars().filter(|c| c.is_lowercase()).count(), 20);
+        assert!(password.chars().all(|c| c.is_ascii_lowercase()));
+    }
+
+    const LOWER: &str = "abcdefghijklmnopqrstuvwxyz";
+    const UPPER: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    const DIGITS: &str = "0123456789";
+
+    fn assert_invalid_policy(options: PasswordOptions) {
+        assert!(matches!(
+            generate_password_with_options(options),
+            Err(KSMRError::PasswordCreationError(_))
+        ));
+    }
+
+    fn special_only_options(length: usize, alphabet: &str) -> PasswordOptions {
+        PasswordOptions::new()
+            .length(length)
+            .lowercase(0)
+            .uppercase(0)
+            .digits(0)
+            .special_characterset(alphabet.to_string())
+    }
+
+    fn assert_two_draws_can_repeat(options: impl Fn() -> PasswordOptions) {
+        let mut saw_repeat = false;
+        for _ in 0..64 {
+            let password = generate_password_with_options(options()).unwrap();
+            assert_eq!(password.len(), 2);
+            assert!(password.chars().all(|c| "!?".contains(c)));
+            saw_repeat |= password == "!!" || password == "??";
+        }
+        // Each pair can contain two copies of the same character.
+        assert!(saw_repeat, "no sample contained a repeated character");
+    }
+
+    #[test]
+    fn test_generate_password_required_draws_can_repeat() {
+        assert_two_draws_can_repeat(|| special_only_options(2, "!?").special_characters(2));
+    }
+
+    #[test]
+    fn test_generate_password_extra_draws_can_repeat() {
+        assert_two_draws_can_repeat(|| special_only_options(2, "!?"));
+    }
+
+    #[test]
+    fn test_generate_password_ignores_duplicate_custom_characters() {
+        // Repeated entries must not increase the chance of a character.
+        // A wide interval around half of the draws keeps the test stable.
+        let length = 4096;
+        let alphabet = "!!!!!?";
+        for (source, options) in [
+            (
+                "required",
+                special_only_options(length, alphabet).special_characters(4096),
+            ),
+            ("extra", special_only_options(length, alphabet)),
+        ] {
+            let password = generate_password_with_options(options).unwrap();
+            assert_eq!(password.len(), length);
+            assert!(password.chars().all(|c| alphabet.contains(c)));
+            let question_marks = password.chars().filter(|&c| c == '?').count();
+            assert!(
+                (length / 4..=3 * length / 4).contains(&question_marks),
+                "unexpected character distribution for {source} draws"
+            );
+        }
+    }
+
+    #[test]
+    fn test_generate_password_rejects_empty_required_alphabet() {
+        for count in [2, -2] {
+            assert_invalid_policy(
+                PasswordOptions::new()
+                    .length(8)
+                    .special_characters(count)
+                    .special_characterset(String::new()),
+            );
+        }
+    }
+
+    #[test]
+    fn test_generate_password_rejects_missing_extra_alphabet() {
+        assert_invalid_policy(special_only_options(8, "").lowercase(-2));
+    }
+
+    #[test]
+    fn test_generate_password_rejects_empty_result() {
+        assert_invalid_policy(special_only_options(8, "!?").special_characters(0));
+    }
+
+    #[test]
+    fn test_generate_password_rejects_overlapping_custom_alphabet() {
+        for alphabet in ["a!", "A!", "0!"] {
+            assert_invalid_policy(special_only_options(2, alphabet).special_characters(2));
+            assert_invalid_policy(special_only_options(2, alphabet));
+        }
+    }
+
+    #[test]
+    fn test_generate_password_rejects_disallowed_custom_characters() {
+        // Control characters and whitespace other than the ASCII space come first.
+        // Then come the first and last character of each default ignorable range.
+        // The last line adds some characters inside those ranges.
+        let rejected = concat!(
+            "\0\t\n\r\u{7F}\u{85}\u{A0}\u{1680}\u{2000}\u{200A}\u{2028}\u{2029}",
+            "\u{202F}\u{205F}\u{3000}",
+            "\u{AD}\u{34F}\u{61C}\u{115F}\u{1160}\u{17B4}\u{17B5}\u{180B}\u{180F}",
+            "\u{200B}\u{200F}\u{202A}\u{202E}\u{2060}\u{206F}\u{3164}\u{FE00}\u{FE0F}",
+            "\u{FEFF}\u{FFA0}\u{FFF0}\u{FFF8}\u{1BCA0}\u{1BCA3}\u{1D173}\u{1D17A}",
+            "\u{E0000}\u{E0FFF}\u{180E}\u{200D}\u{2066}\u{E0001}",
+        );
+        assert_eq!(rejected.chars().count(), 47);
+        for character in rejected.chars() {
+            let alphabet = format!("!{character}");
+            let code_point = format!("U+{:04X}", u32::from(character));
+            for options in [
+                special_only_options(2, &alphabet).special_characters(2),
+                special_only_options(2, &alphabet),
+            ] {
+                match generate_password_with_options(options) {
+                    Err(KSMRError::PasswordCreationError(message)) => {
+                        assert!(message.contains(&code_point), "{message}");
+                    }
+                    _ => panic!("the set check accepted {code_point}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_generate_password_accepts_ascii_symbols_and_space() {
+        let alphabet = " !\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~";
+        assert_eq!(alphabet.chars().count(), 33);
+        let options = special_only_options(64, alphabet).special_characters(8);
+        let password = generate_password_with_options(options).unwrap();
+        assert_eq!(password.chars().count(), 64);
+        assert!(password.chars().all(|c| alphabet.contains(c)));
+    }
+
+    #[test]
+    fn test_generate_password_accepts_visible_unicode_characters() {
+        // Visible characters, including characters next to rejected ranges.
+        for character in [
+            '\u{AC}', '\u{AE}', '\u{2010}', '\u{2030}', '\u{2070}', '\u{3165}', '\u{FFA1}',
+            '\u{FFFD}', 'é', '🙂',
+        ] {
+            let alphabet = format!("!{character}");
+            let options = special_only_options(8, &alphabet).special_characters(2);
+            let password = generate_password_with_options(options).unwrap();
+            assert_eq!(password.chars().count(), 8);
+            assert!(password.chars().all(|c| alphabet.contains(c)));
+        }
+    }
+
+    #[test]
+    fn test_generate_password_ignores_inactive_custom_alphabet() {
+        let alphabet = "aA0!";
+        for options in [
+            special_only_options(8, alphabet)
+                .lowercase(3)
+                .special_characters(0),
+            special_only_options(8, alphabet).lowercase(8),
+        ] {
+            let password = generate_password_with_options(options).unwrap();
+            assert_eq!(password.len(), 8);
+            assert!(password.chars().all(|c| c.is_ascii_lowercase()));
+        }
+    }
+
+    #[test]
+    fn test_generate_password_accepts_empty_optional_custom_alphabet() {
+        let password = generate_password_with_options(
+            PasswordOptions::new()
+                .length(8)
+                .special_characterset(String::new()),
+        )
+        .unwrap();
+        assert_eq!(password.len(), 8);
+        assert!(password.chars().all(|c| c.is_ascii_alphanumeric()));
+    }
+
+    #[test]
+    fn test_generate_password_counts_unicode_scalars() {
+        let alphabet = "é🙂";
+        let options = special_only_options(8, alphabet).special_characters(2);
+        let password = generate_password_with_options(options).unwrap();
+        assert_eq!(password.chars().count(), 8);
+        assert!(password.chars().all(|c| alphabet.contains(c)));
+    }
+
+    #[test]
+    fn test_generate_password_checks_length_limit() {
+        assert_eq!(
+            generate_password_with_options(PasswordOptions::new().length(4096))
+                .unwrap()
+                .len(),
+            4096
+        );
+        for length in [4097, usize::MAX] {
+            assert_invalid_policy(PasswordOptions::new().length(length));
+        }
+        assert_invalid_policy(special_only_options(4097, "!?").special_characters(-2));
+    }
+
+    #[test]
+    fn test_generate_password_checks_count_limits() {
+        let options = PasswordOptions::new()
+            .length(1)
+            .lowercase(-2048)
+            .uppercase(-2048);
+        let password = generate_password_with_options(options).unwrap();
+        assert_eq!(password.len(), 4096);
+        assert_eq!(
+            password.chars().filter(char::is_ascii_lowercase).count(),
+            2048
+        );
+        assert_eq!(
+            password.chars().filter(char::is_ascii_uppercase).count(),
+            2048
+        );
+        for count in [4097, -4097, i32::MAX, i32::MIN] {
+            assert_invalid_policy(PasswordOptions::new().lowercase(count));
+        }
+        assert_invalid_policy(PasswordOptions::new().lowercase(-2048).uppercase(-2049));
+    }
+
+    #[test]
+    fn test_generate_password_character_set_varies_between_calls() {
+        let mut distinct_sorted = std::collections::HashSet::new();
+        for _ in 0..50 {
+            let options = PasswordOptions::new()
+                .length(16)
+                .lowercase(4)
+                .uppercase(4)
+                .digits(4)
+                .special_characters(4);
+            let mut chars: Vec<char> = generate_password_with_options(options)
+                .unwrap()
+                .chars()
+                .collect();
+            chars.sort_unstable();
+            distinct_sorted.insert(chars.into_iter().collect::<String>());
+        }
+        assert!(
+            distinct_sorted.len() > 1,
+            "the password characters did not vary between calls"
+        );
+    }
+
+    #[test]
+    fn test_generate_password_draws_every_character_of_each_class() {
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..2000 {
+            let options = PasswordOptions::new()
+                .length(16)
+                .lowercase(4)
+                .uppercase(4)
+                .digits(4)
+                .special_characters(4);
+            seen.extend(generate_password_with_options(options).unwrap().chars());
+        }
+        for (name, class) in [
+            ("lowercase", LOWER),
+            ("uppercase", UPPER),
+            ("digits", DIGITS),
+            ("special", SPECIAL_CHARACTERS),
+        ] {
+            let missing: String = class.chars().filter(|c| !seen.contains(c)).collect();
+            assert!(
+                missing.is_empty(),
+                "{name} characters never drawn: {missing}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_generate_password_default_draws_from_all_classes() {
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..20 {
+            let password = generate_password().unwrap();
+            assert_eq!(password.len(), 32);
+            assert!(password
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || SPECIAL_CHARACTERS.contains(c)));
+            seen.extend(password.chars());
+        }
+        assert!(seen.iter().any(|c| LOWER.contains(*c)), "no lowercase");
+        assert!(seen.iter().any(|c| UPPER.contains(*c)), "no uppercase");
+        assert!(seen.iter().any(|c| DIGITS.contains(*c)), "no digits");
+        assert!(
+            seen.iter().any(|c| SPECIAL_CHARACTERS.contains(*c)),
+            "no special"
+        );
+    }
+
+    #[test]
+    fn test_generate_password_calls_are_distinct() {
+        let mut passwords = std::collections::HashSet::new();
+        for _ in 0..10_000 {
+            assert!(
+                passwords.insert(generate_password().unwrap()),
+                "two calls returned the same password"
+            );
+        }
+    }
+
+    #[test]
+    fn test_generate_password_class_positions_vary() {
+        // Each call has 24 possible class orders. In 2000 calls, the chance that
+        // one order never appears is below 1e-35.
+        let mut orders = std::collections::HashSet::new();
+        for _ in 0..2000 {
+            let options = PasswordOptions::new()
+                .length(4)
+                .lowercase(-1)
+                .uppercase(-1)
+                .digits(-1)
+                .special_characters(-1);
+            let order: String = generate_password_with_options(options)
+                .unwrap()
+                .chars()
+                .map(|c| match c {
+                    'a'..='z' => 'l',
+                    'A'..='Z' => 'u',
+                    '0'..='9' => 'd',
+                    _ => 's',
+                })
+                .collect();
+            orders.insert(order);
+        }
+        assert_eq!(orders.len(), 24, "some class orders never appeared");
+    }
+
+    #[test]
+    fn test_special_characters_matches_other_sdks() {
+        assert_eq!(SPECIAL_CHARACTERS, "\"!@#$%()+;<>=?[]{}^.,");
+        assert_eq!(SPECIAL_CHARACTERS.chars().count(), 21);
     }
 }
