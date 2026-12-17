@@ -72,9 +72,6 @@ pub const SPECIAL_CHARACTERS: &str = "\"!@#$%()+;<>=?[]{}^.,";
 /// Default password length.
 pub const DEFAULT_PASSWORD_LENGTH: usize = 32;
 
-#[cfg(feature = "password-gen")]
-const MAX_PASSWORD_LENGTH: usize = 4096;
-
 /// Converts a string representation of truth to a boolean value.
 ///
 /// The function accepts string values that represent true or false:
@@ -1395,15 +1392,14 @@ fn is_rejected_special_character(character: char) -> bool {
 #[cfg(feature = "password-gen")]
 /// Generate a password with the specified options.
 ///
-/// The output length must be 4096 characters (Unicode scalar values) or fewer.
 /// If you set all four counts to `0` or negative values, the generator ignores the
 /// requested length. The sum of the absolute values of the counts sets the output
 /// length. If all four counts are `0`, the function returns an error.
 ///
-/// For other options, the requested length must also be 4096 characters or fewer.
-/// The output length is the larger of the requested length and the sum of the
-/// absolute values of the counts. If any count is positive, that sum must not be
-/// more than the requested length.
+/// For other options, the output length is the larger of the requested length and
+/// the sum of the absolute values of the counts. If any count is positive, that
+/// sum must not be more than the requested length.
+/// In all modes, the sum must not exceed [`i32::MAX`].
 ///
 /// The generator draws each character independently with replacement.
 ///
@@ -1424,8 +1420,9 @@ fn is_rejected_special_character(character: char) -> bool {
 ///
 /// # Errors
 ///
-/// Return [`KSMRError::PasswordCreationError`] if the options are not valid
-/// or if the generator cannot get random data from the operating system.
+/// Return [`KSMRError::PasswordCreationError`] if the options are not valid,
+/// if the generator cannot reserve memory for the password, or if it cannot get
+/// random data from the operating system.
 pub fn generate_password_with_options(options: PasswordOptions) -> Result<String, KSMRError> {
     let specified_counts = [
         options.lowercase,
@@ -1436,16 +1433,9 @@ pub fn generate_password_with_options(options: PasswordOptions) -> Result<String
     let all_exact = specified_counts
         .iter()
         .all(|count| count.is_some_and(|v| v <= 0));
-    if !all_exact && options.length > MAX_PASSWORD_LENGTH {
-        return Err(KSMRError::PasswordCreationError(format!(
-            "The requested password length exceeds {MAX_PASSWORD_LENGTH} characters."
-        )));
-    }
 
     let count_limit_error = || {
-        KSMRError::PasswordCreationError(format!(
-            "The specified character counts exceed {MAX_PASSWORD_LENGTH} characters."
-        ))
+        KSMRError::PasswordCreationError("The specified character counts are out of range.".into())
     };
     let mut required_counts = [0; 4];
     let mut total_specified = 0_usize;
@@ -1454,7 +1444,7 @@ pub fn generate_password_with_options(options: PasswordOptions) -> Result<String
             .map_err(|_| count_limit_error())?;
         total_specified = total_specified
             .checked_add(*required)
-            .filter(|&total| total <= MAX_PASSWORD_LENGTH)
+            .filter(|&total| total <= i32::MAX as usize)
             .ok_or_else(count_limit_error)?;
     }
 
@@ -1538,10 +1528,16 @@ pub fn generate_password_with_options(options: PasswordOptions) -> Result<String
         );
     }
 
+    let allocation_error =
+        || KSMRError::PasswordCreationError("Cannot reserve memory for the password.".into());
+    let mut password = Vec::new();
+    password
+        .try_reserve_exact(target_length)
+        .map_err(|_| allocation_error())?;
+
     let mut rng = StdRng::from_rng(OsRng).map_err(|_| {
         KSMRError::PasswordCreationError("Cannot get random data from the operating system.".into())
     })?;
-    let mut password = Vec::with_capacity(target_length);
     let pools = required_counts
         .into_iter()
         .zip(classes)
@@ -1556,7 +1552,13 @@ pub fn generate_password_with_options(options: PasswordOptions) -> Result<String
     }
     password.shuffle(&mut rng);
 
-    Ok(password.into_iter().collect())
+    let byte_length = password.iter().map(|character| character.len_utf8()).sum();
+    let mut result = String::new();
+    result
+        .try_reserve_exact(byte_length)
+        .map_err(|_| allocation_error())?;
+    result.extend(password);
+    Ok(result)
 }
 
 #[cfg(feature = "password-gen")]
@@ -1567,8 +1569,8 @@ pub fn generate_password_with_options(options: PasswordOptions) -> Result<String
 ///
 /// # Errors
 ///
-/// Return [`KSMRError::PasswordCreationError`] if the generator cannot get random data
-/// from the operating system.
+/// Return [`KSMRError::PasswordCreationError`] if the generator cannot reserve memory
+/// for the password or get random data from the operating system.
 pub fn generate_password() -> Result<String, KSMRError> {
     generate_password_with_options(PasswordOptions::new())
 }

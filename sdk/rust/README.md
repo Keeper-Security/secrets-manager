@@ -472,10 +472,10 @@ If you set all four counts to `0` or negative values, the generator ignores the 
 It sets the output length to the sum of the absolute values of the counts.
 It returns an error if you set all four counts to `0`.
 
-In other modes, the requested length must be 4096 characters or fewer.
-The output length is the larger of the requested length and the sum of the absolute values of the counts.
+In other modes, the output length is the larger of the requested length and the sum of the absolute values of the counts.
 If any count is positive, that sum must not be more than the requested length.
-In all modes, the sum must be 4096 or less.
+In all modes, the sum must not be more than `i32::MAX`.
+The generator returns an error if it cannot reserve memory for the password.
 The generator returns an error if the options cannot produce a nonempty password.
 
 ### Password Fields

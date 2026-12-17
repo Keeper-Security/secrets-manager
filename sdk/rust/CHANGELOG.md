@@ -15,7 +15,6 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
-- Password generation limits the sum of the absolute values of the counts to 4096. It limits the requested length to 4096 characters unless all four counts are `0` or negative. In that case, it ignores the requested length.
 - The generator checks a custom special character set when it uses the set. The set must not contain ASCII letters, digits, control characters, or Unicode default ignorable characters. It can contain the ASCII space, but no other whitespace.
 
 ## [18.0.0]

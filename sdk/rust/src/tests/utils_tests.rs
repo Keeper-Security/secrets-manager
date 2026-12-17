@@ -1340,18 +1340,15 @@ mod generate_password_tests {
     }
 
     #[test]
-    fn test_generate_password_checks_length_limit() {
-        assert_eq!(
-            generate_password_with_options(PasswordOptions::new().length(4096))
-                .unwrap()
-                .len(),
-            4096
-        );
-        for length in [4097, usize::MAX] {
-            assert_invalid_policy(PasswordOptions::new().length(length));
-        }
-        assert_invalid_policy(PasswordOptions::new().length(4097).lowercase(-2));
-        assert_invalid_policy(special_only_options(4097, "!?").special_characters(2));
+    fn test_generate_password_accepts_length_above_4096() {
+        let options = PasswordOptions::new().length(4097);
+        let password = generate_password_with_options(options).unwrap();
+        assert_eq!(password.chars().count(), 4097);
+    }
+
+    #[test]
+    fn test_generate_password_rejects_length_that_cannot_fit() {
+        assert_invalid_policy(PasswordOptions::new().length(usize::MAX));
     }
 
     #[test]
@@ -1365,48 +1362,42 @@ mod generate_password_tests {
     }
 
     #[test]
-    fn test_generate_password_checks_exact_count_limits() {
-        let exact_counts_at_limit = || {
-            PasswordOptions::new()
-                .length(usize::MAX)
-                .lowercase(-2048)
-                .uppercase(-2048)
-                .digits(0)
-                .special_characters(0)
-        };
-        let password = generate_password_with_options(exact_counts_at_limit()).unwrap();
-        assert_eq!(password.len(), 4096);
+    fn test_generate_password_accepts_exact_counts_above_4096() {
+        let options = PasswordOptions::new()
+            .lowercase(-2048)
+            .uppercase(-2049)
+            .digits(0)
+            .special_characters(0);
+        let password = generate_password_with_options(options).unwrap();
+        assert_eq!(password.len(), 4097);
         assert_eq!(
             password.chars().filter(char::is_ascii_lowercase).count(),
             2048
         );
         assert_eq!(
             password.chars().filter(char::is_ascii_uppercase).count(),
-            2048
+            2049
         );
-        assert_invalid_policy(exact_counts_at_limit().digits(-1));
     }
 
     #[test]
-    fn test_generate_password_checks_count_limits() {
-        let options = PasswordOptions::new()
-            .length(1)
-            .lowercase(-2048)
-            .uppercase(-2048);
+    fn test_generate_password_accepts_minimum_count_above_4096() {
+        let options = PasswordOptions::new().length(4097).lowercase(4097);
         let password = generate_password_with_options(options).unwrap();
-        assert_eq!(password.len(), 4096);
-        assert_eq!(
-            password.chars().filter(char::is_ascii_lowercase).count(),
-            2048
+        assert_eq!(password.len(), 4097);
+        assert!(password.chars().all(|c| c.is_ascii_lowercase()));
+    }
+
+    #[test]
+    fn test_generate_password_rejects_counts_outside_supported_range() {
+        assert_invalid_policy(PasswordOptions::new().lowercase(i32::MIN));
+        assert_invalid_policy(
+            PasswordOptions::new()
+                .lowercase(-i32::MAX)
+                .uppercase(-1)
+                .digits(0)
+                .special_characters(0),
         );
-        assert_eq!(
-            password.chars().filter(char::is_ascii_uppercase).count(),
-            2048
-        );
-        for count in [4097, -4097, i32::MAX, i32::MIN] {
-            assert_invalid_policy(PasswordOptions::new().lowercase(count));
-        }
-        assert_invalid_policy(PasswordOptions::new().lowercase(-2048).uppercase(-2049));
     }
 
     #[test]
