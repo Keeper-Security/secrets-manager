@@ -454,7 +454,8 @@ Prefer ASCII symbols. Some systems normalize Unicode text, and that can change n
 
 ### Exact Character Counts
 
-Use negative values for exact counts and `0` to exclude a class.
+Use a positive count to set a minimum. Use a negative count to set an exact count.
+Use `0` to exclude a class.
 A class with a positive count or no count can fill the remaining length.
 
 ```rust
@@ -468,15 +469,23 @@ let options = PasswordOptions::new()
 let password = generate_password_with_options(options)?;
 ```
 
-If you set all four counts to `0` or negative values, the generator ignores the requested length.
-It sets the output length to the sum of the absolute values of the counts.
-It returns an error if you set all four counts to `0`.
+### Password Length
 
-In other modes, the output length is the larger of the requested length and the sum of the absolute values of the counts.
-If any count is positive, that sum must not be more than the requested length.
-In all modes, the sum must not be more than `i32::MAX`.
-The generator returns an error if it cannot reserve memory for the password.
-The generator returns an error if the options cannot produce a nonempty password.
+Use `PasswordOptions::length` to set the requested length in characters (Unicode scalar values), not bytes.
+Omit the length or set it to `0` to request the default length of 32 characters.
+
+The sum of the absolute values of the specified counts must not be more than `i32::MAX`.
+This limit applies to the counts, not the requested length.
+
+- If you set all four counts to `0` or negative values, the sum sets the output length.
+  The generator ignores the requested length. It returns an error if all four counts are `0`.
+- If any count is positive, the sum must not be more than the requested length.
+  The generator uses the requested length.
+- In other cases, the output length is the larger of the requested length and the sum.
+
+The generator can produce passwords longer than 4096 characters.
+It returns `KSMRError::PasswordCreationError` if the options cannot produce a nonempty password
+or if it cannot reserve memory for the password.
 
 ### Password Fields
 
