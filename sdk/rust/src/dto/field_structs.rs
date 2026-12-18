@@ -12,13 +12,13 @@
 
 use std::{collections::HashMap, fmt, str::FromStr};
 
-use serde::{Deserialize, Serialize};
+use serde::{de, Deserialize, Serialize};
 use serde_json::Error;
 use serde_json::Value;
 
 #[cfg(feature = "password-gen")]
-use crate::utils::PasswordOptions;
-use crate::{custom_error::KSMRError, enums::Country, enums::StandardFieldTypeEnum, utils};
+use crate::utils::{self, PasswordOptions};
+use crate::{custom_error::KSMRError, enums::Country, enums::StandardFieldTypeEnum};
 
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -79,10 +79,6 @@ fn default_empty_vector<T>() -> Vec<T> {
 
 fn default_empty_string() -> String {
     "".to_string()
-}
-
-fn default_empty_number() -> u8 {
-    0
 }
 
 fn default_empty_number_i32() -> i32 {
@@ -176,21 +172,188 @@ impl Login {
     }
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+/// Password complexity for a generated password field.
+///
+/// Each count sets a minimum number of characters from its class. A count of `0`
+/// excludes that class, unless all four counts are `0`. In that case, the generator
+/// uses all character classes. A `length` of `0` uses the default length of 32.
+#[derive(Serialize, Debug)]
 pub struct PasswordComplexity {
-    #[serde(default = "default_empty_number")]
     pub length: u8,
-    #[serde(default = "default_empty_number")]
     pub caps: u8,
-    #[serde(default = "default_empty_number")]
+    /// Read `lowercase` only when `lower` is absent. Treat a null `lowercase`
+    /// as absent. Write this count as `lower`.
     pub lower: u8,
-    #[serde(default = "default_empty_number")]
     pub digits: u8,
-    #[serde(default = "default_empty_number")]
     pub special: u8,
 }
 
+impl<'de> Deserialize<'de> for PasswordComplexity {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct PasswordComplexityVisitor;
+
+        impl<'de> de::Visitor<'de> for PasswordComplexityVisitor {
+            type Value = PasswordComplexity;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("struct PasswordComplexity")
+            }
+
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                Ok(PasswordComplexity {
+                    length: seq.next_element()?.unwrap_or_default(),
+                    caps: seq.next_element()?.unwrap_or_default(),
+                    lower: seq.next_element()?.unwrap_or_default(),
+                    digits: seq.next_element()?.unwrap_or_default(),
+                    special: seq.next_element()?.unwrap_or_default(),
+                })
+            }
+
+            fn visit_map<A: de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                // Keep only the count or an invalid marker until the map is complete.
+                enum LowercaseCount {
+                    Count(u8),
+                    Invalid,
+                }
+
+                impl<'de> Deserialize<'de> for LowercaseCount {
+                    fn deserialize<D: de::Deserializer<'de>>(
+                        deserializer: D,
+                    ) -> Result<Self, D::Error> {
+                        struct LowercaseCountVisitor;
+
+                        impl<'de> de::Visitor<'de> for LowercaseCountVisitor {
+                            type Value = LowercaseCount;
+
+                            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                                formatter.write_str("a lowercase count")
+                            }
+
+                            fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
+                                Ok(u8::try_from(value)
+                                    .map(LowercaseCount::Count)
+                                    .unwrap_or(LowercaseCount::Invalid))
+                            }
+
+                            fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
+                                Ok(u8::try_from(value)
+                                    .map(LowercaseCount::Count)
+                                    .unwrap_or(LowercaseCount::Invalid))
+                            }
+
+                            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                                Ok(LowercaseCount::Invalid)
+                            }
+
+                            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                                Ok(LowercaseCount::Invalid)
+                            }
+
+                            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                                Ok(LowercaseCount::Invalid)
+                            }
+
+                            fn visit_bytes<E: de::Error>(self, _: &[u8]) -> Result<Self::Value, E> {
+                                Ok(LowercaseCount::Invalid)
+                            }
+
+                            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                                Ok(LowercaseCount::Invalid)
+                            }
+
+                            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                                Ok(LowercaseCount::Invalid)
+                            }
+
+                            fn visit_some<D: de::Deserializer<'de>>(
+                                self,
+                                deserializer: D,
+                            ) -> Result<Self::Value, D::Error> {
+                                de::IgnoredAny::deserialize(deserializer)?;
+                                Ok(LowercaseCount::Invalid)
+                            }
+
+                            fn visit_newtype_struct<D: de::Deserializer<'de>>(
+                                self,
+                                deserializer: D,
+                            ) -> Result<Self::Value, D::Error> {
+                                self.visit_some(deserializer)
+                            }
+
+                            fn visit_seq<A: de::SeqAccess<'de>>(
+                                self,
+                                mut seq: A,
+                            ) -> Result<Self::Value, A::Error> {
+                                while seq.next_element::<de::IgnoredAny>()?.is_some() {}
+                                Ok(LowercaseCount::Invalid)
+                            }
+
+                            fn visit_map<A: de::MapAccess<'de>>(
+                                self,
+                                mut map: A,
+                            ) -> Result<Self::Value, A::Error> {
+                                while map.next_key::<de::IgnoredAny>()?.is_some() {
+                                    map.next_value::<de::IgnoredAny>()?;
+                                }
+                                Ok(LowercaseCount::Invalid)
+                            }
+                        }
+
+                        deserializer.deserialize_any(LowercaseCountVisitor)
+                    }
+                }
+
+                #[derive(Default, Deserialize)]
+                #[serde(default)]
+                struct Counts {
+                    length: u8,
+                    caps: u8,
+                    #[serde(deserialize_with = "read_lower")]
+                    lower: Option<u8>,
+                    digits: u8,
+                    special: u8,
+                    lowercase: Option<LowercaseCount>,
+                }
+
+                fn read_lower<'de, D: de::Deserializer<'de>>(
+                    deserializer: D,
+                ) -> Result<Option<u8>, D::Error> {
+                    u8::deserialize(deserializer).map(Some)
+                }
+
+                let counts = Counts::deserialize(de::value::MapAccessDeserializer::new(map))?;
+                let lower = match (counts.lower, counts.lowercase) {
+                    (Some(lower), _) | (None, Some(LowercaseCount::Count(lower))) => lower,
+                    (None, None) => 0,
+                    (None, Some(LowercaseCount::Invalid)) => {
+                        return Err(de::Error::custom(
+                            "Set lowercase to null or to an integer from 0 to 255.",
+                        ));
+                    }
+                };
+                Ok(PasswordComplexity {
+                    length: counts.length,
+                    caps: counts.caps,
+                    lower,
+                    digits: counts.digits,
+                    special: counts.special,
+                })
+            }
+        }
+
+        deserializer.deserialize_struct(
+            "PasswordComplexity",
+            &["length", "caps", "lower", "digits", "special"],
+            PasswordComplexityVisitor,
+        )
+    }
+}
+
 impl PasswordComplexity {
+    /// Create password complexity settings.
+    ///
+    /// A `None` length becomes 32, and a `None` count becomes `0`.
+    /// See [`PasswordComplexity`] for the meaning of `0`.
     pub fn new(
         length: Option<u8>,
         caps: Option<u8>,
@@ -244,6 +407,19 @@ impl std::fmt::Debug for KeyPair {
 }
 
 impl Password {
+    /// Create a password field.
+    ///
+    /// If `value` is empty and `enforce_generation` is `Some(true)`, generate a
+    /// password. Use the default options when `password_complexity` is `None`.
+    /// With explicit complexity, each count sets a minimum. A count of `0` excludes
+    /// that class, unless all four counts are `0`. In that case, the generator uses
+    /// all character classes.
+    ///
+    /// # Errors
+    ///
+    /// Return an error if `value` is empty and generation is disabled.
+    /// Return an error if the generator cannot satisfy the policy or get random
+    /// data from the operating system.
     #[allow(clippy::new_ret_no_self)]
     #[cfg(feature = "password-gen")]
     pub fn new(
@@ -254,32 +430,36 @@ impl Password {
         privacy_screen: Option<bool>,
         password_complexity: Option<PasswordComplexity>,
     ) -> Result<KeeperField, KSMRError> {
-        let password_value;
-        if value.is_empty() {
-            let enforce_generation_value = enforce_generation.unwrap_or_default();
-            if enforce_generation_value {
-                let pass_complexity = match password_complexity {
-                    Some(password_complexity) => password_complexity,
-                    None => PasswordComplexity::new(None, None, None, None, None),
-                };
-                let password_options = PasswordOptions::new()
-                    .digits(pass_complexity.digits.into())
-                    .length(pass_complexity.length.into())
-                    .lowercase(pass_complexity.lower.into())
-                    .uppercase(pass_complexity.caps.into())
-                    .special_characters(pass_complexity.special.into());
-                let generated_password_value =
-                    utils::generate_password_with_options(password_options)?;
-                password_value = Value::Array(vec![Value::String(generated_password_value)]);
-            } else {
-                return Err(KSMRError::RecordDataError("Password value is empty and enforce generation is false, please make one or other a true value".to_string()));
+        let password = if !value.is_empty() {
+            value
+        } else if enforce_generation.unwrap_or_default() {
+            match password_complexity {
+                None => utils::generate_password()?,
+                Some(complexity) => {
+                    let counts = [
+                        complexity.lower,
+                        complexity.caps,
+                        complexity.digits,
+                        complexity.special,
+                    ];
+                    let mut options = PasswordOptions::new().length(complexity.length.into());
+                    // If no count is positive, leave all classes unset to use all of them.
+                    if counts.iter().any(|&count| count > 0) {
+                        options = options
+                            .lowercase(complexity.lower.into())
+                            .uppercase(complexity.caps.into())
+                            .digits(complexity.digits.into())
+                            .special_characters(complexity.special.into());
+                    }
+                    utils::generate_password_with_options(options)?
+                }
             }
         } else {
-            password_value = Value::Array(vec![Value::String(value)]);
-        }
+            return Err(KSMRError::RecordDataError("Password value is empty and enforce generation is false, please make one or other a true value".to_string()));
+        };
 
         let mut keeper_field = KeeperField::new("password".to_string(), label);
-        keeper_field.value = password_value;
+        keeper_field.value = Value::Array(vec![Value::String(password)]);
         keeper_field.required = required.unwrap_or(false);
         keeper_field.privacy_screen = privacy_screen.unwrap_or(false);
 
@@ -3057,6 +3237,255 @@ mod tests {
     fn record_field_null_becomes_empty_array() {
         let v = field_value(Value::Null);
         assert_eq!(v, json!([]));
+    }
+
+    #[test]
+    fn password_complexity_reads_null_lowercase_as_absent() {
+        let input = r#"{"length":16,"caps":2,"lowercase":null,"digits":2,"special":0,"filter_characters":null}"#;
+        let complexity: PasswordComplexity = serde_json::from_str(input).unwrap();
+        assert_eq!(
+            serde_json::to_value(complexity).unwrap(),
+            json!({"length": 16, "caps": 2, "lower": 0, "digits": 2, "special": 0})
+        );
+    }
+
+    #[test]
+    fn password_complexity_reads_legacy_counts_and_defaults() {
+        for (input, expected) in [
+            ("{}", 0),
+            (r#"{"lowercase":0}"#, 0),
+            (r#"{"lowercase":1}"#, 1),
+            (r#"{"lowercase":255}"#, 255),
+        ] {
+            let complexity: PasswordComplexity = serde_json::from_str(input).unwrap();
+            assert_eq!(
+                serde_json::to_value(complexity).unwrap(),
+                json!({"length": 0, "caps": 0, "lower": expected, "digits": 0, "special": 0})
+            );
+        }
+    }
+
+    #[test]
+    fn password_complexity_prefers_lower_when_both_keys_are_present() {
+        for (input, expected) in [
+            (r#"{"lower":2,"lowercase":2}"#, 2),
+            (r#"{"lower":2,"lowercase":3}"#, 2),
+            (r#"{"lowercase":3,"lower":2}"#, 2),
+            (r#"{"lower":0,"lowercase":3}"#, 0),
+            (r#"{"lower":2,"lowercase":null}"#, 2),
+            (r#"{"lowercase":"unused","lower":2}"#, 2),
+        ] {
+            let complexity: PasswordComplexity = serde_json::from_str(input).unwrap();
+            assert_eq!(complexity.lower, expected);
+            let output = serde_json::to_value(complexity).unwrap();
+            assert_eq!(output["lower"], expected);
+            assert!(output.get("lowercase").is_none());
+        }
+    }
+
+    #[test]
+    fn password_complexity_rejects_invalid_lower_counts() {
+        for input in [
+            r#"{"lower":null}"#,
+            r#"{"lower":-1}"#,
+            r#"{"lower":256,"lowercase":2}"#,
+            r#"{"lowercase":2,"lower":null}"#,
+        ] {
+            assert!(serde_json::from_str::<PasswordComplexity>(input).is_err());
+        }
+    }
+
+    #[test]
+    fn password_complexity_ignores_invalid_legacy_counts_only_with_lower() {
+        for value in [
+            r#""2""#,
+            "true",
+            r#"{"items":[1,{"value":2}]}"#,
+            r#"[1,{"value":2}]"#,
+            "-1",
+            "2.0",
+            "2e0",
+            "256",
+            "18446744073709551616",
+        ] {
+            let input = format!(r#"{{"lowercase":{value}}}"#);
+            let error = serde_json::from_str::<PasswordComplexity>(&input)
+                .err()
+                .unwrap();
+            assert!(error.to_string().contains("Set lowercase to null"));
+            for input in [
+                format!(r#"{{"lower":2,"lowercase":{value},"digits":3}}"#),
+                format!(r#"{{"lowercase":{value},"lower":2,"digits":3}}"#),
+            ] {
+                let complexity: PasswordComplexity = serde_json::from_str(&input).unwrap();
+                assert_eq!(complexity.lower, 2);
+                assert_eq!(complexity.digits, 3);
+            }
+        }
+    }
+
+    #[test]
+    fn password_complexity_rejects_duplicate_fields_and_invalid_json() {
+        for (input, key) in [
+            (r#"{"lower":1,"lower":2}"#, "lower"),
+            (r#"{"lowercase":1,"lowercase":2}"#, "lowercase"),
+            (r#"{"lower":1,"lowercase":null,"lowercase":2}"#, "lowercase"),
+            (r#"{"digits":1,"digits":2}"#, "digits"),
+        ] {
+            let error = serde_json::from_str::<PasswordComplexity>(input)
+                .err()
+                .unwrap();
+            assert!(error
+                .to_string()
+                .contains(&format!("duplicate field `{key}`")));
+        }
+        assert!(serde_json::from_str::<PasswordComplexity>(
+            r#"{"lower":2,"lowercase":{"items":[1,]}}"#
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn password_complexity_preserves_positional_input() {
+        let complexity: PasswordComplexity = serde_json::from_str("[16,2,3,4,5]").unwrap();
+        assert_eq!(
+            serde_json::to_value(complexity).unwrap(),
+            json!({"length": 16, "caps": 2, "lower": 3, "digits": 4, "special": 5})
+        );
+        let complexity: PasswordComplexity = serde_json::from_str("[16]").unwrap();
+        assert_eq!(
+            serde_json::to_value(complexity).unwrap(),
+            json!({"length": 16, "caps": 0, "lower": 0, "digits": 0, "special": 0})
+        );
+        assert!(serde_json::from_str::<PasswordComplexity>("[16,2,3,4,5,6]").is_err());
+    }
+}
+
+#[cfg(all(test, feature = "password-gen"))]
+mod password_generation_tests {
+    use super::*;
+    use crate::utils::SPECIAL_CHARACTERS;
+
+    #[test]
+    fn generates_with_default_options_when_complexity_is_absent() {
+        let field = Password::new(String::new(), None, None, Some(true), None, None).unwrap();
+
+        assert_eq!(field.field_type, "password");
+        let values = field.value.as_array().unwrap();
+        assert_eq!(values.len(), 1);
+        let password = values[0].as_str().unwrap();
+        assert_eq!(password.chars().count(), 32);
+        assert!(password
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || SPECIAL_CHARACTERS.contains(c)));
+    }
+
+    #[test]
+    fn generates_with_explicit_complexity() {
+        let complexity = PasswordComplexity::new(Some(16), None, Some(3), Some(2), None);
+        let field = Password::new(
+            String::new(),
+            None,
+            None,
+            Some(true),
+            None,
+            Some(complexity),
+        )
+        .unwrap();
+
+        let password = field.value[0].as_str().unwrap();
+        assert_eq!(password.chars().count(), 16);
+        assert!(password
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()));
+        assert!(password.chars().filter(char::is_ascii_lowercase).count() >= 3);
+        assert!(password.chars().filter(char::is_ascii_digit).count() >= 2);
+    }
+
+    #[test]
+    fn generates_with_lowercase_complexity_from_json() {
+        for policy in [
+            r#"{"length":16,"lowercase":16}"#,
+            r#"{"length":16,"lower":16}"#,
+        ] {
+            let complexity: PasswordComplexity = serde_json::from_str(policy).unwrap();
+            assert_eq!(complexity.lower, 16);
+            let serialized = serde_json::to_value(&complexity).unwrap();
+            assert_eq!(serialized["lower"].as_u64(), Some(16));
+            assert!(serialized.get("lowercase").is_none());
+
+            let field = Password::new(
+                String::new(),
+                None,
+                None,
+                Some(true),
+                None,
+                Some(complexity),
+            )
+            .unwrap();
+            let password = field.value[0].as_str().unwrap();
+            assert_eq!(password.chars().count(), 16);
+            assert!(password.chars().all(|c| c.is_ascii_lowercase()));
+        }
+    }
+
+    #[test]
+    fn rejects_lowercase_minimum_above_length_from_json() {
+        let complexity = serde_json::from_str(r#"{"length":8,"lowercase":9}"#).unwrap();
+        let result = Password::new(
+            String::new(),
+            None,
+            None,
+            Some(true),
+            None,
+            Some(complexity),
+        );
+
+        assert!(matches!(result, Err(KSMRError::PasswordCreationError(_))));
+    }
+
+    fn assert_uses_all_classes(complexity: impl Fn() -> PasswordComplexity, length: usize) {
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..40 {
+            let field = Password::new(
+                String::new(),
+                None,
+                None,
+                Some(true),
+                None,
+                Some(complexity()),
+            )
+            .unwrap();
+            let password = field.value[0].as_str().unwrap();
+            assert_eq!(password.chars().count(), length);
+            assert!(password
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || SPECIAL_CHARACTERS.contains(c)));
+            seen.extend(password.chars());
+        }
+        assert!(seen.iter().any(char::is_ascii_lowercase), "no lowercase");
+        assert!(seen.iter().any(char::is_ascii_uppercase), "no uppercase");
+        assert!(seen.iter().any(char::is_ascii_digit), "no digits");
+        assert!(
+            seen.iter().any(|&c| SPECIAL_CHARACTERS.contains(c)),
+            "no special"
+        );
+    }
+
+    #[test]
+    fn uses_all_classes_when_explicit_counts_are_zero() {
+        assert_uses_all_classes(
+            || PasswordComplexity::new(Some(16), Some(0), Some(0), Some(0), Some(0)),
+            16,
+        );
+    }
+
+    #[test]
+    fn uses_all_classes_when_complexity_sets_only_length() {
+        assert_uses_all_classes(
+            || PasswordComplexity::new(Some(20), None, None, None, None),
+            20,
+        );
     }
 }
 
