@@ -71,6 +71,10 @@ record = records.first
 puts "Password: #{record.password}"
 ```
 
+## Update transactions
+
+`update_secret_with_options` and `save_with_options` apply updates without a transaction type by default. To stage an update, set `transaction_type: 'general'` in `UpdateOptions`. Call `complete_transaction` to finalize the staged update. `update_secret` still stages and finalizes the update for you by default.
+
 ## Linked Credentials (PAM)
 
 PAM records can carry linked credentials. Request them with `request_links: true`, then use the typed `KeeperRecordLink` accessors returned by `record.get_links` (the raw entries remain available on `record.links`):

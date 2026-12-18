@@ -108,7 +108,6 @@ begin
 
       if file_uids_to_remove.any?
         update_options = KeeperSecretsManager::Dto::UpdateOptions.new(
-          transaction_type: 'general',
           links_to_remove: file_uids_to_remove
         )
 
