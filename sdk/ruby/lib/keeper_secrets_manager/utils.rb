@@ -16,6 +16,15 @@ module KeeperSecretsManager
         bytes.force_encoding('UTF-8')
       end
 
+      # Pad JSON with trailing spaces to at least 384 bytes and a multiple of 16 before AES-GCM. GCM does not hide the
+      # plaintext length, and the server rejects NSF (Keeper Drive) record data under 412 encrypted bytes (384 plus the
+      # 12-byte nonce and the 16-byte tag). JSON parsers ignore trailing whitespace.
+      def pad_aes_gcm(json)
+        padded_len = [384, json.bytesize].max
+        padded_len += 16 - (padded_len % 16) if (padded_len % 16).nonzero?
+        json + (' ' * (padded_len - json.bytesize))
+      end
+
       # Convert hash/object to JSON string
       def dict_to_json(obj)
         JSON.generate(obj)

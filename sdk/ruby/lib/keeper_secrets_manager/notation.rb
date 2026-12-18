@@ -186,7 +186,7 @@ module KeeperSecretsManager
 
         # Find matching file
         files = record.files.select do |f|
-          parameter == f.name || parameter == f.title || parameter == f.uid
+          [file_attr(f, 'name'), file_attr(f, 'title'), file_attr(f, 'fileUid')].include?(parameter)
         end
 
         raise NotationError, "No files match '#{parameter}'" if files.empty?
@@ -194,6 +194,15 @@ module KeeperSecretsManager
 
         # Return file object (downloading would be handled by the caller)
         files.first
+      end
+
+      # Read a file attribute from a decrypted file Hash or a KeeperFile
+      def file_attr(file, key)
+        if file.is_a?(Hash)
+          file[key]
+        else
+          { 'name' => file.name, 'title' => file.title, 'fileUid' => file.uid }[key]
+        end
       end
 
       # Handle field selector
