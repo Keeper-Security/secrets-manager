@@ -369,7 +369,7 @@ module KeeperSecretsManager
         create_secret_with_options(create_options, record_data)
       end
 
-      # Update existing secret with UpdateOptions
+      # Update a record. Set a transaction type to stage the update.
       def update_secret_with_options(record, update_options = nil)
         # Handle both record object and hash
         if record.is_a?(Dto::KeeperRecord)
@@ -1804,7 +1804,6 @@ module KeeperSecretsManager
         payload.revision = revision
 
         if update_options
-          # nil clears UpdatePayload's 'general' default (BasePayload#to_h skips nil fields).
           payload.transaction_type = update_options.transaction_type
 
           # Handle links_to_remove
@@ -1821,7 +1820,6 @@ module KeeperSecretsManager
             end
           end
         end
-        # When update_options is nil: UpdatePayload keeps its default 'general' from #initialize.
 
         # Encrypt record data
         json_data = Utils.dict_to_json(record_data)
