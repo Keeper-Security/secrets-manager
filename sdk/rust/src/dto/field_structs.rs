@@ -210,11 +210,97 @@ impl<'de> Deserialize<'de> for PasswordComplexity {
             }
 
             fn visit_map<A: de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
-                #[derive(Deserialize)]
-                #[serde(untagged)]
+                // Keep only the count or an invalid marker until the map is complete.
                 enum LowercaseCount {
                     Count(u8),
-                    Invalid(de::IgnoredAny),
+                    Invalid,
+                }
+
+                impl<'de> Deserialize<'de> for LowercaseCount {
+                    fn deserialize<D: de::Deserializer<'de>>(
+                        deserializer: D,
+                    ) -> Result<Self, D::Error> {
+                        struct LowercaseCountVisitor;
+
+                        impl<'de> de::Visitor<'de> for LowercaseCountVisitor {
+                            type Value = LowercaseCount;
+
+                            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                                formatter.write_str("a lowercase count")
+                            }
+
+                            fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
+                                Ok(u8::try_from(value)
+                                    .map(LowercaseCount::Count)
+                                    .unwrap_or(LowercaseCount::Invalid))
+                            }
+
+                            fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
+                                Ok(u8::try_from(value)
+                                    .map(LowercaseCount::Count)
+                                    .unwrap_or(LowercaseCount::Invalid))
+                            }
+
+                            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                                Ok(LowercaseCount::Invalid)
+                            }
+
+                            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                                Ok(LowercaseCount::Invalid)
+                            }
+
+                            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                                Ok(LowercaseCount::Invalid)
+                            }
+
+                            fn visit_bytes<E: de::Error>(self, _: &[u8]) -> Result<Self::Value, E> {
+                                Ok(LowercaseCount::Invalid)
+                            }
+
+                            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                                Ok(LowercaseCount::Invalid)
+                            }
+
+                            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                                Ok(LowercaseCount::Invalid)
+                            }
+
+                            fn visit_some<D: de::Deserializer<'de>>(
+                                self,
+                                deserializer: D,
+                            ) -> Result<Self::Value, D::Error> {
+                                de::IgnoredAny::deserialize(deserializer)?;
+                                Ok(LowercaseCount::Invalid)
+                            }
+
+                            fn visit_newtype_struct<D: de::Deserializer<'de>>(
+                                self,
+                                deserializer: D,
+                            ) -> Result<Self::Value, D::Error> {
+                                self.visit_some(deserializer)
+                            }
+
+                            fn visit_seq<A: de::SeqAccess<'de>>(
+                                self,
+                                mut seq: A,
+                            ) -> Result<Self::Value, A::Error> {
+                                while seq.next_element::<de::IgnoredAny>()?.is_some() {}
+                                Ok(LowercaseCount::Invalid)
+                            }
+
+                            fn visit_map<A: de::MapAccess<'de>>(
+                                self,
+                                mut map: A,
+                            ) -> Result<Self::Value, A::Error> {
+                                while map.next_key::<de::IgnoredAny>()?.is_some() {
+                                    map.next_value::<de::IgnoredAny>()?;
+                                }
+                                Ok(LowercaseCount::Invalid)
+                            }
+                        }
+
+                        deserializer.deserialize_any(LowercaseCountVisitor)
+                    }
                 }
 
                 #[derive(Default, Deserialize)]
@@ -239,7 +325,7 @@ impl<'de> Deserialize<'de> for PasswordComplexity {
                 let lower = match (counts.lower, counts.lowercase) {
                     (Some(lower), _) | (None, Some(LowercaseCount::Count(lower))) => lower,
                     (None, None) => 0,
-                    (None, Some(LowercaseCount::Invalid(de::IgnoredAny))) => {
+                    (None, Some(LowercaseCount::Invalid)) => {
                         return Err(de::Error::custom(
                             "Set lowercase to null or to an integer from 0 to 255.",
                         ));
@@ -3164,6 +3250,22 @@ mod tests {
     }
 
     #[test]
+    fn password_complexity_reads_legacy_counts_and_defaults() {
+        for (input, expected) in [
+            ("{}", 0),
+            (r#"{"lowercase":0}"#, 0),
+            (r#"{"lowercase":1}"#, 1),
+            (r#"{"lowercase":255}"#, 255),
+        ] {
+            let complexity: PasswordComplexity = serde_json::from_str(input).unwrap();
+            assert_eq!(
+                serde_json::to_value(complexity).unwrap(),
+                json!({"length": 0, "caps": 0, "lower": expected, "digits": 0, "special": 0})
+            );
+        }
+    }
+
+    #[test]
     fn password_complexity_prefers_lower_when_both_keys_are_present() {
         for (input, expected) in [
             (r#"{"lower":2,"lowercase":2}"#, 2),
@@ -3186,12 +3288,61 @@ mod tests {
         for input in [
             r#"{"lower":null}"#,
             r#"{"lower":-1}"#,
-            r#"{"lowercase":"2"}"#,
-            r#"{"lowercase":{"value":2}}"#,
-            r#"{"lowercase":256}"#,
+            r#"{"lower":256,"lowercase":2}"#,
+            r#"{"lowercase":2,"lower":null}"#,
         ] {
             assert!(serde_json::from_str::<PasswordComplexity>(input).is_err());
         }
+    }
+
+    #[test]
+    fn password_complexity_ignores_invalid_legacy_counts_only_with_lower() {
+        for value in [
+            r#""2""#,
+            "true",
+            r#"{"items":[1,{"value":2}]}"#,
+            r#"[1,{"value":2}]"#,
+            "-1",
+            "2.0",
+            "2e0",
+            "256",
+            "18446744073709551616",
+        ] {
+            let input = format!(r#"{{"lowercase":{value}}}"#);
+            let error = serde_json::from_str::<PasswordComplexity>(&input)
+                .err()
+                .unwrap();
+            assert!(error.to_string().contains("Set lowercase to null"));
+            for input in [
+                format!(r#"{{"lower":2,"lowercase":{value},"digits":3}}"#),
+                format!(r#"{{"lowercase":{value},"lower":2,"digits":3}}"#),
+            ] {
+                let complexity: PasswordComplexity = serde_json::from_str(&input).unwrap();
+                assert_eq!(complexity.lower, 2);
+                assert_eq!(complexity.digits, 3);
+            }
+        }
+    }
+
+    #[test]
+    fn password_complexity_rejects_duplicate_fields_and_invalid_json() {
+        for (input, key) in [
+            (r#"{"lower":1,"lower":2}"#, "lower"),
+            (r#"{"lowercase":1,"lowercase":2}"#, "lowercase"),
+            (r#"{"lower":1,"lowercase":null,"lowercase":2}"#, "lowercase"),
+            (r#"{"digits":1,"digits":2}"#, "digits"),
+        ] {
+            let error = serde_json::from_str::<PasswordComplexity>(input)
+                .err()
+                .unwrap();
+            assert!(error
+                .to_string()
+                .contains(&format!("duplicate field `{key}`")));
+        }
+        assert!(serde_json::from_str::<PasswordComplexity>(
+            r#"{"lower":2,"lowercase":{"items":[1,]}}"#
+        )
+        .is_err());
     }
 
     #[test]
