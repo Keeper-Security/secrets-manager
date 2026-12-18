@@ -2,257 +2,164 @@ require 'spec_helper'
 
 RSpec.describe KeeperSecretsManager::Utils do
   describe '.generate_password' do
-    describe 'basic functionality' do
-      it 'generates a password with default length of 64 characters' do
-        password = described_class.generate_password
-        expect(password.length).to eq(64)
-      end
+    let(:special_set) { '"!@#$%()+;<>=?[]{}^.,' }
+    let(:all_chars) { 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789' + special_set }
 
-      it 'generates a password with custom length' do
-        password = described_class.generate_password(length: 32)
-        expect(password.length).to eq(32)
-      end
+    def expect_fill_characters(chars, **counts)
+      allow(SecureRandom).to receive(:random_number) { |limit| limit - 1 }
+      allow(SecureRandom).to receive(:random_number).with(chars.length).and_return(*(0...chars.length))
 
-      it 'generates different passwords each time' do
-        password1 = described_class.generate_password
-        password2 = described_class.generate_password
-        expect(password1).not_to eq(password2)
-      end
+      password = described_class.generate_password(length: chars.length, **counts)
+      expect(password.chars).to match_array(chars.chars)
+    end
 
-      it 'returns a string' do
-        password = described_class.generate_password
-        expect(password).to be_a(String)
+    it 'generates a 32-character string by default' do
+      password = described_class.generate_password
+      expect(password).to be_a(String)
+      expect(password.length).to eq(32)
+    end
+
+    [1, 40, 256].each do |length|
+      it "uses the requested length of #{length} when there are no counts" do
+        expect(described_class.generate_password(length: length).length).to eq(length)
       end
     end
 
-    describe 'character type requirements' do
-      it 'includes at least the specified number of lowercase letters' do
-        password = described_class.generate_password(length: 20, lowercase: 5)
-        lowercase_count = password.scan(/[a-z]/).length
-        expect(lowercase_count).to be >= 5
-      end
-
-      it 'includes at least the specified number of uppercase letters' do
-        password = described_class.generate_password(length: 20, uppercase: 5)
-        uppercase_count = password.scan(/[A-Z]/).length
-        expect(uppercase_count).to be >= 5
-      end
-
-      it 'includes at least the specified number of digits' do
-        password = described_class.generate_password(length: 20, digits: 5)
-        digit_count = password.scan(/[0-9]/).length
-        expect(digit_count).to be >= 5
-      end
-
-      it 'includes at least the specified number of special characters' do
-        password = described_class.generate_password(length: 20, special_characters: 5)
-        special_count = password.scan(/[!@#$%^&*()\-_+=\[\]{}|;:,.<>?]/).length
-        expect(special_count).to be >= 5
-      end
-
-      it 'satisfies all minimum requirements simultaneously' do
-        password = described_class.generate_password(
-          length: 30,
-          lowercase: 3,
-          uppercase: 3,
-          digits: 3,
-          special_characters: 3
-        )
-
-        expect(password.length).to eq(30)
-        expect(password.scan(/[a-z]/).length).to be >= 3
-        expect(password.scan(/[A-Z]/).length).to be >= 3
-        expect(password.scan(/[0-9]/).length).to be >= 3
-        expect(password.scan(/[!@#$%^&*()\-_+=\[\]{}|;:,.<>?]/).length).to be >= 3
-      end
+    it 'uses all groups when their counts are omitted' do
+      expect_fill_characters(all_chars)
     end
 
-    describe 'character distribution' do
-      it 'shuffles characters randomly (not grouped by type)' do
-        # Generate password where minimums equal total length
-        password = described_class.generate_password(
-          length: 12,
-          lowercase: 3,
-          uppercase: 3,
-          digits: 3,
-          special_characters: 3
-        )
-
-        # Check that character types are not all grouped together
-        # (This is probabilistic, but should pass with high confidence)
-        # We'll check that lowercase letters aren't all in first 3 positions
-        first_three = password[0..2]
-        all_lowercase = first_three.chars.all? { |c| c =~ /[a-z]/ }
-
-        # With proper shuffling, probability of all lowercase in first 3 is very low
-        # For a single test run, we'll just verify the password is valid
-        expect(password.length).to eq(12)
-        expect(password.scan(/[a-z]/).length).to be >= 3
-      end
-
-      it 'uses all character types when no minimums specified' do
-        # Generate large password with defaults - should contain variety
-        password = described_class.generate_password(length: 100)
-
-        # With 100 random characters from all types, very likely to have all types
-        has_lowercase = password =~ /[a-z]/
-        has_uppercase = password =~ /[A-Z]/
-        has_digit = password =~ /[0-9]/
-        has_special = password =~ /[!@#$%^&*()\-_+=\[\]{}|;:,.<>?]/
-
-        expect(has_lowercase).to be_truthy
-        expect(has_uppercase).to be_truthy
-        expect(has_digit).to be_truthy
-        expect(has_special).to be_truthy
-      end
+    it 'uses the default special character set when all other groups have zero counts' do
+      expect_fill_characters(special_set, lowercase: 0, uppercase: 0, digits: 0, special_characters: nil)
     end
 
-    describe 'edge cases' do
-      it 'generates password when minimums sum exactly to length' do
-        password = described_class.generate_password(
-          length: 8,
-          lowercase: 2,
-          uppercase: 2,
-          digits: 2,
-          special_characters: 2
-        )
+    it 'excludes digits when their count is zero' do
+      password = described_class.generate_password(length: 40, digits: 0)
+      expect(password.length).to eq(40)
+      expect(password).not_to match(/[0-9]/)
+    end
 
+    it 'uses all groups when all counts are zero' do
+      expect_fill_characters(all_chars, lowercase: 0, uppercase: 0, digits: 0, special_characters: 0)
+    end
+
+    it 'satisfies the minimum count for each group' do
+      password = described_class.generate_password(length: 30, lowercase: 2, uppercase: 3, digits: 4,
+                                                   special_characters: 5)
+      expect(password.length).to eq(30)
+      expect(password.count('a-z')).to be >= 2
+      expect(password.count('A-Z')).to be >= 3
+      expect(password.count('0-9')).to be >= 4
+      expect(password.count(special_set)).to be >= 5
+    end
+
+    it 'fills from a group with a positive count when no other groups are available' do
+      password = described_class.generate_password(length: 12, lowercase: 0, uppercase: 0, digits: 2,
+                                                   special_characters: 0)
+      expect(password).to match(/\A[0-9]{12}\z/)
+    end
+
+    it 'keeps a negative special character count exact when other counts are omitted' do
+      allow(SecureRandom).to receive(:random_number) { |limit| limit - 1 }
+      password = described_class.generate_password(length: 40, special_characters: -3)
+
+      expect(password.length).to eq(40)
+      expect(password.count(special_set)).to eq(3)
+    end
+
+    it 'keeps a negative count exact when another group has a positive count' do
+      allow(SecureRandom).to receive(:random_number).and_return(0)
+      password = described_class.generate_password(length: 12, lowercase: -2, uppercase: 1, digits: 0,
+                                                   special_characters: 0)
+      expect(password.count('a-z')).to eq(2)
+      expect(password.count('A-Z')).to eq(10)
+    end
+
+    it 'uses negative counts as minimums if all counts are nonpositive and cannot fill the password' do
+      allow(SecureRandom).to receive(:random_number).and_return(0)
+      password = described_class.generate_password(length: 20, lowercase: -3, uppercase: -2, digits: 0,
+                                                   special_characters: 0)
+      expect(password.count('a-z')).to eq(18)
+      expect(password.count('A-Z')).to eq(2)
+      expect(password.length).to eq(20)
+    end
+
+    [7, 8].each do |length|
+      it "uses the full exact counts when they total 8 for a minimum length of #{length}" do
+        password = described_class.generate_password(length: length, lowercase: -1, uppercase: -2, digits: -3,
+                                                     special_characters: -2)
         expect(password.length).to eq(8)
-      end
-
-      it 'generates password with zero minimums' do
-        password = described_class.generate_password(
-          length: 20,
-          lowercase: 0,
-          uppercase: 0,
-          digits: 0,
-          special_characters: 0
-        )
-
-        expect(password.length).to eq(20)
-      end
-
-      it 'generates very short password' do
-        password = described_class.generate_password(length: 1)
-        expect(password.length).to eq(1)
-      end
-
-      it 'generates very long password' do
-        password = described_class.generate_password(length: 256)
-        expect(password.length).to eq(256)
+        expect(password.count('a-z')).to eq(1)
+        expect(password.count('A-Z')).to eq(2)
+        expect(password.count('0-9')).to eq(3)
+        expect(password.count(special_set)).to eq(2)
       end
     end
 
-    describe 'input validation' do
-      it 'raises error for negative length' do
-        expect do
-          described_class.generate_password(length: -1)
-        end.to raise_error(ArgumentError, /Length must be positive/)
+    it 'uses all required characters when positive counts exceed length' do
+      password = described_class.generate_password(length: 4, lowercase: 2, uppercase: 3)
+      expect(password.length).to eq(5)
+      expect(password.count('a-z')).to eq(2)
+      expect(password.count('A-Z')).to eq(3)
+    end
+
+    it 'replaces the special character set for both the required count and the fill' do
+      allow(SecureRandom).to receive(:random_number).and_return(0)
+      allow(SecureRandom).to receive(:random_number).with(2).and_return(0, 1, 0, 1, 0, 1)
+      password = described_class.generate_password(length: 6, lowercase: 0, uppercase: 0, digits: 0,
+                                                   special_characters: 2, special_characterset: '!?')
+      expect(password.chars).to match_array('!?!?!?'.chars)
+    end
+
+    it 'counts Unicode characters in a custom special character set' do
+      expect_fill_characters('!§', lowercase: 0, uppercase: 0, digits: 0, special_characterset: '!§')
+    end
+
+    it 'uses the available characters when the custom special character set is empty' do
+      password = described_class.generate_password(length: 32, special_characterset: '')
+      expect(password).to match(/\A[a-zA-Z0-9]{32}\z/)
+    end
+
+    it 'uses SecureRandom to select and shuffle characters' do
+      [[26, 0], [26, 1], [10, 2], [3, 1], [2, 0]].each do |limit, index|
+        expect(SecureRandom).to receive(:random_number).with(limit).ordered.and_return(index)
       end
 
-      it 'raises error for zero length' do
-        expect do
-          described_class.generate_password(length: 0)
-        end.to raise_error(ArgumentError, /Length must be positive/)
-      end
+      password = described_class.generate_password(length: 3, lowercase: 1, uppercase: 1, digits: 1)
+      expect(password).to eq('2aB')
+    end
 
-      it 'raises error for negative lowercase count' do
+    [0, -1].each do |length|
+      it "rejects an invalid length of #{length}" do
         expect do
-          described_class.generate_password(lowercase: -1)
-        end.to raise_error(ArgumentError, /Character counts must be non-negative/)
-      end
-
-      it 'raises error for negative uppercase count' do
-        expect do
-          described_class.generate_password(uppercase: -1)
-        end.to raise_error(ArgumentError, /Character counts must be non-negative/)
-      end
-
-      it 'raises error for negative digits count' do
-        expect do
-          described_class.generate_password(digits: -1)
-        end.to raise_error(ArgumentError, /Character counts must be non-negative/)
-      end
-
-      it 'raises error for negative special_characters count' do
-        expect do
-          described_class.generate_password(special_characters: -1)
-        end.to raise_error(ArgumentError, /Character counts must be non-negative/)
-      end
-
-      it 'raises error when minimums exceed length' do
-        expect do
-          described_class.generate_password(
-            length: 10,
-            lowercase: 5,
-            uppercase: 5,
-            digits: 5,
-            special_characters: 5
-          )
-        end.to raise_error(ArgumentError, /Sum of character minimums \(20\) cannot exceed password length \(10\)/)
-      end
-
-      it 'raises error when minimums barely exceed length' do
-        expect do
-          described_class.generate_password(
-            length: 10,
-            lowercase: 11
-          )
-        end.to raise_error(ArgumentError, /Sum of character minimums \(11\) cannot exceed password length \(10\)/)
+          described_class.generate_password(length: length)
+        end.to raise_error(ArgumentError, 'Length must be positive')
       end
     end
 
-    describe 'security properties' do
-      it 'uses all available lowercase characters' do
-        # Generate many short passwords, collect all lowercase chars used
-        chars_used = Set.new
-        100.times do
-          password = described_class.generate_password(length: 26, lowercase: 26)
-          chars_used.merge(password.scan(/[a-z]/))
-        end
-
-        # Should have used most/all lowercase letters
-        expect(chars_used.size).to be >= 20 # At least 20 out of 26
-      end
-
-      it 'produces a different password on each call' do
-        # A uniform random source can produce runs such as "aaaa", so this
-        # spec does not check for repeated characters.
-        passwords = 10.times.map { described_class.generate_password(length: 20) }
-
-        expect(passwords.uniq.length).to eq(10)
-      end
+    it 'rejects a length that is not an integer' do
+      expect do
+        described_class.generate_password(length: 1.5)
+      end.to raise_error(ArgumentError, 'Length must be an integer')
     end
 
-    describe 'compatibility with other SDKs' do
-      it 'matches JavaScript SDK default behavior' do
-        # JavaScript: generatePassword() -> 64 chars, all types
-        password = described_class.generate_password
-        expect(password.length).to eq(64)
-      end
+    it 'rejects a count that is not an integer or nil' do
+      expect do
+        described_class.generate_password(lowercase: 1.5)
+      end.to raise_error(ArgumentError, 'Character counts must be integers or nil')
+    end
 
-      it 'matches Python SDK parameter style' do
-        # Python: generate_password(length, lowercase, uppercase, digits, specialCharacters)
-        password = described_class.generate_password(
-          length: 32,
-          lowercase: 2,
-          uppercase: 2,
-          digits: 2,
-          special_characters: 2
-        )
-        expect(password.length).to eq(32)
-      end
+    it 'rejects a special character set that is not a string' do
+      expect do
+        described_class.generate_password(special_characterset: nil)
+      end.to raise_error(ArgumentError, 'Special character set must be a string')
+    end
 
-      it 'matches Java SDK CryptoUtils.generatePassword() style' do
-        # Java: CryptoUtils.generatePassword(64, 0, 0, 0, 0)
-        password = described_class.generate_password(
-          length: 64,
-          lowercase: 0,
-          uppercase: 0,
-          digits: 0,
-          special_characters: 0
-        )
-        expect(password.length).to eq(64)
+    [-1, 1].each do |count|
+      it "rejects an empty special character set with a count of #{count}" do
+        expect do
+          described_class.generate_password(special_characters: count, special_characterset: '')
+        end.to raise_error(ArgumentError, 'Special character set cannot be empty with a nonzero count')
       end
     end
   end
