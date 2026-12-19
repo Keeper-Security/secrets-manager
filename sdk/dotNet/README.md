@@ -4,6 +4,29 @@ For release history and changelog, see [CHANGELOG.md](CHANGELOG.md).
 
 For more information see our official documentation page https://docs.keeper.io/secrets-manager/secrets-manager/developer-sdk-library/.net-sdk
 
+### Federated (OIDC) clients
+
+A federated client has no private key. Keeper trusts tokens from one OIDC issuer, for one exact subject, instead. Examples are a GitHub Actions job or a Kubernetes ServiceAccount. The client's configuration has `"authType": "oauth"`, and each request carries a token from that issuer. Create the client in Keeper Commander with `secrets-manager client add --app <APP> --federated --oidc-issuer <ISS> --oidc-subject <SUB>`. It writes the configuration for you.
+
+The token's audience must be `https://<Keeper host>`, for example `https://keepersecurity.com`. Supply the token in one of these ways:
+
+- **`KSM_OIDC_TOKEN_FILE`** names a file that holds the token. The SDK reads the file before every request, so a token that is rotated in place is picked up. A Kubernetes projected ServiceAccount token is an example.
+- **`KSM_OIDC_TOKEN`** holds the token itself. The SDK reads it only when `KSM_OIDC_TOKEN_FILE` is not set. If `KSM_OIDC_TOKEN_FILE` is set but the file can't be read, the SDK throws. It does not fall back to `KSM_OIDC_TOKEN`.
+- **`SecretsManagerOptions.OidcTokenFunction`** is called before every request attempt, including retries. `SecretsManagerOptions.OidcToken` takes a fixed token. Either option takes precedence over the environment. Set one of them, not both.
+
+```csharp
+var storage = new InMemoryStorage(Environment.GetEnvironmentVariable("KSM_CONFIG")); // the federated config
+var options = new SecretsManagerOptions(storage)
+{
+    OidcTokenFunction = () => Task.FromResult(File.ReadAllText("/var/run/secrets/keeper.security/oidc/token")),
+};
+var secrets = await SecretsManagerClient.GetSecrets(options);
+```
+
+The token is encrypted with each request's transmission key and is never sent in the clear. The SDK never logs it. A token must be a signed JWT of at most 16384 characters. A configuration or token problem throws `KeeperOidcException` before any request. A server rejection throws `KeeperOidcRequestException`, which keeps the HTTP status and the server's error, names the token source, and adds a hint for the known causes. A custom `queryFunction` must send `EncryptedPayload.Authorization` as the `Authorization` header when it is set. A federated request has no signature.
+
+The configuration can be read-only, for example a mounted Secret. If the server moves the client to a different server key, the SDK keeps the new key id in memory and writes one warning to standard error.
+
 ### Throttled requests
 
 When the backend throttles a request, the SDK waits and sends the request again. A throttled request is an HTTP 429 or HTTP 403 response with the body `{"error":"throttled"}`.
