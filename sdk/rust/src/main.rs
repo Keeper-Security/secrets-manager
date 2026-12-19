@@ -20,6 +20,7 @@ pub mod dto;
 pub mod enums;
 pub mod helpers;
 pub mod keeper_globals;
+pub mod oidc;
 pub mod storage;
 pub mod tests;
 pub mod utils;

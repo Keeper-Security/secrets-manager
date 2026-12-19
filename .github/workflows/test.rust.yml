@@ -95,6 +95,7 @@ jobs:
           cargo test --all-features --test update_folder_keeps_metadata_tests
           cargo test --all-features --test nsf_is_drive_tests
           cargo test --all-features --test folder_compatibility_tests
+          cargo test --all-features --test oidc_tests
 
       - name: Run caching tests (serial execution required)
         run: cargo test --all-features --test caching_tests -- --test-threads=1

@@ -296,14 +296,15 @@ fn make_http_request(
         ))
         .unwrap(),
     );
-    headers.insert(
-        HeaderName::from_str("Authorization").unwrap(),
-        HeaderValue::from_str(&format!(
-            "Signature {}",
-            crate::utils::bytes_to_base64(&encrypted_payload.signature.to_bytes())
-        ))
-        .unwrap(),
-    );
+    headers.insert(HeaderName::from_str("Authorization").unwrap(), {
+        // A federated (OIDC) request carries `EncryptedBearer ...` here, not a signature.
+        let mut value =
+            HeaderValue::from_str(&encrypted_payload.authorization_header()).map_err(|_| {
+                KSMRError::HTTPError("The Authorization header value is not valid".to_string())
+            })?;
+        value.set_sensitive(true);
+        value
+    });
 
     // Make POST request
     let response = client

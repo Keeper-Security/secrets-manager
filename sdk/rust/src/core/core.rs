@@ -47,8 +47,10 @@ use crate::dto::{
 };
 use crate::helpers::get_servers;
 use crate::keeper_globals::{
-    BASE_THROTTLE_DELAY_SEC, KEEPER_SECRETS_MANAGER_SDK_CLIENT_ID, MAX_THROTTLE_RETRIES,
+    BASE_THROTTLE_DELAY_SEC, KEEPER_SECRETS_MANAGER_SDK_CLIENT_ID, MAX_KEY_ROTATION_RETRIES,
+    MAX_THROTTLE_RETRIES,
 };
+use crate::oidc::{self, OidcOptions, OidcSecret, OidcState, OidcTokenError, SharedOidcState};
 use crate::utils::{base64_to_bytes, bytes_to_base64, json_to_dict, string_to_bytes};
 use log::{debug, error, info, warn};
 use regex::Regex;
@@ -65,6 +67,10 @@ enum CachePolicy {
     AllowFallback,
     RequireLive,
 }
+
+/// A request ready to send: the transmission key, the encrypted payload, and, for a federated
+/// (OIDC) request, the name of the token source (used in error messages).
+type PreparedRequest = (TransmissionKey, EncryptedPayload, Option<&'static str>);
 
 /// Custom post function type for HTTP request injection (used for testing and mocking).
 ///
@@ -134,6 +140,34 @@ pub struct ClientOptions {
     pub server_public_key_id: Option<String>,
     cache: KSMCache,
     custom_post_function: Option<CustomPostFunction>,
+    oidc: OidcOptions,
+}
+
+// The one-time token, the OIDC token, and a proxy URL (which can hold a password) stay out of
+// the output.
+impl std::fmt::Debug for ClientOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted = |present: bool| if present { "[REDACTED]" } else { "" };
+        f.debug_struct("ClientOptions")
+            .field("token", &redacted(!self.token.is_empty()))
+            .field("insecure_skip_verify", &self.insecure_skip_verify)
+            .field(
+                "config",
+                &match &self.config {
+                    KvStoreType::File(_) => "File",
+                    KvStoreType::InMemory(_) => "InMemory",
+                    KvStoreType::None => "None",
+                },
+            )
+            .field("log_level", &self.log_level)
+            .field("hostname", &self.hostname)
+            .field("proxy_url", &self.proxy_url.as_ref().map(|_| "[REDACTED]"))
+            .field("server_public_key", &self.server_public_key.is_some())
+            .field("server_public_key_id", &self.server_public_key_id)
+            .field("custom_post_function", &self.custom_post_function.is_some())
+            .field("oidc", &self.oidc)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ClientOptions {
@@ -174,6 +208,7 @@ impl ClientOptions {
             server_public_key_id: None,
             cache,
             custom_post_function: None,
+            oidc: OidcOptions::default(),
         }
     }
     /// This function is used to create client options when token is involved - for FileKeyValueStorage
@@ -243,6 +278,43 @@ impl ClientOptions {
         self.custom_post_function = Some(std::sync::Arc::new(f));
     }
 
+    /// Sets a fixed OIDC token for a federated configuration (`authType` `"oauth"`).
+    ///
+    /// Use it for a token that outlives the client. For a short-lived or rotated token, use
+    /// [`ClientOptions::set_oidc_token_function`] or the `KSM_OIDC_TOKEN_FILE` environment
+    /// variable instead. The SDK ignores the token for any other configuration. Set this option
+    /// or the function option, not both. When neither is set, the SDK reads the file named by
+    /// `KSM_OIDC_TOKEN_FILE` before every request, then `KSM_OIDC_TOKEN`.
+    ///
+    /// The token must be a compact JWT. `Debug` output hides it.
+    pub fn set_oidc_token(&mut self, token: impl Into<String>) {
+        self.oidc.token = Some(OidcSecret::new(token.into()));
+    }
+
+    /// Sets a function that returns the OIDC token for a federated configuration (`authType`
+    /// `"oauth"`).
+    ///
+    /// The SDK calls it once for every request attempt, including the retries after a throttle
+    /// reply or a server key rotation, so it can return a fresh token each time. It must not
+    /// block for long. The SDK ignores it for any other configuration. Set this option or
+    /// [`ClientOptions::set_oidc_token`], not both.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use keeper_secrets_manager_core::core::ClientOptions;
+    /// use keeper_secrets_manager_core::enums::KvStoreType;
+    ///
+    /// let mut options = ClientOptions::new_client_options(KvStoreType::None);
+    /// options.set_oidc_token_function(|| std::fs::read_to_string("/var/run/secrets/oidc/token"));
+    /// ```
+    pub fn set_oidc_token_function<F, E>(&mut self, f: F)
+    where
+        F: Fn() -> Result<String, E> + Send + Sync + 'static,
+        E: Into<OidcTokenError>,
+    {
+        self.oidc.function = Some(std::sync::Arc::new(move || f().map_err(Into::into)));
+    }
+
     /// Sets the logging level for SDK operations.
     ///
     /// # Arguments
@@ -293,6 +365,7 @@ pub struct ClientOptionsBuilder {
     hostname: Option<String>,
     log_level: Level,
     insecure_skip_verify: Option<bool>,
+    oidc: OidcOptions,
 }
 
 impl ClientOptionsBuilder {
@@ -306,6 +379,7 @@ impl ClientOptionsBuilder {
             hostname: None,
             log_level: Level::Error,
             insecure_skip_verify: None,
+            oidc: OidcOptions::default(),
         }
     }
 
@@ -345,9 +419,27 @@ impl ClientOptionsBuilder {
         self
     }
 
+    /// Set a fixed OIDC token for a federated configuration. See
+    /// [`ClientOptions::set_oidc_token`].
+    pub fn oidc_token(mut self, token: &str) -> Self {
+        self.oidc.token = Some(OidcSecret::new(token.to_string()));
+        self
+    }
+
+    /// Set a function that returns the OIDC token for a federated configuration. The SDK calls
+    /// it once for every request attempt. See [`ClientOptions::set_oidc_token_function`].
+    pub fn oidc_token_function<F, E>(mut self, f: F) -> Self
+    where
+        F: Fn() -> Result<String, E> + Send + Sync + 'static,
+        E: Into<OidcTokenError>,
+    {
+        self.oidc.function = Some(std::sync::Arc::new(move || f().map_err(Into::into)));
+        self
+    }
+
     /// Consume the builder and produce a [`ClientOptions`].
     pub fn build(self) -> ClientOptions {
-        ClientOptions::new(
+        let mut options = ClientOptions::new(
             self.token,
             self.config,
             self.log_level,
@@ -355,11 +447,14 @@ impl ClientOptionsBuilder {
             self.insecure_skip_verify,
             self.proxy_url,
             self.cache,
-        )
+        );
+        options.oidc = self.oidc;
+        options
     }
 }
 
-const DEFAULT_KEY_ID: &str = "10";
+pub(crate) const DEFAULT_KEY_ID: &str = "10";
+const OIDC_OWNER_KEY_MISSING: &str = "The OIDC configuration has no appOwnerPublicKey. The SDK needs it to create a record in a classic shared folder or to upload a file.";
 const NOTATION_PREFIX: &str = "keeper";
 
 pub struct SecretsManager {
@@ -381,6 +476,10 @@ pub struct SecretsManager {
     /// tokio::spawn_blocking, which fails due to nested runtime conflicts.
     /// See: https://github.com/seanmonstar/reqwest/issues/1017
     http_client: Option<reqwest::blocking::Client>,
+    /// OIDC token options. Used only when the configuration is federated.
+    pub(crate) oidc_options: OidcOptions,
+    /// State of a federated client, shared by its clones.
+    pub(crate) oidc_state: SharedOidcState,
 }
 
 impl Clone for SecretsManager {
@@ -398,6 +497,8 @@ impl Clone for SecretsManager {
             default_post_for_test: self.default_post_for_test.clone(),
             custom_sleep_function: self.custom_sleep_function.clone(),
             http_client: self.http_client.clone(),
+            oidc_options: self.oidc_options.clone(),
+            oidc_state: self.oidc_state.clone(),
         }
     }
 }
@@ -470,9 +571,17 @@ impl SecretsManager {
             default_post_for_test: None,
             custom_sleep_function: None,
             http_client: None, // built after SSL/proxy config is resolved
+            oidc_options: std::mem::take(&mut client_options.oidc),
+            oidc_state: SharedOidcState::new(std::sync::Mutex::new(OidcState::default())),
         };
 
         let mut config = client_options.config;
+        // A federated client cannot redeem a one-time token. Refuse it before anything is
+        // written into the configuration.
+        let has_token_option = !client_options.token.trim().is_empty();
+        if has_token_option && !matches!(config, KvStoreType::None) {
+            Self::refuse_token_for_federated(&config)?;
+        }
         if matches!(config, KvStoreType::None) {
             if env::var("KSM_CONFIG").is_ok() {
                 // Create a new InMemoryKeyValueStorage instance
@@ -568,6 +677,29 @@ impl SecretsManager {
             config = KvStoreType::File(crate::storage::FileKeyValueStorage::new(None)?);
         }
 
+        // The same check for a configuration that was resolved above (KSM_CONFIG or the
+        // default file). Nothing has been written yet.
+        let federated = Self::detect_federated(&config)?;
+        if federated {
+            if has_token_option {
+                Self::refuse_token_for_federated(&config)?;
+            }
+            // A blank token counts as no token (the check above trims it). Drop what the token
+            // parse above took from the options, so nothing is written to this configuration.
+            secrets_manager.token.clear();
+            secrets_manager.hostname.clear();
+            secrets_manager.oidc_options.check_exclusive()?;
+            oidc::validate_federated_config(&config)?;
+            if config
+                .get(ConfigKeys::KeyOwnerPublicKey)?
+                .is_none_or(|key| key.trim().is_empty())
+            {
+                warn!("WARNING: The OIDC configuration has no appOwnerPublicKey. Reads work, but creating records in classic shared folders and uploading files will fail.");
+            }
+        } else if secrets_manager.oidc_options.any() {
+            warn!("An OIDC token option is set, but the configuration is not a federated (authType 'oauth') configuration. The SDK ignores the token and signs requests.");
+        }
+
         if !secrets_manager.token.is_empty() {
             config
                 .set(ConfigKeys::KeyClientKey, secrets_manager.token.clone())
@@ -600,7 +732,14 @@ impl SecretsManager {
                     ))
                 })?;
         }
-        if let Some(ref spk_id) = client_options.server_public_key_id {
+        if let (true, None, Some(spk_id)) = (
+            federated,
+            &client_options.server_public_key,
+            &client_options.server_public_key_id,
+        ) {
+            // The configuration may be read-only: keep the id in memory.
+            secrets_manager.keep_key_id_in_memory(&config, spk_id);
+        } else if let Some(ref spk_id) = client_options.server_public_key_id {
             config
                 .set(ConfigKeys::KeyServerPublicKeyId, spk_id.clone())
                 .map_err(|e| {
@@ -626,7 +765,17 @@ impl SecretsManager {
             .ok()
             .flatten()
             .is_some();
-        if server_public_key_id.is_none() {
+        if federated {
+            // The configuration may be read-only (a mounted Secret). Nothing is written to it
+            // here: a missing or unknown key id is replaced by the default in memory, for each
+            // request.
+            if server_public_key_id.is_none() {
+                debug!(
+                    "Federated configuration has no server public key id; using the default in memory: {}",
+                    DEFAULT_KEY_ID
+                );
+            }
+        } else if server_public_key_id.is_none() {
             debug!("Setting public key id to the default: {}", DEFAULT_KEY_ID);
             config
                 .set(ConfigKeys::KeyServerPublicKeyId, DEFAULT_KEY_ID.to_string())
@@ -654,7 +803,13 @@ impl SecretsManager {
         }
         secrets_manager.config = config.clone();
 
-        let mut sm = secrets_manager._init()?;
+        // A federated client is never bound and has no key pair to generate, so it skips the
+        // one-time token path of `_init`.
+        let mut sm = if federated {
+            secrets_manager
+        } else {
+            secrets_manager._init()?
+        };
 
         // Build a shared HTTP client once, outside any async runtime.
         // Reused for API calls and file downloads. Avoids constructing
@@ -671,6 +826,27 @@ impl SecretsManager {
         })?);
 
         Ok(sm)
+    }
+
+    /// Reports whether the configuration is federated. A malformed `authType` is an error. A
+    /// storage that cannot be read counts as not federated here: the steps that follow read the
+    /// storage again and report that error as they did before.
+    fn detect_federated(config: &KvStoreType) -> Result<bool, KSMRError> {
+        match oidc::is_federated_config(config) {
+            Err(error @ KSMRError::ConfigurationError(_)) => Err(error),
+            other => Ok(other.unwrap_or(false)),
+        }
+    }
+
+    /// Fails when a federated configuration meets a one-time token.
+    fn refuse_token_for_federated(config: &KvStoreType) -> Result<(), KSMRError> {
+        if Self::detect_federated(config)? {
+            return Err(KSMRError::ConfigurationError(
+                "a one-time access token cannot be used with a federated (authType 'oauth') configuration"
+                    .to_string(),
+            ));
+        }
+        Ok(())
     }
 
     /// Returns true if TLS certificate verification should be skipped.
@@ -947,6 +1123,11 @@ impl SecretsManager {
         query_options: Option<QueryOptions>,
     ) -> Result<GetPayload, KSMRError> {
         let client_version = KEEPER_SECRETS_MANAGER_SDK_CLIENT_ID.to_string();
+        // A federated client has no private key, and it is never bound: the request carries no
+        // public key. Check the configuration first, so a missing appKey is reported as such.
+        if oidc::is_federated_config(&storage)? {
+            oidc::validate_federated_config(&storage)?;
+        }
         let client_id = storage
             .get(crate::config_keys::ConfigKeys::KeyClientId)
             .map_err(|_| KSMRError::StorageError("Client ID not found".to_string()))?
@@ -1023,6 +1204,20 @@ impl SecretsManager {
         self.default_post_for_test = Some(post);
     }
 
+    /// Builds the `Authorization` header value: `Signature ...` for a signed request, or
+    /// `EncryptedBearer ...` for a federated one. It is marked sensitive, so HTTP client logs
+    /// show no value.
+    pub(crate) fn authorization_header_value(
+        payload: &EncryptedPayload,
+    ) -> Result<header::HeaderValue, KSMRError> {
+        let mut value =
+            header::HeaderValue::from_str(&payload.authorization_header()).map_err(|_| {
+                KSMRError::HTTPError("The Authorization header is not valid".to_string())
+            })?;
+        value.set_sensitive(true);
+        Ok(value)
+    }
+
     /// `_verify_ssl_certificates` is accepted for API compatibility but ignored;
     /// TLS verification is controlled by `verify_ssl_certs` set in `SecretsManager::new()`.
     pub fn post_function(
@@ -1037,12 +1232,7 @@ impl SecretsManager {
             return post(url, transmission_key, encrypted_payload_and_signature);
         }
 
-        let authorization_signature_string = format!(
-            "Signature {}",
-            bytes_to_base64(encrypted_payload_and_signature.signature.as_bytes())
-        );
-
-        let auth_string = authorization_signature_string.to_string();
+        let auth_value = Self::authorization_header_value(&encrypted_payload_and_signature)?;
         let gzip_deflate = "gzip, deflate".to_string();
         let transmission_key_for_header = bytes_to_base64(&transmission_key.encrypted_key);
         let transmission_key_header_name =
@@ -1075,7 +1265,7 @@ impl SecretsManager {
                 header::CONTENT_LENGTH,
                 encrypted_payload_and_signature.encrypted_payload.len(),
             )
-            .header(header::AUTHORIZATION, auth_string)
+            .header(header::AUTHORIZATION, auth_value)
             .header(transmission_key_header_name, transmission_key_for_header)
             .header(public_key_header_name, public_key_for_header)
             .header(gzip_header_name, gzip_deflate)
@@ -1099,11 +1289,11 @@ impl SecretsManager {
         Ok(ksm)
     }
 
-    fn encrypt_and_sign_payload(
-        storage: KvStoreType,
-        transmission_key: TransmissionKey,
+    /// Encrypts the request body with the transmission key.
+    fn encrypt_payload_body(
+        transmission_key: &TransmissionKey,
         payload: &dyn Payload,
-    ) -> Result<EncryptedPayload, KSMRError> {
+    ) -> Result<Vec<u8>, KSMRError> {
         validate_payload(payload)?;
 
         let payload_json_str = payload
@@ -1115,9 +1305,35 @@ impl SecretsManager {
 
         let payload_bytes = string_to_bytes(&payload_json_str);
 
-        let encrypted_payload =
-            CryptoUtils::encrypt_aes_gcm(&payload_bytes, &transmission_key.key, None)
-                .map_err(|err| KSMRError::CryptoError(err.to_string()))?;
+        CryptoUtils::encrypt_aes_gcm(&payload_bytes, &transmission_key.key, None)
+            .map_err(|err| KSMRError::CryptoError(err.to_string()))
+    }
+
+    /// Builds a federated (OIDC) request. A federated client has no private key, so nothing is
+    /// signed. The token is encrypted with this request's transmission key, with the same
+    /// AES-GCM routine as the body, and is never sent in the clear.
+    fn encrypt_federated_payload(
+        transmission_key: &TransmissionKey,
+        payload: &dyn Payload,
+        token: &str,
+    ) -> Result<EncryptedPayload, KSMRError> {
+        let encrypted_payload = Self::encrypt_payload_body(transmission_key, payload)?;
+        let encrypted_token =
+            CryptoUtils::encrypt_aes_gcm(token.as_bytes(), &transmission_key.key, None).map_err(
+                |_| KSMRError::CryptoError("error encrypting the OIDC token".to_string()),
+            )?;
+        Ok(EncryptedPayload::new_federated(
+            encrypted_payload,
+            format!("EncryptedBearer {}", bytes_to_base64(&encrypted_token)),
+        ))
+    }
+
+    fn encrypt_and_sign_payload(
+        storage: KvStoreType,
+        transmission_key: TransmissionKey,
+        payload: &dyn Payload,
+    ) -> Result<EncryptedPayload, KSMRError> {
+        let encrypted_payload = Self::encrypt_payload_body(&transmission_key, payload)?;
 
         let encrypted_key = transmission_key.encrypted_key.clone();
         let encrypted_payload_clone = encrypted_payload.clone();
@@ -1154,6 +1370,17 @@ impl SecretsManager {
         }
 
         Ok(EncryptedPayload::new(encrypted_payload, signature))
+    }
+
+    /// True if the reply body is the server's "use a different public key" reply.
+    fn is_key_rotation_reply(body: Option<&str>) -> bool {
+        body.and_then(|b| serde_json::from_str::<Value>(b).ok())
+            .is_some_and(|v| {
+                v.get("result_code")
+                    .or_else(|| v.get("error"))
+                    .and_then(|c| c.as_str())
+                    == Some("key")
+            })
     }
 
     fn handle_http_error(
@@ -1259,10 +1486,16 @@ impl SecretsManager {
                     _retry = true;
                     return Ok(_retry);
                 } else if keeper_public_keys.contains_key(&key_id) {
-                    let _ = self
-                        .config
-                        .set(ConfigKeys::KeyServerPublicKeyId, key_id.clone())
-                        .map_err(|err| KSMRError::StorageError(err.to_string()))?;
+                    if self.is_federated() {
+                        // The configuration can be read-only (a mounted Secret). When the new id
+                        // cannot be saved, the SDK keeps it in memory.
+                        self.remember_rotated_key_id(&key_id);
+                    } else {
+                        let _ = self
+                            .config
+                            .set(ConfigKeys::KeyServerPublicKeyId, key_id.clone())
+                            .map_err(|err| KSMRError::StorageError(err.to_string()))?;
+                    }
                     info!("Updated to use public key {}", key_id);
                     _retry = true;
                     return Ok(_retry);
@@ -1382,17 +1615,23 @@ impl SecretsManager {
         })
     }
 
-    fn prepare_signed_request(
-        &self,
-        payload: &dyn Payload,
-    ) -> Result<(TransmissionKey, EncryptedPayload), KSMRError> {
-        let transmission_key_id = self
-            .config
-            .get(ConfigKeys::KeyServerPublicKeyId)
-            .map_err(|e| KSMRError::StorageError(e.to_string()))?
-            .ok_or(KSMRError::StorageError(
-                "Error finding public key id in storage".to_string(),
-            ))?;
+    fn prepare_signed_request(&self, payload: &dyn Payload) -> Result<PreparedRequest, KSMRError> {
+        // Runs for every attempt of a request. A federated client resolves its token here too,
+        // so a retry never reuses a token that was rotated meanwhile.
+        let federated = self.federated()?;
+        if federated {
+            oidc::validate_federated_config(&self.config)?;
+        }
+        let transmission_key_id = if federated {
+            self.federated_server_key_id()?
+        } else {
+            self.config
+                .get(ConfigKeys::KeyServerPublicKeyId)
+                .map_err(|e| KSMRError::StorageError(e.to_string()))?
+                .ok_or(KSMRError::StorageError(
+                    "Error finding public key id in storage".to_string(),
+                ))?
+        };
         let custom_key = self
             .config
             .get(ConfigKeys::KeyServerPublicKey)
@@ -1401,19 +1640,23 @@ impl SecretsManager {
         let transmission_key =
             Self::generate_transmission_key(transmission_key_id.as_str(), custom_key.as_deref())
                 .map_err(|e| KSMRError::SecretManagerCreationError(e.to_string()))?;
+        if federated {
+            let (token, source) = self.oidc_options.resolve()?;
+            debug!("Using the OIDC token from {}", source);
+            let request = Self::encrypt_federated_payload(&transmission_key, payload, &token)?;
+            return Ok((transmission_key, request, Some(source)));
+        }
         let request =
             Self::encrypt_and_sign_payload(self.config.clone(), transmission_key.clone(), payload)
                 .map_err(|e| KSMRError::SecretManagerCreationError(e.to_string()))?;
-        Ok((transmission_key, request))
+        Ok((transmission_key, request, None))
     }
 
     fn post_query_with_request_builder(
         &mut self,
         path: &str,
         cache_policy: CachePolicy,
-        mut build_request: impl FnMut(
-            &mut Self,
-        ) -> Result<(TransmissionKey, EncryptedPayload), KSMRError>,
+        mut build_request: impl FnMut(&mut Self) -> Result<PreparedRequest, KSMRError>,
     ) -> Result<Vec<u8>, KSMRError> {
         let keeper_server = get_servers(self.hostname.clone(), self.config.clone())
             .map_err(|e| KSMRError::StorageError(e.to_string()))?;
@@ -1424,8 +1667,10 @@ impl SecretsManager {
         // the later `&mut self` call to `handle_http_error`.
         let throttle_sleeper = self.custom_sleep_function.clone();
         let mut throttle_attempt: u32 = 0;
+        let mut key_rotations: u32 = 0;
         while retry {
-            let (mut transmission_key, request) = build_request(self)?;
+            // `oidc_source` is set only for a federated request.
+            let (mut transmission_key, request, oidc_source) = build_request(self)?;
 
             // Use custom post function if provided (for testing/mocking), otherwise use default HTTP client
             let keeper_response = if let Some(custom_post_fn) = &self.custom_post_function {
@@ -1492,6 +1737,19 @@ impl SecretsManager {
                 }
             }
 
+            // A federated request that the server rejects (other than by asking for another
+            // public key) gets an error with the status, the server's reason, and the token
+            // source.
+            if let Some(source) = oidc_source {
+                if !Self::is_key_rotation_reply(keeper_response.http_response.as_deref()) {
+                    return Err(oidc::rejection_error(
+                        keeper_response.status_code,
+                        keeper_response.http_response.as_deref(),
+                        source,
+                    ));
+                }
+            }
+
             // Handle the error. Handling will throw an exception if it doesn't want us to retry.
             // Must borrow &mut self (not self.clone()) so a server-requested key
             // rotation (`result_code: "key"`) persists KeyServerPublicKeyId on the
@@ -1499,7 +1757,23 @@ impl SecretsManager {
             // against any data center whose active key != DEFAULT_KEY_ID.
             let handle_error_result: bool =
                 self.handle_http_error(keeper_response.status_code, keeper_response.http_response)?;
-            retry = handle_error_result
+            retry = handle_error_result;
+            // The only retry that `handle_http_error` asks for is a server key rotation. Stop if
+            // the server keeps asking, so a configuration that cannot keep the new key id does
+            // not loop forever.
+            if retry {
+                key_rotations += 1;
+                if key_rotations > MAX_KEY_ROTATION_RETRIES {
+                    error!(
+                        "The server asked for a different public key {} times; giving up",
+                        key_rotations
+                    );
+                    return Err(KSMRError::HTTPError(format!(
+                        "the server public key rotation did not complete after {} attempts",
+                        MAX_KEY_ROTATION_RETRIES
+                    )));
+                }
+            }
         }
         Err(KSMRError::SecretManagerCreationError(
             "Error in post_query".to_string(),
@@ -1525,7 +1799,9 @@ impl SecretsManager {
 
         let mut just_bound = false;
         let mut _secret_key = Vec::new();
-        if decrypted_response_dict.contains_key("encryptedAppKey")
+        // A federated client is never bound: it already holds its appKey.
+        if !self.is_federated()
+            && decrypted_response_dict.contains_key("encryptedAppKey")
             && decrypted_response_dict
                 .get("encryptedAppKey")
                 .unwrap()
@@ -3314,6 +3590,7 @@ impl SecretsManager {
     ) -> Result<FileUploadFunctionResult, KSMRError> {
         let owner_public_key = match storage.get(ConfigKeys::KeyOwnerPublicKey)?{
             Some(public_key) => public_key,
+            None if oidc::is_federated_config(&storage)? => return Err(KSMRError::CustomError(OIDC_OWNER_KEY_MISSING.to_string())),
             None => return Err(KSMRError::CustomError("Unable to upload file - owner key is missing. Looks like application was created using out date client (Web Vault or Commander)".to_string())),
         };
 
@@ -3587,6 +3864,9 @@ impl SecretsManager {
     ) -> Result<CreatePayload, KSMRError> {
         let owner_public_key = match storage.get(ConfigKeys::KeyOwnerPublicKey)? {
             Some(public_key) => public_key,
+            None if oidc::is_federated_config(&storage)? => {
+                return Err(KSMRError::StorageError(OIDC_OWNER_KEY_MISSING.to_string()))
+            }
             None => {
                 return Err(KSMRError::StorageError(
                     "Unable to create secret - owner public key is missing.".to_string(),
