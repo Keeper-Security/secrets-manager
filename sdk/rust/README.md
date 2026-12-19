@@ -12,6 +12,7 @@ The Rust SDK for Keeper Secrets Manager provides type-safe, zero-knowledge acces
 - **Password Rotation**: Transaction-based rotation with commit/rollback
 - **GraphSync Support**: Linked record retrieval for managing relationships
 - **Disaster Recovery Caching**: Automatic fallback to cached data on network failures
+- **Federated (OIDC) Clients**: Authenticate with an OIDC token instead of a private key
 - **Rust 1.87+**: Modern Rust with async runtime (reqwest)
 
 ## Installation
@@ -92,6 +93,66 @@ fn main() -> Result<(), KSMRError> {
     Ok(())
 }
 ```
+
+### Federated (OIDC) Clients
+
+A federated client has no private key. Keeper trusts tokens from one OIDC issuer, for one exact
+subject, instead. Examples are a GitHub Actions job or a Kubernetes ServiceAccount. The client's
+configuration has `"authType": "oauth"`, a `clientId` and an `appKey`, and each request carries a
+token from that issuer. Create the client in Keeper Commander with
+`secrets-manager client add --app <APP> --federated --oidc-issuer <ISS> --oidc-subject <SUB>`. It
+writes the configuration for you. Other configurations work as before.
+
+The token's audience must be `https://<Keeper host>`, for example `https://keepersecurity.com`.
+Supply the token in one of these ways. The SDK resolves it again before every request attempt,
+including retries, so a rotated token is never reused.
+
+- **`ClientOptions::set_oidc_token_function`** (or `ClientOptionsBuilder::oidc_token_function`)
+  sets a function that returns the token. The SDK calls it once for each attempt.
+- **`ClientOptions::set_oidc_token`** (or `ClientOptionsBuilder::oidc_token`) sets a fixed token.
+  Set the function or the fixed token, not both.
+- **`KSM_OIDC_TOKEN_FILE`** names a file that holds the token. The SDK reads it before every
+  request, so a token that is rotated in place is picked up (a Kubernetes projected ServiceAccount
+  token, for example). The file must be a regular file of at most 16384 bytes. Symbolic links are
+  followed. If the variable is set but the file cannot be used, the request fails. The SDK does not
+  fall back to `KSM_OIDC_TOKEN`.
+- **`KSM_OIDC_TOKEN`** holds the token itself. The SDK reads it only when `KSM_OIDC_TOKEN_FILE` is
+  not set.
+
+```rust
+use keeper_secrets_manager_core::{
+    ClientOptionsBuilder, InMemoryKeyValueStorage, KSMRError, KvStoreType, SecretsManager,
+};
+
+fn main() -> Result<(), KSMRError> {
+    // The federated configuration, as base64 or JSON.
+    let config = std::env::var("KSM_CONFIG").expect("KSM_CONFIG required");
+    let storage = InMemoryKeyValueStorage::new(Some(config))?;
+    let options = ClientOptionsBuilder::new(KvStoreType::InMemory(storage))
+        .oidc_token_function(|| {
+            std::fs::read_to_string("/var/run/secrets/keeper.security/oidc/token")
+        })
+        .build();
+    let mut secrets_manager = SecretsManager::new(options)?;
+    let secrets = secrets_manager.get_secrets(Vec::new())?;
+    println!("Retrieved {} secrets", secrets.len());
+    Ok(())
+}
+```
+
+The token must be a compact JWT (three base64url parts) of at most 16384 characters. The SDK
+encrypts it with each request's transmission key and sends it as `Authorization: EncryptedBearer`.
+It is never sent in the clear and never logged, and `Debug` output of `ClientOptions` hides it.
+A one-time token is an error with a federated configuration. When the server rejects a request,
+the error keeps the HTTP status and the server's message, names where the token came from, and
+adds a hint for the common causes (an invalid token, or an issuer whose signing keys Keeper cannot
+fetch over public HTTPS).
+
+The configuration can be read-only, for example a mounted Kubernetes Secret. The SDK does not write
+to a federated configuration to store the default server key id. If the server moves the client to a
+different server key and the new id cannot be saved, the SDK keeps it in memory and logs one
+warning. A configuration without `appOwnerPublicKey` can read secrets, but cannot create records in
+classic shared folders or upload files. `SecretsManager::is_federated` tells you which kind of client you have.
 
 ## Secret Retrieval
 
@@ -762,6 +823,8 @@ See `examples/manual_tests/README.md` for detailed setup instructions.
 - `KSM_CONFIG` - Base64-encoded JSON configuration (overrides file storage)
 - `KSM_CACHE_DIR` - Cache directory for disaster recovery caching (default: current directory)
 - `KSM_SKIP_VERIFY` - Skip SSL certificate verification (`true`/`false`)
+- `KSM_OIDC_TOKEN_FILE` - File that holds the OIDC token of a federated client (read before every request)
+- `KSM_OIDC_TOKEN` - OIDC token of a federated client (used when `KSM_OIDC_TOKEN_FILE` is not set)
 - `KSM_PROXY_URL` - Proxy URL used by the bare `caching_post_function` (not used by `make_caching_post_function`; configure proxy on the `reqwest::Client` builder instead)
 - `HTTP_PROXY` - HTTP proxy URL (automatically used if `proxy_url` not set)
 - `HTTPS_PROXY` - HTTPS proxy URL (automatically used if `proxy_url` not set)

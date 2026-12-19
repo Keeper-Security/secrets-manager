@@ -751,14 +751,45 @@ impl FileUploadPayload {
     }
 }
 
-#[derive(Debug, Clone)]
+/// An encrypted request body and the credential that goes with it.
+///
+/// A request from a client with a private key carries `signature`, and the SDK sends it as
+/// `Authorization: Signature <base64>`. A request from a federated (OIDC) client carries
+/// `authorization` instead, which holds the complete header value
+/// (`EncryptedBearer <base64>`), and `signature` holds a fixed placeholder that signs nothing.
+/// A custom post function should send [`EncryptedPayload::authorization_header`], which picks
+/// the right one, and never read `signature` on its own.
+#[derive(Clone)]
 pub struct EncryptedPayload {
     pub encrypted_payload: Vec<u8>,
     pub signature: ecdsa::der::Signature<p256::NistP256>,
+    /// The full `Authorization` header value for a federated (OIDC) request, or `None` when
+    /// the request is signed. It holds the OIDC token encrypted with the request's
+    /// transmission key.
+    pub authorization: Option<String>,
+}
+
+impl std::fmt::Debug for EncryptedPayload {
+    // The authorization value of a federated request is the OIDC token, encrypted. Keep it out
+    // of logs.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EncryptedPayload")
+            .field("encrypted_payload", &self.encrypted_payload)
+            .field("signature", &self.signature)
+            .field(
+                "authorization",
+                &self.authorization.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
 }
 
 impl EncryptedPayload {
-    /// Constructor for `EncryptedPayload`
+    /// DER of a signature with `r = 1` and `s = 1`. A federated request has no signature, and
+    /// this fixed value stands in for it. It is not a valid signature of any data.
+    const PLACEHOLDER_SIGNATURE_DER: [u8; 8] = [0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01];
+
+    /// Constructor for `EncryptedPayload`, for a request signed with the client's private key.
     pub fn new(
         encrypted_payload: Vec<u8>,
         signature: ecdsa::der::Signature<p256::NistP256>,
@@ -766,6 +797,35 @@ impl EncryptedPayload {
         EncryptedPayload {
             encrypted_payload,
             signature,
+            authorization: None,
+        }
+    }
+
+    /// Constructor for a federated (OIDC) request. `authorization` is the complete
+    /// `Authorization` header value, `EncryptedBearer <base64>`. Nothing is signed.
+    pub fn new_federated(encrypted_payload: Vec<u8>, authorization: String) -> Self {
+        // The bytes are a fixed, valid DER signature, so this cannot fail.
+        let signature = ecdsa::der::Signature::<p256::NistP256>::try_from(
+            Self::PLACEHOLDER_SIGNATURE_DER.as_slice(),
+        )
+        .expect("the placeholder signature is valid DER");
+        EncryptedPayload {
+            encrypted_payload,
+            signature,
+            authorization: Some(authorization),
+        }
+    }
+
+    /// Returns the value of the `Authorization` header for this request:
+    /// `EncryptedBearer <base64>` for a federated client, otherwise
+    /// `Signature <base64 of the signature>`.
+    pub fn authorization_header(&self) -> String {
+        match &self.authorization {
+            Some(value) => value.clone(),
+            None => format!(
+                "Signature {}",
+                crate::utils::bytes_to_base64(self.signature.as_bytes())
+            ),
         }
     }
 

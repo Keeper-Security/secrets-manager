@@ -42,6 +42,9 @@ pub enum ConfigKeys {
     KeyBindingKey,
     #[serde(rename = "hostname")]
     KeyHostname,
+    /// `"oauth"` marks a federated (OIDC) client, which has no private key.
+    #[serde(rename = "authType")]
+    KeyAuthType,
 }
 
 impl ConfigKeys {
@@ -72,6 +75,7 @@ impl ConfigKeys {
             ConfigKeys::KeyBindingToken => "bat",
             ConfigKeys::KeyBindingKey => "bindingKey",
             ConfigKeys::KeyHostname => "hostname",
+            ConfigKeys::KeyAuthType => "authType",
         }
     }
 
@@ -107,6 +111,7 @@ impl ConfigKeys {
             "bat" => Some(ConfigKeys::KeyBindingToken),
             "bindingKey" => Some(ConfigKeys::KeyBindingKey),
             "hostname" => Some(ConfigKeys::KeyHostname),
+            "authType" => Some(ConfigKeys::KeyAuthType),
             _ => None,
         }
     }
@@ -144,6 +149,7 @@ impl ConfigKeys {
             "bat" => Some(ConfigKeys::KeyBindingToken),
             "bindingKey" => Some(ConfigKeys::KeyBindingKey),
             "hostname" => Some(ConfigKeys::KeyHostname),
+            "authType" => Some(ConfigKeys::KeyAuthType),
             _ => None,
         }
     }

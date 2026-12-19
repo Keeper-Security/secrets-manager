@@ -2,6 +2,24 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- **KSM-2093**: Federated (OIDC) client authentication. A configuration with `authType` `oauth` has a `clientId` and an `appKey` but no private key. The SDK never binds it and never generates keys. It sends no `publicKey`. Each request carries an OIDC token, encrypted with the request's transmission key, as `Authorization: EncryptedBearer <base64>`, and nothing is signed. Only the exact value `oauth` counts. A case or whitespace variant is an error, so the SDK never signs a request for a mistyped federated configuration. Other configurations work as before.
+  - The token comes from `ClientOptions::set_oidc_token_function` (or `ClientOptionsBuilder::oidc_token_function`), else `set_oidc_token` (or `oidc_token`), else the file named by `KSM_OIDC_TOKEN_FILE`, else `KSM_OIDC_TOKEN`. Setting both options is an error. The SDK resolves the token again before every request attempt, including retries after a throttle reply or a server key rotation. A token must be a compact JWT of at most 16384 characters. The token file must be a regular file of at most 16384 bytes. The SDK follows symbolic links, and it does not block on a FIFO. If `KSM_OIDC_TOKEN_FILE` is set but the file cannot be used, the request fails and the SDK does not fall back to `KSM_OIDC_TOKEN`.
+  - A rejected request returns `KSMRError::HTTPError` with the HTTP status and the server's `error` and `message`. It names the token source and adds a hint for the known causes. The token never appears in an error, in `Debug` output, or in a log at any level. `ClientOptions` now implements `Debug`, and it hides the one-time token, the OIDC token and the proxy URL.
+  - A federated configuration may be read-only, for example a mounted Kubernetes Secret. The SDK writes no default `serverPublicKeyId` to it. A missing or unknown stored id uses the default in memory. If a server key rotation cannot save the new id, the SDK keeps it in memory, and logs one warning. The saved id wins again once the stored id changes.
+  - `ConfigKeys::KeyAuthType` (`authType`) is a new variant of the public `ConfigKeys` enum, so a `match` on `ConfigKeys` with no wildcard arm no longer compiles. The file and in-memory storages now keep the key when they rewrite a configuration. Before, both refused a configuration that had it, as an unknown key.
+  - `EncryptedPayload` has a new public field `authorization: Option<String>` and a constructor `EncryptedPayload::new_federated`. **Note**: this is a breaking change for code that builds `EncryptedPayload` with a struct literal or matches it exhaustively. Such code must add `authorization: None` to the literal, or `..` to the pattern. `EncryptedPayload::new` is unchanged. A custom post function must send `EncryptedPayload::authorization_header()` as the `Authorization` header and not build `Signature ...` from `signature`. For a federated request, `signature` holds a fixed placeholder. `caching::make_caching_post_function` already does this. `EncryptedPayload` no longer derives `Debug`. Its `Debug` output hides `authorization`.
+  - A federated configuration is never written. A blank one-time token counts as no token. The `server_public_key_id` option is kept in memory, as a rotated id that could not be saved is (an option that comes with `server_public_key` is still written).
+  - New items: the `oidc` module (`AUTH_TYPE_OIDC`, `ENV_OIDC_TOKEN_FILE`, `ENV_OIDC_TOKEN`, `OIDC_TOKEN_MAX_LENGTH`, `OidcTokenFunction`) and `SecretsManager::is_federated`.
+  - New dependency on Unix: `libc`, to open the token file with `O_NONBLOCK`.
+
+### Fixed
+
+- One request now follows at most 3 server key rotations, for every configuration. Before, a configuration that could not keep the new key id, or a custom server public key (IL5), made the request retry forever.
+
 ## [18.0.1]
 
 ### Fixed

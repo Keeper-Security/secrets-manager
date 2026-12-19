@@ -63,6 +63,10 @@ h2 = { version = "0.4.16", default-features = false }
 rustls = { version = "0.23.46", default-features = false }
 rustls-webpki = { version = "0.103.16", default-features = false }
 
+[target.'cfg(unix)'.dependencies]
+# Opens an OIDC token file with O_NONBLOCK, so a FIFO cannot hang the SDK.
+libc = "0.2"
+
 [target.'cfg(windows)'.dependencies]
 winapi = { version = "0.3" ,features = ["securitybaseapi","winbase","winerror","errhandlingapi","winnt"]}
 

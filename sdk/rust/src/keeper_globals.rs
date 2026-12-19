@@ -28,3 +28,8 @@ pub static KEEPER_SECRETS_MANAGER_SDK_CLIENT_ID: LazyLock<String> =
 // request, so the counter only clears after 10s of silence).
 pub const MAX_THROTTLE_RETRIES: u32 = 5;
 pub const BASE_THROTTLE_DELAY_SEC: u64 = 11; // 1s safety margin over the backend's 10s memcached TTL
+
+// A server key rotation needs one retry. This cap stops a request from following the server's
+// "use a different public key" reply forever, for example when a configuration cannot keep the
+// new key id.
+pub const MAX_KEY_ROTATION_RETRIES: u32 = 3;

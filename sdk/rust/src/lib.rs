@@ -86,6 +86,11 @@
 //! | `totp` | yes | TOTP code generation (`get_totp_code`) |
 //! | `password-gen` | yes | Password generation (`generate_password`) |
 //! | `tracing-init` | yes | `env_logger` initializer in the binary |
+//!
+//! ## Federated (OIDC) clients
+//!
+//! A configuration with `"authType": "oauth"` has no private key. The SDK sends an OIDC token
+//! with each request instead of a signature. See the [`oidc`] module.
 
 pub mod cache;
 pub mod caching;
@@ -98,6 +103,7 @@ pub mod dto;
 pub mod enums;
 mod helpers;
 pub mod keeper_globals;
+pub mod oidc;
 pub mod storage;
 mod tests;
 pub mod utils;
