@@ -69,7 +69,8 @@ class InMemoryStorage(configJson: String? = null) : KeyValueStorage {
         var appKey: String? = null,
         var appOwnerPublicKey: String? = null,
         var serverPublicKeyId: String? = null,
-        var serverPublicKey: String? = null
+        var serverPublicKey: String? = null,
+        var authType: String? = null // "oauth" marks a federated (OIDC) client
     )
 
     private val strings: MutableMap<String, String> = HashMap()
@@ -91,6 +92,7 @@ class InMemoryStorage(configJson: String? = null) : KeyValueStorage {
             optSetFn(KEY_OWNER_PUBLIC_KEY, config.appOwnerPublicKey)
             optSetFn(KEY_SERVER_PUBLIC_KEY_ID, config.serverPublicKeyId)
             optSetFn(KEY_SERVER_PUBLIC_KEY, config.serverPublicKey)
+            optSetFn(KEY_AUTH_TYPE, config.authType)
         }
     }
 
@@ -129,7 +131,8 @@ class LocalConfigStorage(configName: String? = null) : KeyValueStorage {
         var appKey: String? = null,
         var appOwnerPublicKey: String? = null,
         var serverPublicKeyId: String? = null,
-        var serverPublicKey: String? = null
+        var serverPublicKey: String? = null,
+        var authType: String? = null // "oauth" marks a federated (OIDC) client
     )
 
     private val file = configName?.let { File(it) }
@@ -176,7 +179,8 @@ class LocalConfigStorage(configName: String? = null) : KeyValueStorage {
                 appKey = storage.getString(KEY_APP_KEY),
                 appOwnerPublicKey = storage.getString(KEY_OWNER_PUBLIC_KEY),
                 serverPublicKeyId = storage.getString(KEY_SERVER_PUBLIC_KEY_ID),
-                serverPublicKey = storage.getString(KEY_SERVER_PUBLIC_KEY)
+                serverPublicKey = storage.getString(KEY_SERVER_PUBLIC_KEY),
+                authType = storage.getString(KEY_AUTH_TYPE)
             )
             Files.write(tmpPath, prettyJson.encodeToString(config).toByteArray())
             try {

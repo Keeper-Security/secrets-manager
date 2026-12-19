@@ -52,6 +52,24 @@ const val KEY_APP_KEY = "appKey" // The application key with which all secrets a
 const val KEY_OWNER_PUBLIC_KEY = "appOwnerPublicKey" // The application owner public key, to create records
 const val KEY_PRIVATE_KEY = "privateKey" // The client's private key
 const val KEY_PUBLIC_KEY = "publicKey" // The client's public key
+const val KEY_AUTH_TYPE = "authType" // "oauth" marks a federated (OIDC) client, which has no private key
+
+// Federated (OIDC) clients: see OidcSupport.kt.
+
+/** The [KEY_AUTH_TYPE] value that marks a federated (OIDC) configuration. */
+const val AUTH_TYPE_OIDC = "oauth"
+
+/**
+ * Names a file that holds the OIDC token. The SDK reads it before every request, so a token that the
+ * platform rotates in place (a Kubernetes projected ServiceAccount token, for example) is picked up.
+ */
+const val ENV_OIDC_TOKEN_FILE = "KSM_OIDC_TOKEN_FILE"
+
+/** Holds the OIDC token itself. Read only when [ENV_OIDC_TOKEN_FILE] is not set. */
+const val ENV_OIDC_TOKEN = "KSM_OIDC_TOKEN"
+
+/** The largest OIDC token the SDK sends, in characters, and the largest token file, in bytes. */
+const val OIDC_TOKEN_MAX_LENGTH = 16384
 
 private const val CLIENT_ID_HASH_TAG = "KEEPER_SECRETS_MANAGER_CLIENT_ID" // Tag for hashing the client key to client id
 
@@ -74,7 +92,20 @@ data class SecretsManagerOptions @JvmOverloads constructor(
     val throttleSleepMillis: ((Long) -> Unit)? = null,
     val connectTimeoutMillis: Int = DEFAULT_CONNECT_TIMEOUT_MS,
     val readTimeoutMillis: Int = DEFAULT_READ_TIMEOUT_MS,
-    val proxyUrl: String? = null
+    val proxyUrl: String? = null,
+    /**
+     * The OIDC token for a federated configuration (authType "oauth"). Use it for a token that
+     * outlives these options; for a short-lived or rotated token use [oidcTokenProvider] or
+     * KSM_OIDC_TOKEN_FILE. Ignored for other configurations. Set this or [oidcTokenProvider], not both.
+     */
+    val oidcToken: String? = null,
+    /**
+     * Supplies the OIDC token for a federated configuration (authType "oauth"). Called once before
+     * every request attempt, including retries. Ignored for other configurations. When neither this
+     * nor [oidcToken] is set, the SDK reads the file named by KSM_OIDC_TOKEN_FILE before every
+     * request, then falls back to KSM_OIDC_TOKEN.
+     */
+    val oidcTokenProvider: OidcTokenProvider? = null
 ) {
     companion object {
         // Static factory for Java callers — preferred over the 8-arg @JvmOverloads form.
@@ -88,15 +119,29 @@ data class SecretsManagerOptions @JvmOverloads constructor(
     init {
         testSecureRandom()
         serverPublicKey?.let { storage.saveString(KEY_SERVER_PUBLIC_KEY, it) }
-        serverPublicKeyId?.let { storage.saveString(KEY_SERVER_PUBLIC_KEY_ID, it) }
+        // A federated configuration may be read-only (a mounted Secret): an id it cannot save is kept in memory.
+        serverPublicKeyId?.let { saveServerPublicKeyId(storage, it, isFederatedQuietly(storage), loggingEnabled) }
+        if ((oidcTokenProvider != null || !oidcToken.isNullOrBlank()) && loggingEnabled &&
+            storage.getString(KEY_AUTH_TYPE)?.trim()?.lowercase() != AUTH_TYPE_OIDC) {
+            System.err.println("WARNING: An OIDC token option is set, but the configuration is not a federated (authType 'oauth') configuration. The SDK ignores the token and signs requests.")
+        }
     }
+
+    /** A copy of these options with [oidcToken] set. For Java callers. */
+    fun withOidcToken(oidcToken: String?): SecretsManagerOptions = copy(oidcToken = oidcToken)
+
+    /** A copy of these options with [oidcTokenProvider] set. For Java callers. */
+    fun withOidcTokenProvider(oidcTokenProvider: OidcTokenProvider?): SecretsManagerOptions = copy(oidcTokenProvider = oidcTokenProvider)
 
     override fun toString(): String =
         "SecretsManagerOptions(storage=$storage, queryFunction=$queryFunction, " +
         "allowUnverifiedCertificate=$allowUnverifiedCertificate, loggingEnabled=$loggingEnabled, " +
         "serverPublicKey=$serverPublicKey, serverPublicKeyId=$serverPublicKeyId, " +
         "throttleSleepMillis=$throttleSleepMillis, connectTimeoutMillis=$connectTimeoutMillis, " +
-        "readTimeoutMillis=$readTimeoutMillis, proxyUrl=${if (proxyUrl != null) "<redacted>" else null})"
+        "readTimeoutMillis=$readTimeoutMillis, proxyUrl=${if (proxyUrl != null) "<redacted>" else null}, " +
+        "oidcToken=${if (oidcToken != null) "<redacted>" else null}, " +
+        // A provider's own toString (a data class, say) can print the token it holds.
+        "oidcTokenProvider=${if (oidcTokenProvider != null) "<set>" else null})"
 }
 
 data class QueryOptions @JvmOverloads constructor(
@@ -222,7 +267,24 @@ private data class FileUploadPayload(
     val fileSize: Int, // we will not allow upload size > 2GB due to memory constraints
 ): CommonPayload()
 
-data class EncryptedPayload(val payload: ByteArray, val signature: ByteArray)
+/**
+ * One request as handed to a [QueryFunction] or [postFunction]: the encrypted [payload] and what
+ * authenticates it. A signed request carries the [signature]. A federated (OIDC) request carries no
+ * signature (an empty array) and sets [authorization] to "EncryptedBearer <base64>". A custom
+ * transport sends [authorizationHeader] as the Authorization header and works for both.
+ */
+data class EncryptedPayload @JvmOverloads constructor(
+    val payload: ByteArray,
+    val signature: ByteArray,
+    val authorization: String? = null
+) {
+    /** The Authorization header value for this request. */
+    fun authorizationHeader(): String = authorization ?: "Signature ${bytesToBase64(signature)}"
+
+    override fun toString(): String =
+        "EncryptedPayload(payload=${payload.size} bytes, signature=${signature.size} bytes, " +
+        "authorization=${if (authorization != null) "<redacted>" else null})"
+}
 
 private data class FileUploadPayloadAndFile(val payload: FileUploadPayload, val encryptedFile: ByteArray)
 
@@ -817,8 +879,18 @@ data class KeeperFileUpload(
     val data: ByteArray
 )
 
+/**
+ * Reports whether [storage] holds a federated (OIDC) configuration: its authType is exactly "oauth".
+ * Throws [SecretsManagerException] for a case or whitespace variant of "oauth".
+ */
+fun isOidcConfig(storage: KeyValueStorage): Boolean = isFederated(storage)
+
 @JvmOverloads
 fun initializeStorage(storage: KeyValueStorage, oneTimeToken: String, hostName: String? = null) {
+    // A federated configuration can't redeem a one-time token. Refuse it before anything is written.
+    if (isFederated(storage)) {
+        throw SecretsManagerException("A one-time access token cannot be used with a federated (authType 'oauth') configuration")
+    }
     val tokenParts = oneTimeToken.split(':')
     val host: String
     val clientKey: String
@@ -1313,7 +1385,8 @@ private fun fetchAndDecryptSecrets(
     val response = nonStrictJson.decodeFromString<SecretsManagerResponse>(jsonString)
     var justBound = false
     val appKey: ByteArray
-    if (response.encryptedAppKey != null) {
+    // A federated client is never bound: its configuration already holds the app key.
+    if (response.encryptedAppKey != null && !isFederated(storage)) {
         justBound = true
         val clientKey = storage.getBytes(KEY_CLIENT_KEY) ?: throw SecretsManagerException("Client key is missing from the storage")
         appKey = decrypt(response.encryptedAppKey, clientKey)
@@ -1550,11 +1623,23 @@ private fun getSharedFolderKey(folders: List<KeeperFolder>, responseFolders: Lis
     throw SecretsManagerException("Folder data inconsistent - parent cycle detected at folder UID $currentParent")
 }
 
+// Every payload builder starts here, so a broken federated configuration fails before anything is
+// encrypted or sent.
+private fun requireClientId(storage: KeyValueStorage): String {
+    checkFederatedConfig(storage)
+    return storage.getString(KEY_CLIENT_ID) ?: throw SecretsManagerException("Client Id is missing from the configuration")
+}
+
+private fun requireOwnerPublicKey(storage: KeyValueStorage): ByteArray =
+    storage.getBytes(KEY_OWNER_PUBLIC_KEY) ?: throw SecretsManagerException(
+        if (isFederated(storage)) OIDC_OWNER_KEY_MISSING else "Application owner public key is missing from the configuration"
+    )
+
 private fun prepareGetPayload(
     storage: KeyValueStorage,
     queryOptions: QueryOptions?
 ): GetPayload {
-    val clientId = storage.getString(KEY_CLIENT_ID) ?: throw SecretsManagerException("Client Id is missing from the configuration")
+    val clientId = requireClientId(storage)
     val payload = GetPayload(
         KEEPER_CLIENT_VERSION,
         clientId,
@@ -1562,7 +1647,8 @@ private fun prepareGetPayload(
         null
     )
     val appKey = storage.getBytes(KEY_APP_KEY)
-    if (appKey == null) {
+    // A federated client never binds, so it never sends a public key (requireClientId checked its appKey).
+    if (appKey == null && !isFederated(storage)) {
         val publicKey = storage.getBytes(KEY_PUBLIC_KEY) ?: throw SecretsManagerException("Public key is missing from the storage")
         payload.publicKey = bytesToBase64(publicKey)
     }
@@ -1585,7 +1671,7 @@ private fun prepareDeletePayload(
     storage: KeyValueStorage,
     recordUids: List<String>
 ): DeletePayload {
-    val clientId = storage.getString(KEY_CLIENT_ID) ?: throw SecretsManagerException("Client Id is missing from the configuration")
+    val clientId = requireClientId(storage)
     return DeletePayload(KEEPER_CLIENT_VERSION, clientId, recordUids)
 }
 
@@ -1595,7 +1681,7 @@ private fun prepareDeleteFolderPayload(
     folderUids: List<String>,
     forceDeletion: Boolean
 ): DeleteFolderPayload {
-    val clientId = storage.getString(KEY_CLIENT_ID) ?: throw SecretsManagerException("Client Id is missing from the configuration")
+    val clientId = requireClientId(storage)
     return DeleteFolderPayload(KEEPER_CLIENT_VERSION, clientId, folderUids, forceDeletion)
 }
 
@@ -1605,7 +1691,7 @@ private fun prepareUpdatePayload(
     record: KeeperRecord,
     updateOptions: UpdateOptions? = null
 ): UpdatePayload {
-    val clientId = storage.getString(KEY_CLIENT_ID) ?: throw SecretsManagerException("Client Id is missing from the configuration")
+    val clientId = requireClientId(storage)
 
     updateOptions?.linksToRemove?.takeIf { it.isNotEmpty() }?.let {
         val frefs = record.data.getField<FileRef>()
@@ -1633,7 +1719,7 @@ private fun prepareCompleteTransactionPayload(
     storage: KeyValueStorage,
     recordUid: String
 ): CompleteTransactionPayload {
-    val clientId = storage.getString(KEY_CLIENT_ID) ?: throw SecretsManagerException("Client Id is missing from the configuration")
+    val clientId = requireClientId(storage)
     return CompleteTransactionPayload(KEEPER_CLIENT_VERSION, clientId, recordUid)
 }
 
@@ -1644,8 +1730,8 @@ private fun prepareCreatePayload(
     recordData: KeeperRecordData,
     folderKey: ByteArray
 ): CreatePayload {
-    val clientId = storage.getString(KEY_CLIENT_ID) ?: throw SecretsManagerException("Client Id is missing from the configuration")
-    val ownerPublicKey = storage.getBytes(KEY_OWNER_PUBLIC_KEY) ?: throw SecretsManagerException("Application owner public key is missing from the configuration")
+    val clientId = requireClientId(storage)
+    val ownerPublicKey = requireOwnerPublicKey(storage)
     val recordBytes = stringToBytes(Json.encodeToString(recordData))
     val recordKey = getRandomBytes(32)
     val recordUid = generateUid()
@@ -1668,7 +1754,7 @@ private fun prepareCreateFolderPayload(
     folderName: String,
     sharedFolderKey: ByteArray
 ): CreateFolderPayload {
-    val clientId = storage.getString(KEY_CLIENT_ID) ?: throw SecretsManagerException("Client Id is missing from the configuration")
+    val clientId = requireClientId(storage)
     val folderDataBytes = stringToBytes(Json.encodeToString(KeeperFolderName(folderName)))
     val folderKey = getRandomBytes(32)
     val folderUid = generateUid()
@@ -1689,7 +1775,7 @@ private fun prepareUpdateFolderPayload(
     folderName: String,
     folderKey: ByteArray
 ): UpdateFolderPayload {
-    val clientId = storage.getString(KEY_CLIENT_ID) ?: throw SecretsManagerException("Client Id is missing from the configuration")
+    val clientId = requireClientId(storage)
     val folderDataBytes = stringToBytes(Json.encodeToString(KeeperFolderName(folderName)))
     val encryptedFolderData = encrypt(folderDataBytes, folderKey, true)
     return UpdateFolderPayload(KEEPER_CLIENT_VERSION, clientId,
@@ -1703,8 +1789,8 @@ private fun prepareFileUploadPayload(
     ownerRecord: KeeperRecord,
     file: KeeperFileUpload
 ): FileUploadPayloadAndFile {
-    val clientId = storage.getString(KEY_CLIENT_ID) ?: throw SecretsManagerException("Client Id is missing from the configuration")
-    val ownerPublicKey = storage.getBytes(KEY_OWNER_PUBLIC_KEY) ?: throw SecretsManagerException("Application owner public key is missing from the configuration")
+    val clientId = requireClientId(storage)
+    val ownerPublicKey = requireOwnerPublicKey(storage)
 
     val fileData = KeeperFileData(
         file.title,
@@ -1799,7 +1885,7 @@ fun postFunction(
         connection.doOutput = true
         connection.setRequestProperty("PublicKeyId", transmissionKey.publicKeyId.toString())
         connection.setRequestProperty("TransmissionKey", bytesToBase64(transmissionKey.encryptedKey))
-        connection.setRequestProperty("Authorization", "Signature ${bytesToBase64(payload.signature)}")
+        connection.setRequestProperty("Authorization", payload.authorizationHeader())
         try {
             connection.outputStream.write(payload.payload)
             connection.outputStream.flush()
@@ -1851,15 +1937,35 @@ private val keeperPublicKeys = listOf(
     "BNhngQqTT1bPKxGuB6FhbPTAeNVFl8PKGGSGo5W06xWIReutm6ix6JPivqnbvkydY-1uDQTr-5e6t70G01Bb5JA"
 ).associateBy({ keyId++ }, { webSafe64ToBytes(it) })
 
-private fun generateTransmissionKey(storage: KeyValueStorage): TransmissionKey {
+private const val DEFAULT_SERVER_PUBLIC_KEY_ID = 7
+
+private fun generateTransmissionKey(storage: KeyValueStorage, federated: Boolean = false): TransmissionKey {
     val transmissionKey = if (TestStubs.transmissionKeyStubReady()) {
         TestStubs.transmissionKeyStub()
     } else {
         getRandomBytes(32)
     }
-    val keyNumber: Int = storage.getString(KEY_SERVER_PUBLIC_KEY_ID)?.toInt() ?: 7
+    val storedKeyId = storage.getString(KEY_SERVER_PUBLIC_KEY_ID)
+    val customKey = storage.getString(KEY_SERVER_PUBLIC_KEY)
+    val keyNumber: Int = if (customKey != null) {
+        // A custom key pairs only with its own stored id.
+        storedKeyId?.toInt() ?: DEFAULT_SERVER_PUBLIC_KEY_ID
+    } else {
+        // An id that a rotation could not save (federated configs only) applies while the stored id
+        // is still the one the failed save left behind.
+        val unsaved = unsavedServerKeyId(storage)
+        val keyId = if (unsaved != null && unsaved.stored == storedKeyId) unsaved.rotated else storedKeyId
+        if (federated) {
+            // An id this SDK doesn't know (written by a newer SDK, say) can't make a transmission key.
+            // Use the default in memory, without writing it to a possibly read-only configuration;
+            // the server answers with the id it wants.
+            keyId?.trim()?.toIntOrNull()?.takeIf { keeperPublicKeys.containsKey(it) } ?: DEFAULT_SERVER_PUBLIC_KEY_ID
+        } else {
+            keyId?.toInt() ?: DEFAULT_SERVER_PUBLIC_KEY_ID
+        }
+    }
     // Layer 1: serverPublicKey in storage (from config JSON, OTT, or constructor) takes priority
-    val keeperPublicKey: ByteArray = storage.getString(KEY_SERVER_PUBLIC_KEY)?.let { webSafe64ToBytes(it) }
+    val keeperPublicKey: ByteArray = customKey?.let { webSafe64ToBytes(it) }
         ?: keeperPublicKeys[keyNumber]
         ?: throw SecretsManagerException("Key number $keyNumber is not supported")
     val encryptedKey = publicEncrypt(transmissionKey, keeperPublicKey)
@@ -1870,10 +1976,17 @@ private fun generateTransmissionKey(storage: KeyValueStorage): TransmissionKey {
 private inline fun <reified T> encryptAndSignPayload(
     storage: KeyValueStorage,
     transmissionKey: TransmissionKey,
-    payload: T
+    payload: T,
+    oidcToken: String? = null
 ): EncryptedPayload {
     val payloadBytes = stringToBytes(Json.encodeToString(payload))
     val encryptedPayload = encrypt(payloadBytes, transmissionKey.key)
+    if (oidcToken != null) {
+        // A federated client has no private key, so nothing is signed. The token is encrypted with
+        // this attempt's transmission key, like the payload, and never sent in the clear.
+        val encryptedToken = encrypt(stringToBytes(oidcToken), transmissionKey.key)
+        return EncryptedPayload(encryptedPayload, ByteArray(0), "EncryptedBearer ${bytesToBase64(encryptedToken)}")
+    }
     val privateKey = storage.getBytes(KEY_PRIVATE_KEY) ?: throw SecretsManagerException("Private key is missing from the storage")
     val signatureBase = transmissionKey.encryptedKey + encryptedPayload
     val signature = sign(signatureBase, privateKey)
@@ -1916,14 +2029,20 @@ private inline fun <reified T> postQuery(
     path: String,
     payload: T
 ): ByteArray {
+    val federated = checkFederatedConfig(options.storage)
+    if (federated) {
+        warnFederatedOwnerKeyOnce(options.storage, options.loggingEnabled)
+    }
     val hostName = options.storage.getString(KEY_HOSTNAME) ?: throw SecretsManagerException("hostname is missing from the storage")
     val url = "https://${hostName}/api/rest/sm/v1/${path}"
     val throttleSleep = options.throttleSleepMillis ?: { ms -> Thread.sleep(ms) }
     var throttleAttempt = 0
     var keyRotationAttempt = 0
     while (true) {
-        val transmissionKey = generateTransmissionKey(options.storage)
-        val encryptedPayload = encryptAndSignPayload(options.storage, transmissionKey, payload)
+        // A federated request resolves its token on every attempt, before anything is encrypted.
+        val oidcToken = if (federated) resolveOidcToken(options) else null
+        val transmissionKey = generateTransmissionKey(options.storage, federated)
+        val encryptedPayload = encryptAndSignPayload(options.storage, transmissionKey, payload, oidcToken?.token)
         val response = if (options.queryFunction == null) {
             postFunction(url, transmissionKey, encryptedPayload, options.allowUnverifiedCertificate, options.proxyUrl, options.connectTimeoutMillis, options.readTimeoutMillis)
         } else {
@@ -1974,8 +2093,11 @@ private inline fun <reified T> postQuery(
                     )
                 }
                 keyRotationAttempt++
-                options.storage.saveString(KEY_SERVER_PUBLIC_KEY_ID, error.key_id.toString())
+                saveServerPublicKeyId(options.storage, error.key_id.toString(), federated, options.loggingEnabled)
                 continue
+            }
+            if (oidcToken != null) {
+                throw oidcRejection(response.statusCode, errorMessage, oidcToken.source, hostName, options.queryFunction != null)
             }
             throw SecretsManagerException(errorMessage)
         }
