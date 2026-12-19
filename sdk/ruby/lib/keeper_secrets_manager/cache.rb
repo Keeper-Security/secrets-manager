@@ -124,7 +124,9 @@ module KeeperSecretsManager
       request['Content-Type'] = 'application/octet-stream'
       request['PublicKeyId'] = transmission_key.public_key_id.to_s
       request['TransmissionKey'] = Utils.bytes_to_base64(transmission_key.encrypted_key)
-      request['Authorization'] = "Signature #{Utils.bytes_to_base64(encrypted_payload.signature)}"
+      # "EncryptedBearer <base64>" for a federated (OIDC) client, else "Signature <base64>"
+      bearer = encrypted_payload.authorization if encrypted_payload.respond_to?(:authorization)
+      request['Authorization'] = bearer || "Signature #{Utils.bytes_to_base64(encrypted_payload.signature)}"
       request['Content-Length'] = encrypted_payload.encrypted_payload.bytesize.to_s
       request.body = encrypted_payload.encrypted_payload
 
