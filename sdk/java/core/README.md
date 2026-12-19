@@ -2,7 +2,68 @@
 
 For more information see our official documentation page https://docs.keeper.io/secrets-manager/secrets-manager/developer-sdk-library/java-sdk
 
+## Federated (OIDC) clients
+
+A federated client has no private key. Keeper trusts tokens from one OIDC issuer, for one exact
+subject, instead. Examples are a GitHub Actions job or a Kubernetes ServiceAccount. The client's
+configuration has `"authType": "oauth"`, and each request carries a token from that issuer. Create
+the client in Keeper Commander with `secrets-manager client add --app <APP> --federated
+--oidc-issuer <ISS> --oidc-subject <SUB>`. It writes the configuration for you. A federated
+configuration is never bound with a one-time token: `initializeStorage` refuses one.
+
+The token's audience must be `https://<Keeper host>`, for example `https://keepersecurity.com`.
+Supply the token in one of these ways:
+
+- **`KSM_OIDC_TOKEN_FILE`** names a file that holds the token. The SDK reads the file before every
+  request, so a token that is rotated in place is picked up. A Kubernetes projected ServiceAccount
+  token is an example. The file must be a regular file of at most 16384 bytes, and the SDK waits at
+  most 10 seconds to read it.
+- **`KSM_OIDC_TOKEN`** holds the token itself. The SDK reads it only when `KSM_OIDC_TOKEN_FILE` is
+  not set. If `KSM_OIDC_TOKEN_FILE` is set but the file can't be used, the SDK throws. It does not
+  fall back to `KSM_OIDC_TOKEN`.
+- **`SecretsManagerOptions.oidcTokenProvider`** is called before every request attempt, including
+  retries. **`SecretsManagerOptions.oidcToken`** takes a fixed token. Set one of them, not both.
+  Either option takes precedence over the environment.
+
+```kotlin
+val storage = InMemoryStorage(System.getenv("KSM_CONFIG")) // the federated config
+val options = SecretsManagerOptions(storage, oidcTokenProvider = {
+    File("/var/run/secrets/keeper.security/oidc/token").readText()
+})
+val secrets = getSecrets(options)
+```
+
+```java
+SecretsManagerOptions options = new SecretsManagerOptions(new InMemoryStorage(System.getenv("KSM_CONFIG")))
+        .withOidcTokenProvider(() -> new String(Files.readAllBytes(tokenPath), StandardCharsets.UTF_8));
+KeeperSecrets secrets = SecretsManager.getSecrets(options);
+```
+
+The token is encrypted with each request's transmission key and sent as
+`Authorization: EncryptedBearer <base64>`; it is never sent in the clear, and the SDK never logs it
+or puts it in an exception message. The request is not signed. A token must be a signed JWT (three
+base64url parts) of at most 16384 characters; anything else fails with `OidcTokenException` before
+a request is sent. A server rejection throws `OidcRequestException`, which keeps the HTTP status,
+the server's error code and message, and names the token source. A custom `queryFunction` should
+send `payload.authorizationHeader()` as the `Authorization` header, which works for signed and
+federated requests. In Java, the SDK methods declare no checked exceptions, so catch `Exception` and
+test it with `instanceof OidcRequestException`.
+
+The configuration can be read-only, for example a mounted Kubernetes Secret. The SDK does not write
+the default server key id to a federated configuration, and if the server moves the client to a
+different server key and the new id can't be saved, the SDK keeps it in memory for that storage and
+logs one warning.
+
 # Change Log
+
+## 18.1.0
+- KSM-2091 - Added federated (OIDC) client authentication
+  - A configuration with `authType` `oauth` has no private key. Each request carries an OIDC token, encrypted with the request's transmission key, as `Authorization: EncryptedBearer <base64>`, and is not signed. The token comes from the new `SecretsManagerOptions.oidcTokenProvider` (called once per request attempt, including retries) or `SecretsManagerOptions.oidcToken`, else from the file named by `KSM_OIDC_TOKEN_FILE` (read before every request), else from `KSM_OIDC_TOKEN`. Java callers can use `withOidcTokenProvider(...)` and `withOidcToken(...)`. See "Federated (OIDC) clients" above.
+  - Only the exact value `oauth` marks a federated configuration. A case or whitespace variant of it is an error, so the SDK never signs a request for a mistyped federated configuration. Other configurations behave as before. A one-time token with a federated configuration is refused before anything is written, and a federated configuration is never bound.
+  - `InMemoryStorage` and `LocalConfigStorage` now accept and keep the `authType` key. Before, `InMemoryStorage` refused a configuration that had it, and `LocalConfigStorage` would have dropped it on save. A configuration without `authType` is still saved without it.
+  - New exceptions, both `SecretsManagerException` subclasses: `OidcTokenException` (no usable token; thrown before any request) and `OidcRequestException` (the server rejected the request; keeps `statusCode`, `resultCode`, `serverMessage` and `tokenSource`, and adds a hint for the known rejections). Neither message contains the token, the token file path, or its content.
+  - A federated configuration may be read-only. The SDK does not write the default `serverPublicKeyId` to it, uses the default in memory when the stored id is unknown, and keeps a rotated id in memory when it can't be saved (a stored id that changes later wins). A signature configuration still fails when a rotation can't be saved.
+  - `EncryptedPayload` gained an `authorization` property and an `authorizationHeader()` method, which a custom `queryFunction` should send as the `Authorization` header. The two-argument constructor is kept for Java callers. `SecretsManagerOptions` gained two trailing constructor parameters, so, as with earlier additions, the Kotlin `copy()` signature changed: recompile Kotlin dependents rather than swapping the jar in place. New public helper `isOidcConfig(storage)`.
 
 ## 17.5.0
 - KSM-1625 - Raise an error when `HTTPS_PROXY` or `https_proxy` holds a value the SDK cannot parse
