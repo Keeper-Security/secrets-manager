@@ -11,6 +11,8 @@ module KeeperSecretsManager
     KEY_APP_KEY                 = 'appKey'.freeze
     KEY_OWNER_PUBLIC_KEY        = 'appOwnerPublicKey'.freeze
     KEY_APP_UID                 = 'appUid'.freeze
+    # "oauth" marks a federated (OIDC) client, which has no private key
+    KEY_AUTH_TYPE               = 'authType'.freeze
 
     # All valid keys
     ALL_KEYS = [
@@ -23,7 +25,8 @@ module KeeperSecretsManager
       KEY_PRIVATE_KEY,
       KEY_APP_KEY,
       KEY_OWNER_PUBLIC_KEY,
-      KEY_APP_UID
+      KEY_APP_UID,
+      KEY_AUTH_TYPE
     ].freeze
   end
 end

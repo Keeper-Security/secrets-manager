@@ -127,11 +127,19 @@ module KeeperSecretsManager
 
     # Encrypted payload wrapper
     class EncryptedPayload
-      attr_accessor :encrypted_payload, :signature
+      # authorization, when set, is the whole Authorization header value. A federated (OIDC) client
+      # sets it to "EncryptedBearer <base64>" and has no signature.
+      attr_accessor :encrypted_payload, :signature, :authorization
 
-      def initialize(encrypted_payload:, signature:)
+      def initialize(encrypted_payload:, signature: nil, authorization: nil)
         @encrypted_payload = encrypted_payload
         @signature = signature
+        @authorization = authorization
+      end
+
+      # The Authorization header for this request. A custom post function should send this value.
+      def authorization_header
+        @authorization || "Signature #{Utils.bytes_to_base64(@signature)}"
       end
     end
 

@@ -64,6 +64,45 @@ module KeeperSecretsManager
 
   class ThrottledError < ServerError; end
 
+  # A federated (OIDC) request could not get a usable token: no source is configured, the source
+  # failed, or the token is not a compact signed JWT. Raised before any request is sent. The message
+  # names the token source and never contains the token, the token file path or its content.
+  class OidcTokenError < ConfigurationError
+    attr_reader :token_source
+
+    def initialize(message, token_source: nil)
+      super(message)
+      @token_source = token_source
+    end
+  end
+
+  # The Keeper server rejected a request that carried an OIDC token. It keeps the HTTP status and the
+  # server's error code and message, names the token source and adds a hint when one is known. The
+  # message never contains the token. The original error, when there was one, is the cause.
+  class OidcRequestError < ServerError
+    attr_reader :status_code, :server_message, :token_source, :hint
+
+    def initialize(status_code:, result_code:, server_message:, token_source:)
+      @status_code = status_code
+      @server_message = server_message
+      @token_source = token_source
+      @hint = Oidc.hint_for(status_code, result_code, server_message)
+      super(result_code, build_message(result_code))
+    end
+
+    private
+
+    def build_message(result_code)
+      code = result_code.to_s.strip.empty? ? 'no error code' : result_code.to_s[0, 100]
+      msg = "The server rejected the OIDC request (HTTP #{@status_code}, #{code})"
+      detail = @server_message.to_s.strip[0, 300].to_s.sub(/\.\z/, '')
+      msg += ": #{detail}" unless detail.empty?
+      msg += ". The SDK sent the token from #{@token_source}"
+      msg += ". #{@hint}" if @hint
+      msg
+    end
+  end
+
   # Error factory
   class ErrorFactory
     def self.from_server_response(result_code, message = nil)
