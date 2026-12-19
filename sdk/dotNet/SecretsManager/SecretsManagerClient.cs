@@ -38,6 +38,22 @@ namespace SecretsManager
         // The SDK only logs an error from that request.
         public Func<int, Task> ThrottleSleep { get; }
 
+        /// <summary>
+        /// The OIDC token for a federated configuration (authType "oauth"). Use it for a token that
+        /// outlives the options. For a short-lived or rotated token use <see cref="OidcTokenFunction"/>
+        /// or the KSM_OIDC_TOKEN_FILE environment variable. A signed configuration ignores it.
+        /// </summary>
+        public string OidcToken { get; set; }
+
+        /// <summary>
+        /// Returns the OIDC token for a federated configuration (authType "oauth"). The SDK calls it once
+        /// for every request attempt, including throttle and key-rotation retries, so it can return a
+        /// fresh token each time. A signed configuration ignores it. Set <see cref="OidcToken"/> or this
+        /// function, not both. When neither is set, the SDK reads the file named by KSM_OIDC_TOKEN_FILE
+        /// before every request, then falls back to KSM_OIDC_TOKEN.
+        /// </summary>
+        public Func<Task<string>> OidcTokenFunction { get; set; }
+
         public SecretsManagerOptions(IKeyValueStorage storage, QueryFunction queryFunction = null, bool allowUnverifiedCertificate = false, string proxyUrl = null)
             : this(storage, queryFunction, allowUnverifiedCertificate, proxyUrl, null)
         {
@@ -140,10 +156,22 @@ namespace SecretsManager
         public byte[] Payload { get; }
         public byte[] Signature { get; }
 
-        public EncryptedPayload(byte[] payload, byte[] signature)
+        /// <summary>
+        /// The value of the Authorization header when it is not a signature. A federated (OIDC) request
+        /// sets it to "EncryptedBearer &lt;base64&gt;" and has no <see cref="Signature"/>. It is null for a
+        /// signed request. A custom query function must send this header when it is set.
+        /// </summary>
+        public string Authorization { get; }
+
+        public EncryptedPayload(byte[] payload, byte[] signature) : this(payload, signature, null)
+        {
+        }
+
+        public EncryptedPayload(byte[] payload, byte[] signature, string authorization)
         {
             Payload = payload;
             Signature = signature;
+            Authorization = authorization;
         }
     }
 
@@ -671,6 +699,11 @@ namespace SecretsManager
         private const int MaxThrottleDelaySec = 176; // cap on a server retry_after (BaseThrottleDelaySec * 2^4)
         private const double MaxThrottleJitter = 0.25; // jitter is 0 to +25% of the wait
         private const int MaxFollowUpWaitSec = 30; // the follow-up request after a first bind waits this long in total
+
+        // One request follows the server's "use a different public key" reply at most this many times. A
+        // rotation needs one retry. The cap stops a configuration that cannot keep the new id from looping.
+        private const int MaxKeyRotationRetries = 3;
+        private const int DefaultServerKeyId = 10;
         private static readonly object ThrottleRngLock = new object();
         internal static Random ThrottleRng = new Random(); // unit tests can replace it
 
@@ -690,6 +723,8 @@ namespace SecretsManager
 
         public static void InitializeStorage(IKeyValueStorage storage, string oneTimeToken, string hostName = null)
         {
+            // A federated configuration has no one-time token. Refuse it before anything is written.
+            Oidc.RefuseOneTimeToken(storage);
             var tokenParts = oneTimeToken.Split(':');
             string host;
             string clientKey;
@@ -1902,6 +1937,9 @@ namespace SecretsManager
 
         private static GetPayload PrepareGetPayload(IKeyValueStorage storage, QueryOptions queryOptions)
         {
+            // A federated configuration is checked first: a mistyped authType, or a missing clientId or
+            // appKey, fails here. With its app key present, a federated GetPayload never exports a public key.
+            Oidc.CheckConfig(storage);
             var clientId = storage.GetString(KeyClientId);
             if (clientId == null)
             {
@@ -1926,6 +1964,8 @@ namespace SecretsManager
 
         private static UpdatePayload PrepareUpdatePayload(IKeyValueStorage storage, KeeperRecord record, UpdateOptions updateOptions = null)
         {
+            // A mistyped authType, or a federated configuration without clientId or appKey, fails here.
+            Oidc.CheckConfig(storage);
             var clientId = storage.GetString(KeyClientId);
             if (clientId == null)
             {
@@ -1971,6 +2011,8 @@ namespace SecretsManager
 
         private static CompleteTransactionPayload PrepareCompleteTransactionPayload(IKeyValueStorage storage, string recordUid)
         {
+            // A mistyped authType, or a federated configuration without clientId or appKey, fails here.
+            Oidc.CheckConfig(storage);
             var clientId = storage.GetString(KeyClientId);
             if (clientId == null)
             {
@@ -1986,6 +2028,8 @@ namespace SecretsManager
 
         private static DeletePayload PrepareDeletePayload(IKeyValueStorage storage, string[] recordsUids)
         {
+            // A mistyped authType, or a federated configuration without clientId or appKey, fails here.
+            Oidc.CheckConfig(storage);
             var clientId = storage.GetString(KeyClientId);
             if (clientId == null)
             {
@@ -1997,6 +2041,8 @@ namespace SecretsManager
         
         private static DeleteFolderPayload PrepareDeleteFolderPayload(IKeyValueStorage storage, string[] folderUids, bool forceDeletion)
         {
+            // A mistyped authType, or a federated configuration without clientId or appKey, fails here.
+            Oidc.CheckConfig(storage);
             var clientId = storage.GetString(KeyClientId);
             if (clientId == null)
             {
@@ -2008,6 +2054,8 @@ namespace SecretsManager
 
         private static CreatePayload PrepareCreatePayload(IKeyValueStorage storage, CreateOptions createOptions, KeeperRecordData recordData, byte[] folderKey)
         {
+            // A mistyped authType, or a federated configuration without clientId or appKey, fails here.
+            Oidc.CheckConfig(storage);
             var clientId = storage.GetString(KeyClientId);
             if (clientId == null)
             {
@@ -2038,6 +2086,8 @@ namespace SecretsManager
         // the client: the record key goes out wrapped with the folder key, and there is no owner-key copy.
         private static CreatePayload PrepareCreateDrivePayload(IKeyValueStorage storage, CreateOptions createOptions, KeeperRecordData recordData, byte[] folderKey)
         {
+            // A mistyped authType, or a federated configuration without clientId or appKey, fails here.
+            Oidc.CheckConfig(storage);
             var clientId = storage.GetString(KeyClientId);
             if (clientId == null)
             {
@@ -2067,6 +2117,8 @@ namespace SecretsManager
 
         private static CreateFolderPayload PrepareCreateFolderPayload(IKeyValueStorage storage, CreateOptions createOptions, string folderName, byte[] sharedFolderKey)
         {
+            // A mistyped authType, or a federated configuration without clientId or appKey, fails here.
+            Oidc.CheckConfig(storage);
             var clientId = storage.GetString(KeyClientId);
             if (clientId == null)
             {
@@ -2095,6 +2147,8 @@ namespace SecretsManager
 
         private static UpdateFolderPayload PrepareUpdateFolderPayload(IKeyValueStorage storage, string folderUid, string folderName, byte[] folderKey, bool useGcm, byte[] folderData)
         {
+            // A mistyped authType, or a federated configuration without clientId or appKey, fails here.
+            Oidc.CheckConfig(storage);
             var clientId = storage.GetString(KeyClientId);
             if (clientId == null)
             {
@@ -2132,6 +2186,8 @@ namespace SecretsManager
 
         private static Tuple<FileUploadPayload, byte[]> PrepareFileUploadPayload(IKeyValueStorage storage, KeeperRecord ownerRecord, KeeperFileUpload file)
         {
+            // A mistyped authType, or a federated configuration without clientId or appKey, fails here.
+            Oidc.CheckConfig(storage);
             var clientId = storage.GetString(KeyClientId);
             if (clientId == null)
             {
@@ -2215,13 +2271,22 @@ namespace SecretsManager
 
         private static readonly Dictionary<int, byte[]> KeeperPublicKeys = InitKeeperKeys();
 
-        private static TransmissionKey GenerateTransmissionKey(IKeyValueStorage storage)
+        private static TransmissionKey GenerateTransmissionKey(IKeyValueStorage storage, bool oidc = false)
         {
             var transmissionKey = TransmissionKeyStub == null
                 ? CryptoUtils.GetRandomBytes(32)
                 : TransmissionKeyStub(32);
-            var keyNumberString = storage.GetString(KeyServerPubicKeyId);
-            var keyNumber = keyNumberString == null ? 10 : int.Parse(keyNumberString);
+            int keyNumber;
+            if (oidc)
+            {
+                // A federated configuration may be read-only, so the id comes from Oidc.ServerKeyId, which writes nothing.
+                keyNumber = Oidc.ServerKeyId(storage, KeeperPublicKeys.ContainsKey, DefaultServerKeyId);
+            }
+            else
+            {
+                var keyNumberString = storage.GetString(KeyServerPubicKeyId);
+                keyNumber = keyNumberString == null ? DefaultServerKeyId : int.Parse(keyNumberString);
+            }
             if (!KeeperPublicKeys.TryGetValue(keyNumber, out var keeperPublicKey))
             {
                 throw new Exception($"Key number {keyNumber} is not supported");
@@ -2291,7 +2356,8 @@ namespace SecretsManager
             request.ContentType = "application/octet-stream";
             request.Headers["PublicKeyId"] = transmissionKey.PublicKeyId.ToString();
             request.Headers["TransmissionKey"] = CryptoUtils.BytesToBase64(transmissionKey.EncryptedKey);
-            request.Headers["Authorization"] = $"Signature {CryptoUtils.BytesToBase64(payload.Signature)}";
+            // A federated (OIDC) request carries an encrypted bearer token and no signature.
+            request.Headers["Authorization"] = payload.Authorization ?? $"Signature {CryptoUtils.BytesToBase64(payload.Signature)}";
             request.Method = "POST";
 
             HttpWebResponse response;
@@ -2400,11 +2466,28 @@ namespace SecretsManager
 
                 remainingMs -= ms;
                 return throttleSleep(ms);
-            });
+            })
+            {
+                OidcToken = options.OidcToken,
+                OidcTokenFunction = options.OidcTokenFunction,
+            };
         }
 
         private static async Task<byte[]> PostQuery<T>(SecretsManagerOptions options, string path, T payload)
         {
+            // A federated (OIDC) configuration is checked before any request: a mistyped authType, a
+            // missing clientId or appKey, or both token options set is an error.
+            var oidc = Oidc.CheckConfig(options.Storage);
+            if (oidc)
+            {
+                Oidc.CheckTokenOptions(options);
+                Oidc.WarnMissingOwnerKeyOnce(options.Storage);
+            }
+            else if (options.OidcToken != null || options.OidcTokenFunction != null)
+            {
+                Oidc.WarnIgnoredTokenOptionOnce(options.Storage);
+            }
+
             var hostName = options.Storage.GetString(KeyHostname);
             if (hostName == null)
             {
@@ -2414,10 +2497,23 @@ namespace SecretsManager
             var url = $"https://{hostName}/api/rest/sm/v1/{path}";
             var throttleSleep = options.ThrottleSleep ?? (ms => Task.Delay(ms));
             var throttleAttempt = 0;
+            var keyRotations = 0;
             while (true)
             {
-                var transmissionKey = GenerateTransmissionKey(options.Storage);
-                var encryptedPayload = EncryptAndSignPayload(options.Storage, transmissionKey, payload);
+                var transmissionKey = GenerateTransmissionKey(options.Storage, oidc);
+                EncryptedPayload encryptedPayload;
+                string oidcToken = null;
+                string oidcTokenSource = null;
+                if (oidc)
+                {
+                    // The token is resolved again for every attempt, so a rotated token is never reused.
+                    (oidcToken, oidcTokenSource) = await Oidc.ResolveToken(options);
+                    encryptedPayload = Oidc.EncryptWithBearer(JsonUtils.SerializeJson(payload), transmissionKey, oidcToken);
+                }
+                else
+                {
+                    encryptedPayload = EncryptAndSignPayload(options.Storage, transmissionKey, payload);
+                }
                 var response = options.QueryFunction == null
                     ? await PostFunction(url, transmissionKey, encryptedPayload, options.AllowUnverifiedCertificate, options.ProxyUrl)
                     : await options.QueryFunction(url, transmissionKey, encryptedPayload, options.ProxyUrl);
@@ -2443,18 +2539,48 @@ namespace SecretsManager
                         }
                     }
 
+                    KeeperError error = null;
                     try
                     {
-                        var error = JsonSerializer.Deserialize<KeeperError>(response.Data);
-                        if (error?.error == "key")
-                        {
-                            options.Storage.SaveString(KeyServerPubicKeyId, error.key_id.ToString());
-                            continue;
-                        }
+                        error = JsonSerializer.Deserialize<KeeperError>(response.Data);
                     }
                     catch
                     {
                         // ignored
+                    }
+
+                    if (error?.error == "key")
+                    {
+                        keyRotations++;
+                        if (keyRotations > MaxKeyRotationRetries)
+                        {
+                            throw new Exception($"The server public key rotation did not complete after {MaxKeyRotationRetries} attempts");
+                        }
+
+                        if (oidc)
+                        {
+                            if (!KeeperPublicKeys.ContainsKey(error.key_id))
+                            {
+                                throw new Exception($"The server asked for public key id {error.key_id}, which this SDK version does not support");
+                            }
+                            Oidc.KeepServerKeyId(options.Storage, error.key_id);
+                            continue;
+                        }
+
+                        try
+                        {
+                            options.Storage.SaveString(KeyServerPubicKeyId, error.key_id.ToString());
+                            continue;
+                        }
+                        catch
+                        {
+                            // ignored: the server reply is thrown below, as before
+                        }
+                    }
+
+                    if (oidc)
+                    {
+                        throw Oidc.Rejection(response.StatusCode, response.Data, oidcTokenSource, oidcToken, hostName);
                     }
 
                     throw new Exception(CryptoUtils.BytesToString(response.Data));
