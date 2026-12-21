@@ -26,7 +26,8 @@ class FederatedTest(unittest.TestCase):
     def setUp(self):
         self.env = patch.dict(os.environ, {}, clear=False)
         self.env.start()
-        for name in ('KSM_FEDERATED_TOKEN_FILE', 'KSM_FEDERATED_TOKEN', 'KSM_CONFIG', 'KSM_TOKEN'):
+        for name in ('KSM_OIDC_TOKEN_FILE', 'KSM_OIDC_TOKEN', 'KSM_FEDERATED_TOKEN_FILE', 'KSM_FEDERATED_TOKEN',
+                     'KSM_CONFIG', 'KSM_TOKEN'):
             os.environ.pop(name, None)
 
     def tearDown(self):
@@ -89,7 +90,7 @@ class FederatedTest(unittest.TestCase):
             token_file = os.path.join(tmp, 'token')
             with open(token_file, 'w') as fh:
                 fh.write('file-token-1\n')
-            os.environ['KSM_FEDERATED_TOKEN_FILE'] = token_file
+            os.environ['KSM_OIDC_TOKEN_FILE'] = token_file
             secrets_manager = SecretsManager(config=federated_config())
             sent = self.queue_responses(secrets_manager, count=2)
 
@@ -101,7 +102,7 @@ class FederatedTest(unittest.TestCase):
         self.assertEqual(['file-token-1', 'file-token-2'], [self.sent_token(*s) for s in sent])
 
     def test_token_from_environment(self):
-        os.environ['KSM_FEDERATED_TOKEN'] = 'env-token'
+        os.environ['KSM_OIDC_TOKEN'] = 'env-token'
         secrets_manager = SecretsManager(config=federated_config())
         sent = self.queue_responses(secrets_manager)
 
@@ -160,3 +161,73 @@ class FederatedTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class FederatedTokenNamesTest(FederatedTest):
+    """The token sources use the same names as the other KSM SDKs; the earlier names still work"""
+
+    def run_once(self, **kwargs):
+        secrets_manager = SecretsManager(config=federated_config(), **kwargs)
+        sent = self.queue_responses(secrets_manager)
+        secrets_manager.get_secrets()
+        return self.sent_token(*sent[0])
+
+    def test_oidc_token_option(self):
+        self.assertEqual('option-token', self.run_once(oidc_token='option-token'))
+        self.assertEqual('callable-token', self.run_once(oidc_token=lambda: 'callable-token'))
+
+    def test_federated_token_is_still_accepted(self):
+        self.assertEqual('old-name-token', self.run_once(federated_token='old-name-token'))
+
+    def test_both_option_names_are_an_error(self):
+        with self.assertRaisesRegex(ValueError, 'not both'):
+            SecretsManager(config=federated_config(), oidc_token='a', federated_token='b')
+
+    def test_earlier_environment_names_still_work(self):
+        os.environ['KSM_FEDERATED_TOKEN'] = 'old-env-token'
+        self.assertEqual('old-env-token', self.run_once())
+        with tempfile.TemporaryDirectory() as tmp:
+            token_file = os.path.join(tmp, 'token')
+            with open(token_file, 'w') as fh:
+                fh.write('old-file-token')
+            os.environ['KSM_FEDERATED_TOKEN_FILE'] = token_file
+            self.assertEqual('old-file-token', self.run_once())
+
+    def test_oidc_names_win_over_the_earlier_names(self):
+        os.environ['KSM_FEDERATED_TOKEN'] = 'old-env-token'
+        os.environ['KSM_OIDC_TOKEN'] = 'oidc-env-token'
+        self.assertEqual('oidc-env-token', self.run_once())
+        with tempfile.TemporaryDirectory() as tmp:
+            old_file, new_file = os.path.join(tmp, 'old'), os.path.join(tmp, 'new')
+            for path, text in ((old_file, 'old-file-token'), (new_file, 'oidc-file-token')):
+                with open(path, 'w') as fh:
+                    fh.write(text)
+            os.environ['KSM_FEDERATED_TOKEN_FILE'] = old_file
+            os.environ['KSM_OIDC_TOKEN_FILE'] = new_file
+            self.assertEqual('oidc-file-token', self.run_once())
+
+    def test_the_token_file_wins_over_the_token_variable(self):
+        os.environ['KSM_OIDC_TOKEN'] = 'env-token'
+        with tempfile.TemporaryDirectory() as tmp:
+            token_file = os.path.join(tmp, 'token')
+            with open(token_file, 'w') as fh:
+                fh.write('file-token')
+            os.environ['KSM_OIDC_TOKEN_FILE'] = token_file
+            self.assertEqual('file-token', self.run_once())
+
+    def test_an_empty_token_file_names_the_variable_not_the_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            token_file = os.path.join(tmp, 'very-secret-path-name')
+            with open(token_file, 'w') as fh:
+                fh.write('  \n')
+            os.environ['KSM_OIDC_TOKEN_FILE'] = token_file
+            secrets_manager = SecretsManager(config=federated_config())
+            self.queue_responses(secrets_manager)
+            with self.assertRaises(KeeperError) as ctx:
+                secrets_manager.get_secrets()
+        self.assertIn('KSM_OIDC_TOKEN_FILE', str(ctx.exception))
+        self.assertNotIn('very-secret-path-name', str(ctx.exception))
+
+    def test_missing_token_message_names_the_oidc_variables(self):
+        with self.assertRaisesRegex(ValueError, 'KSM_OIDC_TOKEN_FILE or KSM_OIDC_TOKEN'):
+            SecretsManager(config=federated_config())

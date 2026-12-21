@@ -58,8 +58,21 @@ _FOLDER_DELETE_NOT_FOUND = ("Folder [{}] is either not associated with this devi
                             " or doesn't exist")
 
 AUTH_TYPE_OAUTH = 'oauth'
+# Federated token sources, the same names as the other KSM SDKs (JavaScript, Go, .NET, Java, Ruby, Rust).
+OIDC_TOKEN_FILE_ENV = 'KSM_OIDC_TOKEN_FILE'
+OIDC_TOKEN_ENV = 'KSM_OIDC_TOKEN'
+# Earlier names, still read when the KSM_OIDC_* variable is not set.
 FEDERATED_TOKEN_FILE_ENV = 'KSM_FEDERATED_TOKEN_FILE'
 FEDERATED_TOKEN_ENV = 'KSM_FEDERATED_TOKEN'
+
+
+def _env_first(*names):
+    """The first of the environment variables that is set, as (name, value), or (None, None)"""
+    for name in names:
+        value = os.environ.get(name)
+        if value:
+            return name, value
+    return None, None
 
 
 def find_secrets_by_title(record_title, records):
@@ -109,16 +122,20 @@ class SecretsManager:
                  server_public_key=None,
                  server_public_key_id=None,
                  federated_token=None,
+                 oidc_token=None,
                  ):
         """Construct a SecretsManager client.
 
         Federated clients: a config with ``"authType": "oauth"`` has no private key. Every request carries a
         token from the client's identity provider instead.
 
-        :param federated_token: The federated token (JWT) for a federated config, or a callable that returns
+        :param oidc_token: The federated token (JWT) for a federated config, or a callable that returns
             one. A callable is called for every request, so it can return a fresh token. If omitted,
-            the token is read from the file in ``KSM_FEDERATED_TOKEN_FILE`` (re-read on every request, for
-            rotated tokens such as Kubernetes projected tokens) or from ``KSM_FEDERATED_TOKEN``.
+            the token is read from the file in ``KSM_OIDC_TOKEN_FILE`` (re-read on every request, for
+            rotated tokens such as Kubernetes projected tokens) or from ``KSM_OIDC_TOKEN``. These are the
+            same names as in the other KSM SDKs. The earlier names ``KSM_FEDERATED_TOKEN_FILE`` and
+            ``KSM_FEDERATED_TOKEN`` are still read when the ``KSM_OIDC_*`` variable is not set.
+        :param federated_token: The earlier name of ``oidc_token``. Pass one or the other, not both.
 
         Custom-server-key parameters (KSM-932) — both optional, intended for
         isolated deployments where the server public key is not shipped with
@@ -241,7 +258,9 @@ class SecretsManager:
 
         self.proxy_url = proxy_url or None
 
-        self.federated_token = federated_token
+        if oidc_token is not None and federated_token is not None:
+            raise ValueError("Pass oidc_token or federated_token (its earlier name), not both")
+        self.federated_token = oidc_token if oidc_token is not None else federated_token
 
         self._init()
 
@@ -293,10 +312,11 @@ class SecretsManager:
             for key in (ConfigKeys.KEY_CLIENT_ID, ConfigKeys.KEY_APP_KEY):
                 if not self.config.get(key):
                     raise ValueError("Federated (OAuth) config is missing \"{}\"".format(key.value))
-            if not (self.federated_token or os.environ.get(FEDERATED_TOKEN_FILE_ENV)
-                    or os.environ.get(FEDERATED_TOKEN_ENV)):
-                raise ValueError("Federated (OAuth) config needs a federated token: pass federated_token,"
-                                 " or set {} or {}".format(FEDERATED_TOKEN_FILE_ENV, FEDERATED_TOKEN_ENV))
+            if not (self.federated_token
+                    or _env_first(OIDC_TOKEN_FILE_ENV, FEDERATED_TOKEN_FILE_ENV)[0]
+                    or _env_first(OIDC_TOKEN_ENV, FEDERATED_TOKEN_ENV)[0]):
+                raise ValueError("Federated (OAuth) config needs a federated token: pass oidc_token,"
+                                 " or set {} or {}".format(OIDC_TOKEN_FILE_ENV, OIDC_TOKEN_ENV))
             if not self.config.get(ConfigKeys.KEY_OWNER_PUBLIC_KEY):
                 self.logger.warning("Federated config has no appOwnerPublicKey: records can be read, but not created")
             return
@@ -357,18 +377,20 @@ class SecretsManager:
 
     def get_federated_token(self):
         """The federated token of a federated client, read fresh for every request"""
-        source = 'federated_token'
+        source = 'oidc_token'
+        file_env, token_file = _env_first(OIDC_TOKEN_FILE_ENV, FEDERATED_TOKEN_FILE_ENV)
         if callable(self.federated_token):
             token = self.federated_token()
         elif self.federated_token:
             token = self.federated_token
-        elif os.environ.get(FEDERATED_TOKEN_FILE_ENV):
-            source = os.environ.get(FEDERATED_TOKEN_FILE_ENV)
-            with open(source, 'r', encoding='utf-8') as fh:
+        elif token_file:
+            # Name the variable, not the path, in errors
+            source = file_env
+            with open(token_file, 'r', encoding='utf-8') as fh:
                 token = fh.read()
         else:
-            source = FEDERATED_TOKEN_ENV
-            token = os.environ.get(FEDERATED_TOKEN_ENV)
+            source, token = _env_first(OIDC_TOKEN_ENV, FEDERATED_TOKEN_ENV)
+            source = source or OIDC_TOKEN_ENV
         token = (token or '').strip()
         if not token:
             raise KeeperError("The federated token from {} is empty".format(source))
