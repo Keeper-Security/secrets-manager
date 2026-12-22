@@ -964,7 +964,9 @@ module KeeperSecretsManager
         @unsaved_key_id_warned = false
         provider = options[:oidc_token_provider]
         fixed = options[:oidc_token]
-        has_option = !provider.nil? || !(fixed.nil? || fixed.to_s.strip.empty?)
+        provider_supplied = options.key?(:oidc_token_provider)
+        fixed_supplied = options.key?(:oidc_token)
+        has_option = provider_supplied || fixed_supplied
 
         unless Oidc.oidc_config?(config)
           if has_option
@@ -977,11 +979,11 @@ module KeeperSecretsManager
         unless token.nil? || token.to_s.strip.empty?
           raise ConfigurationError, "A one-time access token cannot be used with a federated (authType 'oauth') configuration"
         end
-        if !provider.nil? && !(fixed.nil? || fixed.to_s.strip.empty?)
+        if provider_supplied && fixed_supplied
           raise ConfigurationError, 'Pass the oidc_token option or the oidc_token_provider option, not both'
         end
-        raise ConfigurationError, 'The oidc_token_provider option must respond to call' if provider && !provider.respond_to?(:call)
-        raise ConfigurationError, 'The oidc_token option must be a String' unless fixed.nil? || fixed.is_a?(String)
+        raise ConfigurationError, 'The oidc_token_provider option must respond to call' if provider_supplied && !provider.respond_to?(:call)
+        raise ConfigurationError, 'The oidc_token option must be a String' if fixed_supplied && !fixed.is_a?(String)
 
         Oidc.validate_config!(config)
         @oidc_token_provider = provider

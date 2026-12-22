@@ -165,7 +165,7 @@ The token's audience must be `https://<Keeper host>`, for example `https://keepe
 
 - **`KSM_OIDC_TOKEN_FILE`** names a file that holds the token. The SDK reads the file before every request, so a token that is rotated in place is picked up. A Kubernetes projected ServiceAccount token is an example.
 - **`KSM_OIDC_TOKEN`** holds the token itself. The SDK reads it only when `KSM_OIDC_TOKEN_FILE` is not set. If `KSM_OIDC_TOKEN_FILE` is set but the file can't be read, the SDK raises an error. It does not fall back to `KSM_OIDC_TOKEN`.
-- **`oidc_token_provider:`** takes any object that responds to `call` (a lambda, for example). The SDK calls it before every request attempt, including retries. **`oidc_token:`** takes a fixed token. Either option takes precedence over the environment. Pass one of them, not both.
+- **`oidc_token_provider:`** takes any object that responds to `call` (a lambda, for example). The SDK calls it before every request attempt, including retries. **`oidc_token:`** takes a fixed token. Either option takes precedence over the environment. Pass one of them, not both. A supplied token or provider must be valid; a blank selected source does not fall back to another source.
 
 ```ruby
 require 'keeper_secrets_manager'

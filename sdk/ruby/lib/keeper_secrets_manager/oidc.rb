@@ -79,7 +79,7 @@ module KeeperSecretsManager
       # token option, the file named by KSM_OIDC_TOKEN_FILE, then KSM_OIDC_TOKEN. When
       # KSM_OIDC_TOKEN_FILE is set but the file can't be used, there is no fallback to KSM_OIDC_TOKEN.
       def resolve_token(provider: nil, token: nil, env: ENV)
-        if provider
+        if !provider.nil?
           source = SOURCE_PROVIDER
           begin
             value = provider.call
@@ -87,10 +87,10 @@ module KeeperSecretsManager
             # The class name only: the message of the provider's error can hold a path or the token.
             raise OidcTokenError.new("Getting the OIDC token from #{source} failed (#{e.class})", token_source: source), cause: nil
           end
-        elsif !blank?(token)
+        elsif !token.nil?
           source = SOURCE_OPTION
           value = token
-        elsif !blank?(env[ENV_TOKEN_FILE])
+        elsif env.key?(ENV_TOKEN_FILE)
           source = SOURCE_ENV_FILE
           value = read_token_file(env[ENV_TOKEN_FILE].strip)
         elsif !blank?(env[ENV_TOKEN])

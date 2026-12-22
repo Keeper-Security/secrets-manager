@@ -386,6 +386,56 @@ RSpec.describe 'Federated (OIDC) client authentication' do
       expect(server.requests.first.token).to eq(token)
     end
 
+    it 'uses KSM_OIDC_TOKEN in direct resolution when the provider is absent' do
+      token = fake_jwt('direct-env')
+      expect(ksm::Oidc.resolve_token(env: { 'KSM_OIDC_TOKEN' => token })).to eq([token, 'KSM_OIDC_TOKEN'])
+    end
+
+    it 'refuses a false provider in direct resolution instead of using KSM_OIDC_TOKEN' do
+      ambient_token = fake_jwt('ambient')
+      error = nil
+
+      expect do
+        ksm::Oidc.resolve_token(provider: false, env: { 'KSM_OIDC_TOKEN' => ambient_token })
+      end.to raise_error(ksm::OidcTokenError) { |e| error = e }
+      expect(error.token_source).to eq('the oidc_token_provider option')
+      expect(error.cause).to be_nil
+      expect_no_leak(ambient_token, error.message)
+    end
+
+    ['', '  '].each do |blank_token|
+      it "refuses the explicit #{blank_token.inspect} token option instead of using KSM_OIDC_TOKEN" do
+        ambient_token = fake_jwt('ambient')
+        ENV['KSM_OIDC_TOKEN'] = ambient_token
+        manager, server = oidc_client(oidc_token: blank_token)
+        error = nil
+
+        expect { manager.get_secrets }.to raise_error(ksm::OidcTokenError) { |e| error = e }
+        expect(error.message).to include('from the oidc_token option is empty')
+        expect(error.token_source).to eq('the oidc_token option')
+        expect(error.cause).to be_nil
+        expect(server.requests).to be_empty
+        expect_no_leak(ambient_token, error.message, log.string)
+      end
+    end
+
+    ['', '  '].each do |blank_path|
+      it "refuses a set #{blank_path.inspect} token file instead of using KSM_OIDC_TOKEN" do
+        ambient_token = fake_jwt('ambient')
+        ENV['KSM_OIDC_TOKEN_FILE'] = blank_path
+        ENV['KSM_OIDC_TOKEN'] = ambient_token
+        manager, server = oidc_client
+        error = nil
+
+        expect { manager.get_secrets }.to raise_error(ksm::OidcTokenError) { |e| error = e }
+        expect(error.message).to include('KSM_OIDC_TOKEN_FILE does not exist')
+        expect(error.token_source).to eq('KSM_OIDC_TOKEN_FILE')
+        expect(error.cause).to be_nil
+        expect(server.requests).to be_empty
+        expect_no_leak(ambient_token, error.message, log.string)
+      end
+    end
+
     it 'prefers the oidc_token option over the environment' do
       Dir.mktmpdir do |dir|
         File.write(File.join(dir, 'token'), fake_jwt('file'))
@@ -447,7 +497,11 @@ RSpec.describe 'Federated (OIDC) client authentication' do
       ['missing appKey', ->(c) { c.delete('appKey') }, {}, 'missing appKey'],
       ['a one-time token', ->(_c) {}, { token: 'US:abcdefghijklmnop' }, 'one-time access token cannot be used'],
       ['both token options', ->(_c) {}, { oidc_token: 'a.b.c', oidc_token_provider: -> { 'a.b.c' } }, 'not both'],
+      ['a provider and a blank token option', ->(_c) {}, { oidc_token: ' ', oidc_token_provider: -> { 'a.b.c' } }, 'not both'],
+      ['an explicit nil provider', ->(_c) {}, { oidc_token_provider: nil }, 'must respond to call'],
+      ['a false provider', ->(_c) {}, { oidc_token_provider: false }, 'must respond to call'],
       ['a provider without call', ->(_c) {}, { oidc_token_provider: 'a.b.c' }, 'must respond to call'],
+      ['an explicit nil oidc_token', ->(_c) {}, { oidc_token: nil }, 'must be a String'],
       ['a non-String oidc_token', ->(_c) {}, { oidc_token: 42 }, 'must be a String']
     ].each do |name, mutate, options, message|
       it "refuses #{name} before any request" do
