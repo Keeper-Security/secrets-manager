@@ -83,8 +83,4 @@ RSpec.describe 'File notation on decrypted records' do
     expect(log_io.string).to include('https://files.example.invalid/f')
     expect(log_io.string).not_to include('secret-signature')
   end
-
-  it 'has no get_file_data method' do
-    expect(sm).not_to respond_to(:get_file_data)
-  end
 end

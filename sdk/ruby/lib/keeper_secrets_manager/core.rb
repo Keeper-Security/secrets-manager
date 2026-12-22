@@ -878,6 +878,23 @@ module KeeperSecretsManager
         }
       end
 
+      # Return decrypted file bytes. Pass the owner record UID to limit the lookup.
+      def get_file_data(file_uid, record_uid: nil)
+        raise ArgumentError, 'File UID is required' unless file_uid.is_a?(String) && !file_uid.empty?
+        if !record_uid.nil? && (!record_uid.is_a?(String) || record_uid.empty?)
+          raise ArgumentError, 'Record UID must be a non-empty String'
+        end
+
+        get_secrets(record_uid).each do |record|
+          next if record_uid && record.uid != record_uid
+
+          file = record.files.find { |entry| entry['fileUid'] == file_uid }
+          return download_file(file)['data'] if file
+        end
+
+        raise Error, "File not found: #{file_uid}"
+      end
+
       # Download file thumbnail
       def download_thumbnail(file_data)
         if file_data.is_a?(Dto::KeeperFile)
