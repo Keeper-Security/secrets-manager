@@ -9,6 +9,7 @@
 ### Changed
 - **KSM-1224, KSM-2015**: `get_file_data(file_uid)` now returns decrypted file bytes. Pass the owner record UID as `record_uid:` to request only that record.
 - **KSM-1869**: **BREAKING**: The minimum Ruby version is now 3.3. Ruby 3.1 and 3.2 are end of life. The `json` gem is now a runtime dependency at version 2.21.2 or later, which removes the older versions with published advisories and limits how much input a parse error message quotes.
+- **KSM-2016**: **BREAKING**: `update_secret_with_options` and `save_with_options` apply updates without staging them by default. To stage an update for finalization or rollback, set `transaction_type: 'general'` in `UpdateOptions`. By default, `update_secret` still stages and finalizes the update.
 - **KSM-1992**: **BREAKING**: `CachingPostFunction` no longer caches `get_folders` replies. A `get_folders` call always goes to the network, and with the network off it raises `NetworkError`. The cache holds `get_secret` replies only, as in the Python SDK.
 
 ### Fixed
