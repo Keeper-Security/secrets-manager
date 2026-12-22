@@ -80,13 +80,20 @@ module KeeperSecretsManager
       # Generate a cryptographically secure random password.
       #
       # A positive count sets a minimum. A negative count sets an exact count.
-      # A zero count excludes the group. Omit a count or use nil to allow the
-      # group without a minimum.
+      # A zero count excludes the group. If all four counts are zero, use all
+      # groups that contain characters. Omit a count or use nil to allow the
+      # group without a minimum. The default does not guarantee a character
+      # from each group.
       #
       # If all counts are zero or negative and the required characters do not
-      # fill the password, treat negative counts as minimums. If no group is
-      # available to fill the password, use all groups.
+      # fill the password, treat negative counts as minimums.
       # The password can be longer than length if the counts require it.
+      # Raise an error if no allowed character can fill the remaining length.
+      #
+      # Check the custom special character set only when the generator uses
+      # it. Remove duplicate entries. Reject ASCII letters and digits, control
+      # characters, Unicode default ignorable characters, and whitespace other
+      # than ASCII space.
       #
       # @param length [Integer] Positive minimum password length (default: 32)
       # @param lowercase [Integer, nil] Lowercase letter count
@@ -125,39 +132,41 @@ module KeeperSecretsManager
           raise ArgumentError, 'Special character set must be a string'
         end
 
-        begin
-          special_characterset = special_characterset.encode(Encoding::UTF_8)
-        rescue EncodingError
-          raise ArgumentError, 'Special character set cannot be converted to UTF-8'
+        required_counts = counts.map { |count| count&.abs || 0 }
+        remaining = length - required_counts.sum
+        all_zero = counts.all?(0)
+        all_exact = counts.all? { |count| count && count <= 0 }
+        fill_groups = counts.map do |count|
+          all_zero || count.nil? || count.positive? || (all_exact && count.negative?)
         end
-        # Conversion can skip the byte check when the input already uses UTF-8.
-        unless special_characterset.valid_encoding?
-          raise ArgumentError, 'Special character set contains invalid UTF-8'
-        end
-        if special_characterset.empty? && special_characters && !special_characters.zero?
+
+        special_count = required_counts.last
+        special_chars = if special_count.positive? || (remaining.positive? && fill_groups.last)
+                          password_special_chars(special_characterset)
+                        else
+                          []
+                        end
+        if special_count.positive? && special_chars.empty?
           raise ArgumentError, 'Special character set cannot be empty with a nonzero count'
         end
 
         groups = [
-          [lowercase, 'abcdefghijklmnopqrstuvwxyz'],
-          [uppercase, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'],
-          [digits, '0123456789'],
-          [special_characters, special_characterset]
+          'abcdefghijklmnopqrstuvwxyz'.chars,
+          'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.chars,
+          '0123456789'.chars,
+          special_chars
         ]
-        password_chars = groups.flat_map do |count, chars|
-          Array.new(count&.abs || 0) { chars[SecureRandom.random_number(chars.length)] }
-        end
-        remaining = length - password_chars.length
-
+        draws = required_counts.zip(groups)
         if remaining.positive?
-          # Treat negative counts as minimums only if all counts are nonpositive.
-          relax_exact_counts = groups.all? { |count, _chars| count && count <= 0 }
-          fill_chars = groups.filter_map do |count, chars|
-            chars if count.nil? || count.positive? || (relax_exact_counts && count.negative?)
-          end.join
-          fill_chars = groups.map(&:last).join if fill_chars.empty?
+          fill_chars = groups.zip(fill_groups).flat_map { |chars, allowed| allowed ? chars : [] }
+          if fill_chars.empty?
+            raise ArgumentError, 'No character set is available to fill the requested length'
+          end
 
-          remaining.times { password_chars << fill_chars[SecureRandom.random_number(fill_chars.length)] }
+          draws << [remaining, fill_chars]
+        end
+        password_chars = draws.flat_map do |count, chars|
+          Array.new(count) { chars[SecureRandom.random_number(chars.length)] }
         end
 
         # Shuffle the characters with Fisher-Yates and SecureRandom.
@@ -289,6 +298,23 @@ module KeeperSecretsManager
           sleep(delay)
           retry
         end
+      end
+
+      private
+
+      def password_special_chars(charset)
+        utf8 = charset.encode(Encoding::UTF_8)
+        # Conversion can skip the byte check when the input already uses UTF-8.
+        unless utf8.valid_encoding?
+          raise ArgumentError, 'Special character set contains invalid UTF-8'
+        end
+        if utf8.match?(/[A-Za-z0-9\p{Cc}\p{Default_Ignorable_Code_Point}]|(?! )\p{White_Space}/u)
+          raise ArgumentError, 'Special character set contains a character that is not allowed'
+        end
+
+        utf8.chars.uniq
+      rescue EncodingError
+        raise ArgumentError, 'Special character set cannot be converted to UTF-8'
       end
     end
   end

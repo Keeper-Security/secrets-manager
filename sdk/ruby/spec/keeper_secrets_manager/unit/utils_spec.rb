@@ -3,7 +3,8 @@ require 'spec_helper'
 RSpec.describe KeeperSecretsManager::Utils do
   describe '.generate_password' do
     let(:special_set) { '"!@#$%()+;<>=?[]{}^.,' }
-    let(:all_chars) { 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789' + special_set }
+    let(:alphanumeric_set) { 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789' }
+    let(:all_chars) { alphanumeric_set + special_set }
 
     def expect_fill_characters(chars, **counts)
       allow(SecureRandom).to receive(:random_number) { |limit| limit - 1 }
@@ -41,6 +42,11 @@ RSpec.describe KeeperSecretsManager::Utils do
 
     it 'uses all groups when all counts are zero' do
       expect_fill_characters(all_chars, lowercase: 0, uppercase: 0, digits: 0, special_characters: 0)
+    end
+
+    it 'uses all other groups when all counts are zero and the special character set is empty' do
+      expect_fill_characters(alphanumeric_set,
+                             lowercase: 0, uppercase: 0, digits: 0, special_characters: 0, special_characterset: '')
     end
 
     it 'satisfies the minimum count for each group' do
@@ -111,8 +117,64 @@ RSpec.describe KeeperSecretsManager::Utils do
       expect(password.chars).to match_array('!?!?!?'.chars)
     end
 
-    it 'counts Unicode characters in a custom special character set' do
-      expect_fill_characters('!§', lowercase: 0, uppercase: 0, digits: 0, special_characterset: '!§')
+    it 'removes duplicate characters from both the required and fill sets' do
+      allow(SecureRandom).to receive(:random_number) { |limit| limit - 1 }
+      # Six character draws and the last shuffle step use a limit of 2.
+      expect(SecureRandom).to receive(:random_number).with(2).exactly(7).times.and_return(0, 1, 0, 1, 0, 1, 1)
+
+      password = described_class.generate_password(length: 6, lowercase: 0, uppercase: 0, digits: 0,
+                                                   special_characters: 2, special_characterset: '!!??'.freeze)
+      expect(password.chars).to match_array('!?!?!?'.chars)
+    end
+
+    it 'accepts ASCII space and visible Unicode characters in a custom special character set' do
+      chars = "! é§\u0660\u{1F600}"
+      expect_fill_characters(chars, lowercase: 0, uppercase: 0, digits: 0, special_characterset: chars)
+    end
+
+    {
+      'required characters' => { length: 1, special_characters: -1 },
+      'fill characters' => { length: 1, lowercase: 0, uppercase: 0, digits: 0 }
+    }.each do |draw_type, options|
+      context "when the special character set supplies #{draw_type}" do
+        {
+          'an ASCII lowercase letter' => 'a',
+          'an ASCII uppercase letter' => 'A',
+          'an ASCII digit' => '0',
+          'an ASCII control character' => "\0",
+          'a non-ASCII control character' => "\u0081",
+          'a tab' => "\t",
+          'a nonbreaking space' => "\u00A0",
+          'a zero-width joiner' => "\u200D",
+          'a variation selector' => "\uFE0F"
+        }.each do |description, character|
+          it "rejects #{description}" do
+            expect(SecureRandom).not_to receive(:random_number)
+            expect do
+              described_class.generate_password(**options, special_characterset: "!#{character}")
+            end.to raise_error(ArgumentError, /special character set/i)
+          end
+        end
+      end
+    end
+
+    it 'checks the special character set when all four counts are zero' do
+      expect(SecureRandom).not_to receive(:random_number)
+      expect do
+        described_class.generate_password(length: 1, lowercase: 0, uppercase: 0, digits: 0,
+                                          special_characters: 0, special_characterset: 'A')
+      end.to raise_error(ArgumentError, /special character set/i)
+    end
+
+    it 'ignores the contents of a disabled special character set' do
+      expect_fill_characters(alphanumeric_set, special_characters: 0, special_characterset: "A\u200D")
+    end
+
+    it 'does not convert the special character set when the required characters fill the password' do
+      expect(SecureRandom).to receive(:random_number).with(10).once.and_return(3)
+
+      password = described_class.generate_password(length: 1, digits: 1, special_characterset: "\xFF".b)
+      expect(password).to eq('3')
     end
 
     [Encoding::UTF_16LE, Encoding::UTF_16BE, Encoding::ISO_8859_1].each do |encoding|
@@ -129,6 +191,14 @@ RSpec.describe KeeperSecretsManager::Utils do
     it 'uses the available characters when the custom special character set is empty' do
       password = described_class.generate_password(length: 32, special_characterset: '')
       expect(password).to match(/\A[a-zA-Z0-9]{32}\z/)
+    end
+
+    it 'rejects an empty fill set when not all four counts are zero' do
+      expect(SecureRandom).not_to receive(:random_number)
+      expect do
+        described_class.generate_password(length: 1, lowercase: 0, uppercase: 0, digits: 0,
+                                          special_characterset: '')
+      end.to raise_error(ArgumentError, /fill/i)
     end
 
     it 'uses SecureRandom to select and shuffle characters' do
@@ -163,6 +233,12 @@ RSpec.describe KeeperSecretsManager::Utils do
     it 'rejects a special character set that is not a string' do
       expect do
         described_class.generate_password(special_characterset: nil)
+      end.to raise_error(ArgumentError, 'Special character set must be a string')
+    end
+
+    it 'rejects a disabled special character set that is not a string' do
+      expect do
+        described_class.generate_password(special_characters: 0, special_characterset: nil)
       end.to raise_error(ArgumentError, 'Special character set must be a string')
     end
 

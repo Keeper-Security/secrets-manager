@@ -88,7 +88,6 @@ begin
 
     secrets_manager.update_secret_with_options(secret, update_options)
     puts '✓ Password rotated with transaction tracking'
-    puts "  New password: #{new_password[0..5]}..." # Show first 6 chars only
 
   rescue StandardError => e
     puts "✗ Error: #{e.message}"
