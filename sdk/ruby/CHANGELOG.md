@@ -7,7 +7,7 @@
 - **KSM-1979**: The README has a new "Throttled requests" section about the automatic throttle retry. One wait is at most 220 seconds. With no `retry_after` in the reply, the 5 waits of one request total 341 to 426.25 seconds. The SDK sets no overall time limit for a call.
 
 ### Changed
-- **KSM-1224, KSM-2015**: `get_file_data(file_uid)` now returns decrypted file bytes. Pass the owner record UID as `record_uid:` to request only that record. Without `record_uid:`, the SDK reads all accessible records and can reach the server record limit. Pass an entry of `record.files` to `download_file` to skip the record lookup.
+- **KSM-1224, KSM-2015**: `get_file_data(file_uid)` now returns decrypted file bytes. Pass the owner record UID as `record_uid:` to request only that record.
 - **KSM-1869**: **BREAKING**: The minimum Ruby version is now 3.3. Ruby 3.1 and 3.2 are end of life. The `json` gem is now a runtime dependency at version 2.21.2 or later, which removes the older versions with published advisories and limits how much input a parse error message quotes.
 - **KSM-1992**: **BREAKING**: `CachingPostFunction` no longer caches `get_folders` replies. A `get_folders` call always goes to the network, and with the network off it raises `NetworkError`. The cache holds `get_secret` replies only, as in the Python SDK.
 
