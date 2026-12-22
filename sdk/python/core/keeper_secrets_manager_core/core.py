@@ -9,6 +9,7 @@
 # Copyright 2023 Keeper Security Inc.
 # Contact: sm@keepersecurity.com
 
+import errno
 import hmac
 import json
 import logging
@@ -16,6 +17,7 @@ import os
 import random
 import re
 import requests
+import stat
 import sys
 import time
 from base64 import urlsafe_b64decode
@@ -56,6 +58,81 @@ _FOLDER_NOT_EDITABLE = "Error: access_denied, message=Folder {} is not editable"
 _FOLDER_DELETE_SHARED_FOLDER = "Folder [{}] is a shared folder and cannot be deleted"
 _FOLDER_DELETE_NOT_FOUND = ("Folder [{}] is either not associated with this device, has already been deleted,"
                             " or doesn't exist")
+
+AUTH_TYPE_OAUTH = 'oauth'
+# Federated token sources, the same names as the other KSM SDKs (JavaScript, Go, .NET, Java, Ruby, Rust).
+OIDC_TOKEN_FILE_ENV = 'KSM_OIDC_TOKEN_FILE'
+OIDC_TOKEN_ENV = 'KSM_OIDC_TOKEN'
+# Earlier names, still read when the KSM_OIDC_* variable is not set.
+FEDERATED_TOKEN_FILE_ENV = 'KSM_FEDERATED_TOKEN_FILE'
+FEDERATED_TOKEN_ENV = 'KSM_FEDERATED_TOKEN'
+
+
+# A federated token is a signed JWT in compact form (three base64url parts joined by dots), at most
+# this long, whatever its source. A token file larger than this is refused before it is read, so a
+# wrong path (a device, a FIFO, a large file) can't fill memory or block a request.
+OIDC_TOKEN_MAX_LENGTH = 16384
+OIDC_TOKEN_RULE = 'three base64url parts, at most %d characters' % OIDC_TOKEN_MAX_LENGTH
+_OIDC_TOKEN_SHAPE = re.compile(r'^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$')
+
+
+def _is_oidc_token_shape(token):
+    return len(token) <= OIDC_TOKEN_MAX_LENGTH and _OIDC_TOKEN_SHAPE.match(token) is not None
+
+
+def _read_oidc_token_file(path, env_name):
+    """The text of the token file named by env_name. Errors name the variable, never the path or the content."""
+    def error(problem):
+        return KeeperError('The OIDC token file named by {} {}'.format(env_name, problem))
+
+    fd = None
+    try:
+        # os.stat follows symlinks, so a projected Kubernetes token (a symlink) still works. A FIFO
+        # or a device fails this check and is never opened.
+        st = os.stat(path)
+        if not stat.S_ISREG(st.st_mode):
+            raise error('is not a regular file')
+        if st.st_size > OIDC_TOKEN_MAX_LENGTH:
+            raise error('is larger than {} bytes'.format(OIDC_TOKEN_MAX_LENGTH))
+        # The path can change after os.stat: O_NONBLOCK keeps the open from waiting on a FIFO, and
+        # fstat checks the file that is open.
+        fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_BINARY', 0))
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise error('is not a regular file')
+        # Read at most one byte past the limit, so a file that grew after os.stat fails too.
+        data = b''
+        while len(data) <= OIDC_TOKEN_MAX_LENGTH:
+            chunk = os.read(fd, OIDC_TOKEN_MAX_LENGTH + 1 - len(data))
+            if not chunk:
+                break
+            data += chunk
+        if len(data) > OIDC_TOKEN_MAX_LENGTH:
+            raise error('is larger than {} bytes'.format(OIDC_TOKEN_MAX_LENGTH))
+        try:
+            return data.decode('utf-8')
+        except UnicodeDecodeError:
+            raise error('is not UTF-8 text') from None
+    except KeeperError:
+        raise
+    except OSError as e:
+        # Only the error code, such as ENOENT: the path and the system message stay out.
+        code = errno.errorcode.get(e.errno) if e.errno else None
+        raise error('could not be read ({})'.format(code) if code else 'could not be read') from None
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _env_first(*names):
+    """The first of the environment variables that is set, as (name, value), or (None, None)"""
+    for name in names:
+        value = os.environ.get(name)
+        if value:
+            return name, value
+    return None, None
 
 
 def find_secrets_by_title(record_title, records):
@@ -104,8 +181,21 @@ class SecretsManager:
                  proxy_url=None,
                  server_public_key=None,
                  server_public_key_id=None,
+                 federated_token=None,
+                 oidc_token=None,
                  ):
         """Construct a SecretsManager client.
+
+        Federated clients: a config with ``"authType": "oauth"`` has no private key. Every request carries a
+        token from the client's identity provider instead.
+
+        :param oidc_token: The federated token (JWT) for a federated config, or a callable that returns
+            one. A callable is called for every request, so it can return a fresh token. If omitted,
+            the token is read from the file in ``KSM_OIDC_TOKEN_FILE`` (re-read on every request, for
+            rotated tokens such as Kubernetes projected tokens) or from ``KSM_OIDC_TOKEN``. These are the
+            same names as in the other KSM SDKs. The earlier names ``KSM_FEDERATED_TOKEN_FILE`` and
+            ``KSM_FEDERATED_TOKEN`` are still read when the ``KSM_OIDC_*`` variable is not set.
+        :param federated_token: The earlier name of ``oidc_token``. Pass one or the other, not both.
 
         Custom-server-key parameters (KSM-932) — both optional, intended for
         isolated deployments where the server public key is not shipped with
@@ -228,6 +318,10 @@ class SecretsManager:
 
         self.proxy_url = proxy_url or None
 
+        if oidc_token is not None and federated_token is not None:
+            raise ValueError("Pass oidc_token or federated_token (its earlier name), not both")
+        self.federated_token = oidc_token if oidc_token is not None else federated_token
+
         self._init()
 
     @staticmethod
@@ -269,6 +363,23 @@ class SecretsManager:
                                 "to enable verification.")
 
         client_id = self.config.get(ConfigKeys.KEY_CLIENT_ID)
+
+        if self.is_federated():
+            # a federated client never binds: the config already has the client id and the app key,
+            # and the federated token takes the place of the private key
+            if self.token:
+                raise ValueError("A federated (OAuth) config can't be used with a One Time Token")
+            for key in (ConfigKeys.KEY_CLIENT_ID, ConfigKeys.KEY_APP_KEY):
+                if not self.config.get(key):
+                    raise ValueError("Federated (OAuth) config is missing \"{}\"".format(key.value))
+            if not (self.federated_token
+                    or _env_first(OIDC_TOKEN_FILE_ENV, FEDERATED_TOKEN_FILE_ENV)[0]
+                    or _env_first(OIDC_TOKEN_ENV, FEDERATED_TOKEN_ENV)[0]):
+                raise ValueError("Federated (OAuth) config needs a federated token: pass oidc_token,"
+                                 " or set {} or {}".format(OIDC_TOKEN_FILE_ENV, OIDC_TOKEN_ENV))
+            if not self.config.get(ConfigKeys.KEY_OWNER_PUBLIC_KEY):
+                self.logger.warning("Federated config has no appOwnerPublicKey: records can be read, but not created")
+            return
 
         unbound_token = False
         if self.token:
@@ -319,6 +430,35 @@ class SecretsManager:
             if not private_key_str:
                 private_key_der = CryptoUtils.generate_private_key_der()
                 self.config.set(ConfigKeys.KEY_PRIVATE_KEY, bytes_to_base64(private_key_der))
+
+    def is_federated(self):
+        """True for a federated client config, which authenticates with a federated token instead of a key pair"""
+        return self.config.get(ConfigKeys.KEY_AUTH_TYPE) == AUTH_TYPE_OAUTH
+
+    def get_federated_token(self):
+        """The federated token of a federated client, read fresh for every request"""
+        source = 'oidc_token'
+        file_env, token_file = _env_first(OIDC_TOKEN_FILE_ENV, FEDERATED_TOKEN_FILE_ENV)
+        if callable(self.federated_token):
+            token = self.federated_token()
+        elif self.federated_token:
+            token = self.federated_token
+        elif token_file:
+            # Name the variable, not the path, in errors
+            source = file_env
+            token = _read_oidc_token_file(token_file, file_env)
+        else:
+            source, token = _env_first(OIDC_TOKEN_ENV, FEDERATED_TOKEN_ENV)
+            source = source or OIDC_TOKEN_ENV
+        if token is not None and not isinstance(token, str):
+            raise KeeperError("The federated token from {} is not a string".format(source))
+        token = (token or '').strip()
+        if not token:
+            raise KeeperError("The federated token from {} is empty".format(source))
+        # Checked for every source, before anything is sent. The message never quotes the token.
+        if not _is_oidc_token_shape(token):
+            raise KeeperError("The federated token from {} is not a signed JWT ({})".format(source, OIDC_TOKEN_RULE))
+        return token
 
     def load_secret_key(self):
 
@@ -382,7 +522,12 @@ class SecretsManager:
         return TransmissionKey(key_id, transmission_key, encrypted_key)
 
     @staticmethod
-    def encrypt_and_sign_payload(storage, transmission_key, payload):
+    def encrypt_and_sign_payload(storage, transmission_key, payload, federated_token=None):
+        """Encrypts the payload with the transmission key, then signs it with the client's private key.
+
+        With ``federated_token`` (federated client) nothing is signed: the token is encrypted with the same
+        transmission key and sent as ``Authorization: EncryptedBearer``. Keeper rejects a plain Bearer.
+        """
 
         if not (
                 isinstance(payload, GetPayload) or
@@ -400,6 +545,14 @@ class SecretsManager:
         payload_bytes = utils.string_to_bytes(payload_json_str)
 
         encrypted_payload = CryptoUtils.encrypt_aes(payload_bytes, transmission_key.key)
+
+        if federated_token:
+            encrypted_token = CryptoUtils.encrypt_aes(utils.string_to_bytes(federated_token), transmission_key.key)
+            return EncryptedPayload(
+                encrypted_payload,
+                None,
+                'EncryptedBearer %s' % bytes_to_base64(encrypted_token)
+            )
 
         encrypted_key = transmission_key.encryptedKey
         signature_base = encrypted_key + encrypted_payload
@@ -746,7 +899,10 @@ class SecretsManager:
             transmission_key_id = self.config.get(ConfigKeys.KEY_SERVER_PUBLIC_KEY_ID)
             custom_key = self.config.get(ConfigKeys.KEY_SERVER_PUBLIC_KEY)
             transmission_key = self.generate_transmission_key(transmission_key_id, custom_key)
-            encrypted_payload_and_signature = self.encrypt_and_sign_payload(self.config, transmission_key, payload)
+            # federated: the token is re-read and re-encrypted for every attempt
+            federated_token = self.get_federated_token() if self.is_federated() else None
+            encrypted_payload_and_signature = self.encrypt_and_sign_payload(self.config, transmission_key, payload,
+                                                                            federated_token)
 
             if self.custom_post_function and path == 'get_secret':
                 ksm_rs = self.custom_post_function(url, transmission_key, encrypted_payload_and_signature, self.verify_ssl_certs, self.proxy_url)
@@ -793,7 +949,8 @@ class SecretsManager:
             'Content-Length': str(len(encrypted_payload_and_signature.encrypted_payload)),
             'PublicKeyId': str(transmission_key.publicKeyId),
             'TransmissionKey': bytes_to_base64(transmission_key.encryptedKey),
-            'Authorization': 'Signature %s' % bytes_to_base64(encrypted_payload_and_signature.signature)
+            'Authorization': getattr(encrypted_payload_and_signature, 'authorization', None)
+            or 'Signature %s' % bytes_to_base64(encrypted_payload_and_signature.signature)
         }
 
         with guard_invalid_url():
