@@ -25,7 +25,7 @@ bundle exec rspec                    # 282 examples, ~3 seconds
 
 # Run offline mock test (no config.base64 needed)
 export KEEPER_MOCK_MODE=true
-ruby -I lib test/integration/test_offline_mock.rb
+bundle exec ruby -I lib test/integration/test_offline_mock.rb
 ```
 
 ### RSpec Tests (Automated)
@@ -49,7 +49,7 @@ bundle exec rspec spec/keeper_secrets_manager/integration/totp_spec.rb
 ```bash
 # Offline testing (no config.base64 required)
 export KEEPER_MOCK_MODE=true
-ruby -I lib test/integration/test_offline_mock.rb
+bundle exec ruby -I lib test/integration/test_offline_mock.rb
 
 # Online testing (requires config.base64)
 ruby -I lib test/integration/full_crud_test.rb
@@ -74,7 +74,7 @@ bundle exec rspec                     # All 282 examples run in mock mode
 ```bash
 # Offline mode (no config.base64 required)
 export KEEPER_MOCK_MODE=true
-ruby -I lib test/integration/test_offline_mock.rb
+bundle exec ruby -I lib test/integration/test_offline_mock.rb
 
 # Online mode (requires config.base64)
 ruby -I lib test/integration/full_crud_test.rb
