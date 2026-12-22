@@ -115,6 +115,17 @@ RSpec.describe KeeperSecretsManager::Utils do
       expect_fill_characters('!§', lowercase: 0, uppercase: 0, digits: 0, special_characterset: '!§')
     end
 
+    [Encoding::UTF_16LE, Encoding::UTF_16BE, Encoding::ISO_8859_1].each do |encoding|
+      it "uses a custom #{encoding} special character set with digits" do
+        allow(SecureRandom).to receive(:random_number) { |limit| limit - 1 }
+        custom_set = '!§'.encode(encoding).freeze
+        password = described_class.generate_password(length: 4, lowercase: 0, uppercase: 0, digits: 1,
+                                                     special_characters: 1, special_characterset: custom_set)
+        expect(password.encoding).to eq(Encoding::UTF_8)
+        expect(password).to eq('9§§§')
+      end
+    end
+
     it 'uses the available characters when the custom special character set is empty' do
       password = described_class.generate_password(length: 32, special_characterset: '')
       expect(password).to match(/\A[a-zA-Z0-9]{32}\z/)
@@ -153,6 +164,18 @@ RSpec.describe KeeperSecretsManager::Utils do
       expect do
         described_class.generate_password(special_characterset: nil)
       end.to raise_error(ArgumentError, 'Special character set must be a string')
+    end
+
+    it 'rejects invalid UTF-8 in a special character set' do
+      expect do
+        described_class.generate_password(special_characterset: "\xFF".force_encoding(Encoding::UTF_8))
+      end.to raise_error(ArgumentError, 'Special character set contains invalid UTF-8')
+    end
+
+    it 'rejects a special character set that cannot convert to UTF-8' do
+      expect do
+        described_class.generate_password(special_characterset: "\xFF".b)
+      end.to raise_error(ArgumentError, 'Special character set cannot be converted to UTF-8')
     end
 
     [-1, 1].each do |count|

@@ -93,8 +93,8 @@ module KeeperSecretsManager
       # @param uppercase [Integer, nil] Uppercase letter count
       # @param digits [Integer, nil] Digit count
       # @param special_characters [Integer, nil] Special character count
-      # @param special_characterset [String] Replacement for the default special character set
-      # @return [String] Generated password
+      # @param special_characterset [String] Custom special character set that Ruby can convert to UTF-8
+      # @return [String] Generated password in UTF-8
       # @raise [ArgumentError] If an argument is invalid
       #
       # @example Generate a 32-character password
@@ -117,22 +117,33 @@ module KeeperSecretsManager
         raise ArgumentError, 'Length must be an integer' unless length.is_a?(Integer)
         raise ArgumentError, 'Length must be positive' unless length.positive?
 
+        counts = [lowercase, uppercase, digits, special_characters]
+        unless counts.all? { |count| count.nil? || count.is_a?(Integer) }
+          raise ArgumentError, 'Character counts must be integers or nil'
+        end
+        unless special_characterset.is_a?(String)
+          raise ArgumentError, 'Special character set must be a string'
+        end
+
+        begin
+          special_characterset = special_characterset.encode(Encoding::UTF_8)
+        rescue EncodingError
+          raise ArgumentError, 'Special character set cannot be converted to UTF-8'
+        end
+        # Conversion can skip the byte check when the input already uses UTF-8.
+        unless special_characterset.valid_encoding?
+          raise ArgumentError, 'Special character set contains invalid UTF-8'
+        end
+        if special_characterset.empty? && special_characters && !special_characters.zero?
+          raise ArgumentError, 'Special character set cannot be empty with a nonzero count'
+        end
+
         groups = [
           [lowercase, 'abcdefghijklmnopqrstuvwxyz'],
           [uppercase, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'],
           [digits, '0123456789'],
           [special_characters, special_characterset]
         ]
-        unless groups.all? { |count, _chars| count.nil? || count.is_a?(Integer) }
-          raise ArgumentError, 'Character counts must be integers or nil'
-        end
-        unless special_characterset.is_a?(String)
-          raise ArgumentError, 'Special character set must be a string'
-        end
-        if special_characterset.empty? && special_characters && !special_characters.zero?
-          raise ArgumentError, 'Special character set cannot be empty with a nonzero count'
-        end
-
         password_chars = groups.flat_map do |count, chars|
           Array.new(count&.abs || 0) { chars[SecureRandom.random_number(chars.length)] }
         end
