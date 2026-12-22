@@ -10,7 +10,7 @@
 - **KSM-1224**: **BREAKING**: `get_file_data` is removed. It could not return usable file data. To download a file, pass an entry of `record.files` to `download_file`.
 - **KSM-1869**: **BREAKING**: The minimum Ruby version is now 3.3. Ruby 3.1 and 3.2 are end of life. The `json` gem is now a runtime dependency at version 2.21.2 or later, which removes the older versions with published advisories and limits how much input a parse error message quotes.
 - **KSM-1992**: **BREAKING**: `CachingPostFunction` no longer caches `get_folders` replies. A `get_folders` call always goes to the network, and with the network off it raises `NetworkError`. The cache holds `get_secret` replies only, as in the Python SDK.
-- **KSM-2017**: **BREAKING**: `Utils.generate_password` now defaults to `length: 32` and uses the Python SDK's special character set. Set `length: 64` to use the previous default length. See [Generate a password](README.md#generate-a-password) for count and character set rules.
+- **KSM-2017**: **BREAKING**: `Utils.generate_password` defaults to `length: 32`, a count of `0` now excludes that group, and counts above `length` no longer raise. The default special characters change, so pass `special_characterset:` for a custom set or `length: 64` for the old default length.
 
 ### Fixed
 - **KSM-1702**: File notation (`keeper://<UID>/file/<name>`) now works on records from the server. It finds a file by its name, title or file UID. Earlier versions raised `NoMethodError`, and `try_get_notation_results` returned an empty list. With `auto_process: true` and `auto_download: true`, `get_value` now returns the file content.
