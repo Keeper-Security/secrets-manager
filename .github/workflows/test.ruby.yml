@@ -53,4 +53,4 @@ jobs:
         env:
           KEEPER_MOCK_MODE: 'true'
         run: |
-          ruby -I lib test/integration/test_offline_mock.rb
+          bundle exec ruby -I lib test/integration/test_offline_mock.rb
