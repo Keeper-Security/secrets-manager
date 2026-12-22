@@ -9,6 +9,7 @@
 # Copyright 2023 Keeper Security Inc.
 # Contact: sm@keepersecurity.com
 
+import errno
 import hmac
 import json
 import logging
@@ -16,6 +17,7 @@ import os
 import random
 import re
 import requests
+import stat
 import sys
 import time
 from base64 import urlsafe_b64decode
@@ -64,6 +66,64 @@ OIDC_TOKEN_ENV = 'KSM_OIDC_TOKEN'
 # Earlier names, still read when the KSM_OIDC_* variable is not set.
 FEDERATED_TOKEN_FILE_ENV = 'KSM_FEDERATED_TOKEN_FILE'
 FEDERATED_TOKEN_ENV = 'KSM_FEDERATED_TOKEN'
+
+
+# A federated token is a signed JWT in compact form (three base64url parts joined by dots), at most
+# this long, whatever its source. A token file larger than this is refused before it is read, so a
+# wrong path (a device, a FIFO, a large file) can't fill memory or block a request.
+OIDC_TOKEN_MAX_LENGTH = 16384
+OIDC_TOKEN_RULE = 'three base64url parts, at most %d characters' % OIDC_TOKEN_MAX_LENGTH
+_OIDC_TOKEN_SHAPE = re.compile(r'^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$')
+
+
+def _is_oidc_token_shape(token):
+    return len(token) <= OIDC_TOKEN_MAX_LENGTH and _OIDC_TOKEN_SHAPE.match(token) is not None
+
+
+def _read_oidc_token_file(path, env_name):
+    """The text of the token file named by env_name. Errors name the variable, never the path or the content."""
+    def error(problem):
+        return KeeperError('The OIDC token file named by {} {}'.format(env_name, problem))
+
+    fd = None
+    try:
+        # os.stat follows symlinks, so a projected Kubernetes token (a symlink) still works. A FIFO
+        # or a device fails this check and is never opened.
+        st = os.stat(path)
+        if not stat.S_ISREG(st.st_mode):
+            raise error('is not a regular file')
+        if st.st_size > OIDC_TOKEN_MAX_LENGTH:
+            raise error('is larger than {} bytes'.format(OIDC_TOKEN_MAX_LENGTH))
+        # The path can change after os.stat: O_NONBLOCK keeps the open from waiting on a FIFO, and
+        # fstat checks the file that is open.
+        fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_BINARY', 0))
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise error('is not a regular file')
+        # Read at most one byte past the limit, so a file that grew after os.stat fails too.
+        data = b''
+        while len(data) <= OIDC_TOKEN_MAX_LENGTH:
+            chunk = os.read(fd, OIDC_TOKEN_MAX_LENGTH + 1 - len(data))
+            if not chunk:
+                break
+            data += chunk
+        if len(data) > OIDC_TOKEN_MAX_LENGTH:
+            raise error('is larger than {} bytes'.format(OIDC_TOKEN_MAX_LENGTH))
+        try:
+            return data.decode('utf-8')
+        except UnicodeDecodeError:
+            raise error('is not UTF-8 text') from None
+    except KeeperError:
+        raise
+    except OSError as e:
+        # Only the error code, such as ENOENT: the path and the system message stay out.
+        code = errno.errorcode.get(e.errno) if e.errno else None
+        raise error('could not be read ({})'.format(code) if code else 'could not be read') from None
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def _env_first(*names):
@@ -386,14 +446,18 @@ class SecretsManager:
         elif token_file:
             # Name the variable, not the path, in errors
             source = file_env
-            with open(token_file, 'r', encoding='utf-8') as fh:
-                token = fh.read()
+            token = _read_oidc_token_file(token_file, file_env)
         else:
             source, token = _env_first(OIDC_TOKEN_ENV, FEDERATED_TOKEN_ENV)
             source = source or OIDC_TOKEN_ENV
+        if token is not None and not isinstance(token, str):
+            raise KeeperError("The federated token from {} is not a string".format(source))
         token = (token or '').strip()
         if not token:
             raise KeeperError("The federated token from {} is empty".format(source))
+        # Checked for every source, before anything is sent. The message never quotes the token.
+        if not _is_oidc_token_shape(token):
+            raise KeeperError("The federated token from {} is not a signed JWT ({})".format(source, OIDC_TOKEN_RULE))
         return token
 
     def load_secret_key(self):
