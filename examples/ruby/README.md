@@ -163,7 +163,8 @@ ruby 01_quick_start.rb
 ## Advanced Topics
 
 ### Disaster Recovery Caching
-Use `CachingPostFunction` to enable the disaster recovery cache. The SDK tries the network first and uses only a recent reply that matches the request. See [Disaster recovery cache](../../sdk/ruby/README.md#disaster-recovery-cache) for the cache location and limits.
+Use `CachingPostFunction` to enable the disaster recovery cache.
+See [Disaster recovery cache](../../sdk/ruby/README.md#disaster-recovery-cache) for setup and the cache location.
 
 ```ruby
 secrets_manager = KeeperSecretsManager.from_file(

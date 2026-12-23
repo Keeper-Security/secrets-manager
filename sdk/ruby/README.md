@@ -16,6 +16,9 @@ For more information see our official documentation page https://docs.keeper.io/
 - KSM-1686 - `get_folders` and `get_secrets` read the name of a top-level folder that is encrypted with AES-GCM, including a name that the server zero-padded to 255 bytes, and set `use_gcm` on the folder. A top-level folder with AES-CBC data reads as before.
 - KSM-1046 - `get_folders` now works as the first call on a newly bound application. After the bind reply it sends one more request, so a write right after that first call (for example `create_secret` in a classic folder) succeeds.
 - KSM-2017 - **BREAKING**: `Utils.generate_password` defaults to `length: 32`, a count of `0` now excludes that group, and counts above `length` no longer raise. The default special characters change, so pass `special_characterset:` for a custom set or `length: 64` for the old default length.
+- KSM-2111 - **BREAKING**: The disk cache now uses a private directory. See [Disaster recovery cache](#disaster-recovery-cache).
+- KSM-1350 - **BREAKING**: The disk cache uses a new format. See [Disaster recovery cache](#disaster-recovery-cache).
+- KSM-1390 - Offline `get_secrets` requires a matching cache entry. See [Disaster recovery cache](#disaster-recovery-cache).
 
 ## 17.2.1
 - KSM-1193 - Security fix: `create_secret` now encrypts the record key to the application owner's public key before sending it, matching the other SDKs. Earlier versions placed the record key in the create payload without that wrap, while the same request carried the record data encrypted under it. All previously published versions are affected (17.0.3, 17.0.4, 17.1.0, 17.2.0). A record key cannot be changed after creation, so upgrading protects newly created records only; records created by an earlier version must be re-created to place them under a new key. `create_secret` now raises an error if the application configuration has no `appOwnerPublicKey`. This key is only persisted during binding, so an already-bound configuration cannot acquire it after the fact; re-bind with a fresh one-time token, or set the `KSM_APPOWNERPUBLICKEY` environment variable when using the read-only `EnvironmentStorage`.
@@ -87,11 +90,22 @@ secrets_manager = KeeperSecretsManager.from_file(
 )
 ```
 
-The SDK tries the network first. If the request fails with a network error, the SDK can use the last successful `get_secret` reply. The reply must match the server, client, and request. It expires after 24 hours. If no valid entry matches, the SDK raises the original network error.
+Pass `KeeperSecretsManager::CachingPostFunction` directly, as shown. A custom wrapper that uses the old four-argument call does not use the disk cache.
 
-The default file is `~/.ksm-ruby-cache/ksm_cache.bin`. To use a different directory, set `KSM_CACHE_DIR` to an existing directory with mode `0700` that the process user owns. Do not use a shared directory. Disk caching is not available on Windows.
+The SDK tries the network first. If a connection error or timeout occurs before the SDK receives an HTTP status, it can use the last successful `get_secret` reply.
+The cached reply must match the server, client, and request. Use the same filters in the same order and the same `request_links` setting.
+If no valid entry matches, the SDK raises the original `NetworkError`.
+The SDK does not use the cache for HTTP, TLS, or protocol errors.
 
-The SDK does not use cache files from earlier releases. After you upgrade, make a successful online `get_secrets` call before you use the cache offline.
+The default file is `~/.ksm-ruby-cache/ksm_cache.bin`.
+To use a different directory, set `KSM_CACHE_DIR` to an existing directory with mode `0700`.
+The process user must own the directory. Other accounts must not be able to change the path.
+Do not use a symbolic link as the cache directory.
+Disk caching is not available on native Windows.
+
+A cache entry expires 24 hours after the SDK saves it.
+The SDK does not use entries in the previous format or look in the previous default location.
+After you upgrade, make a successful online `get_secrets` call to fill the new cache.
 
 ## Linked Credentials (PAM)
 
