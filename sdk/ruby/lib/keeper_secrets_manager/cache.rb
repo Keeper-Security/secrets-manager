@@ -1,5 +1,6 @@
 require 'tempfile'
 require 'uri'
+require 'openssl'
 
 module KeeperSecretsManager
   # File-based caching for disaster recovery
@@ -135,54 +136,82 @@ module KeeperSecretsManager
   # Wraps the normal post_function to save responses and fall back to cache on network failure
   # Usage: KeeperSecretsManager.new(config: storage, custom_post_function: KeeperSecretsManager::CachingPostFunction)
   module CachingPostFunction
-    # Post function that caches successful responses and falls back to cache on failure
-    # This matches the pattern used in Python, JavaScript, Java, and .NET SDKs
-    #
-    # @param url [String] The API endpoint URL
-    # @param transmission_key [Dto::TransmissionKey] The transmission key
-    # @param encrypted_payload [Dto::EncryptedPayload] The encrypted payload with signature
-    # @param verify_ssl_certs [Boolean] Whether to verify SSL certificates
-    # @return [Dto::KSMHttpResponse] Response object
-    def self.call(url, transmission_key, encrypted_payload, verify_ssl_certs = true)
-      # Only get_secret replies use the cache. Other requests (for example get_folders)
-      # go to the network, and they do not read or replace the cached reply.
-      return make_http_request(url, transmission_key, encrypted_payload, verify_ssl_certs) unless cacheable_url?(url)
+    module CacheEntry
+      HEADER = "KSMR\x01".b.freeze
+      KEY_LENGTH = 32
+      IV_LENGTH = 12
+      TAG_LENGTH = 16
+      TIMESTAMP_LENGTH = 8
+      MAX_AGE_SECONDS = 24 * 60 * 60
+      KEY_INFO = 'KeeperSecretsManager Ruby disaster recovery cache v1'.freeze
 
-      # Try network request first
-      begin
-        # Call the static post_function
-        response = make_http_request(url, transmission_key, encrypted_payload, verify_ssl_certs)
-
-        # On success, save to cache (transmission key + encrypted response body)
-        if response.success? && response.data
-          cache_data = transmission_key.key + response.data
-          Cache.save_cache(cache_data)
-        end
-
-        response
-      rescue StandardError => e
-        # Network failed - try to load from cache
-        cached_data = Cache.get_cached_data
-
-        if cached_data && cached_data.bytesize > 32
-          # Extract cached transmission key and response data
-          # First 32 bytes are the transmission key, rest is encrypted response
-          cached_transmission_key = cached_data[0...32]
-          cached_response_data = cached_data[32..-1]
-
-          # Update the transmission key to match cached version
-          transmission_key.key = cached_transmission_key
-
-          # Return cached response as if it came from network
-          Dto::KSMHttpResponse.new(
-            status_code: 200,
-            data: cached_response_data
-          )
-        else
-          # No cache available - re-raise the original error
-          raise e
-        end
+      def self.key?(key)
+        key.is_a?(String) && key.bytesize == KEY_LENGTH
       end
+
+      def self.encode(transmission_key, body, app_key, context: ''.b)
+        return nil unless key?(app_key) && key?(transmission_key) && body.is_a?(String) && !body.empty?
+
+        cipher = OpenSSL::Cipher.new('aes-256-gcm')
+        cipher.encrypt
+        cipher.key = derive_key(app_key)
+        iv = cipher.random_iv
+        cipher.auth_data = HEADER + context
+        plaintext = [Time.now.to_i].pack('Q>') + transmission_key.b + body.b
+        HEADER + iv + cipher.update(plaintext) + cipher.final + cipher.auth_tag(TAG_LENGTH)
+      rescue OpenSSL::OpenSSLError
+        nil
+      end
+
+      def self.decode(data, app_key, context: ''.b)
+        return nil unless key?(app_key) && data.is_a?(String) && data.start_with?(HEADER)
+
+        iv_offset = HEADER.bytesize
+        ciphertext_offset = iv_offset + IV_LENGTH
+        body_offset = TIMESTAMP_LENGTH + KEY_LENGTH
+        return nil if data.bytesize <= ciphertext_offset + body_offset + TAG_LENGTH
+
+        cipher = OpenSSL::Cipher.new('aes-256-gcm')
+        cipher.decrypt
+        cipher.key = derive_key(app_key)
+        cipher.iv = data.byteslice(iv_offset, IV_LENGTH)
+        cipher.auth_tag = data.byteslice(-TAG_LENGTH, TAG_LENGTH)
+        cipher.auth_data = HEADER + context
+        plaintext = cipher.update(data.byteslice(ciphertext_offset...-TAG_LENGTH)) + cipher.final
+        age = Time.now.to_i - plaintext.unpack1('Q>')
+        return nil if age.negative? || age >= MAX_AGE_SECONDS
+
+        [plaintext.byteslice(TIMESTAMP_LENGTH, KEY_LENGTH), plaintext.byteslice(body_offset..)]
+      rescue OpenSSL::OpenSSLError
+        nil
+      end
+
+      def self.derive_key(app_key)
+        OpenSSL::KDF.hkdf(app_key, salt: ''.b, info: KEY_INFO, length: KEY_LENGTH, hash: 'SHA256')
+      end
+      private_class_method :derive_key
+    end
+    private_constant :CacheEntry
+
+    # Only get_secret uses the cache. The SDK supplies the app key after binding.
+    def self.call(url, transmission_key, encrypted_payload, verify_ssl_certs = true, app_key: nil)
+      unless cacheable_url?(url) && CacheEntry.key?(app_key)
+        return make_http_request(url, transmission_key, encrypted_payload, verify_ssl_certs)
+      end
+
+      begin
+        response = make_http_request(url, transmission_key, encrypted_payload, verify_ssl_certs)
+      rescue StandardError
+        entry = CacheEntry.decode(Cache.get_cached_data, app_key)
+        raise unless entry
+
+        transmission_key.key, body = entry
+        return Dto::KSMHttpResponse.new(status_code: 200, data: body)
+      end
+
+      entry = CacheEntry.encode(transmission_key.key, response.data, app_key) if response.success?
+      Cache.save_cache(entry) if entry
+      response
     end
 
     # True when the URL is a get_secret request

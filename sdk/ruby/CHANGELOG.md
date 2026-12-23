@@ -13,6 +13,7 @@
 - **KSM-1992**: **BREAKING**: `CachingPostFunction` no longer caches `get_folders` replies. A `get_folders` call always goes to the network, and with the network off it raises `NetworkError`. The cache holds `get_secret` replies only, as in the Python SDK.
 - **KSM-2017**: **BREAKING**: `Utils.generate_password` defaults to `length: 32`, a count of `0` now excludes that group, and counts above `length` no longer raise. The default special characters change, so pass `special_characterset:` for a custom set or `length: 64` for the old default length.
 - **KSM-2111**: **BREAKING**: The disk cache now uses a private directory. The default is `~/.ksm-ruby-cache`.
+- **KSM-1350**: **BREAKING**: The disk cache uses a new format. Entries expire after 24 hours.
 
 ### Fixed
 - **KSM-1702**: File notation (`keeper://<UID>/file/<name>`) now works on records from the server. It finds a file by its name, title or file UID. Earlier versions raised `NoMethodError`, and `try_get_notation_results` returned an empty list. With `auto_process: true` and `auto_download: true`, `get_value` now returns the file content.

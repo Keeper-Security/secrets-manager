@@ -17,6 +17,7 @@ For more information see our official documentation page https://docs.keeper.io/
 - KSM-1046 - `get_folders` now works as the first call on a newly bound application. After the bind reply it sends one more request, so a write right after that first call (for example `create_secret` in a classic folder) succeeds.
 - KSM-2017 - **BREAKING**: `Utils.generate_password` defaults to `length: 32`, a count of `0` now excludes that group, and counts above `length` no longer raise. The default special characters change, so pass `special_characterset:` for a custom set or `length: 64` for the old default length.
 - KSM-2111 - **BREAKING**: The disk cache now uses a private directory. See [Disaster recovery cache](#disaster-recovery-cache).
+- KSM-1350 - **BREAKING**: The disk cache uses a new format. See [Disaster recovery cache](#disaster-recovery-cache).
 
 ## 17.2.1
 - KSM-1193 - Security fix: `create_secret` now encrypts the record key to the application owner's public key before sending it, matching the other SDKs. Earlier versions placed the record key in the create payload without that wrap, while the same request carried the record data encrypted under it. All previously published versions are affected (17.0.3, 17.0.4, 17.1.0, 17.2.0). A record key cannot be changed after creation, so upgrading protects newly created records only; records created by an earlier version must be re-created to place them under a new key. `create_secret` now raises an error if the application configuration has no `appOwnerPublicKey`. This key is only persisted during binding, so an already-bound configuration cannot acquire it after the fact; re-bind with a fresh one-time token, or set the `KSM_APPOWNERPUBLICKEY` environment variable when using the read-only `EnvironmentStorage`.
@@ -88,13 +89,16 @@ secrets_manager = KeeperSecretsManager.from_file(
 )
 ```
 
+Pass `KeeperSecretsManager::CachingPostFunction` directly, as shown. A custom wrapper that uses the old four-argument call does not use the disk cache.
+
 The default file is `~/.ksm-ruby-cache/ksm_cache.bin`.
 To use a different directory, set `KSM_CACHE_DIR` to an existing directory with mode `0700`.
 The process user must own the directory. Other accounts must not be able to change the path.
 Do not use a symbolic link as the cache directory.
 Disk caching is not available on native Windows.
 
-The SDK no longer uses the previous default location.
+A cache entry expires 24 hours after the SDK saves it.
+The SDK does not use entries in the previous format or look in the previous default location.
 After you upgrade, make a successful online `get_secrets` call to fill the new cache.
 
 ## Linked Credentials (PAM)
