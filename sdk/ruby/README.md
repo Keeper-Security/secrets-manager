@@ -16,6 +16,7 @@ For more information see our official documentation page https://docs.keeper.io/
 - KSM-1686 - `get_folders` and `get_secrets` read the name of a top-level folder that is encrypted with AES-GCM, including a name that the server zero-padded to 255 bytes, and set `use_gcm` on the folder. A top-level folder with AES-CBC data reads as before.
 - KSM-1046 - `get_folders` now works as the first call on a newly bound application. After the bind reply it sends one more request, so a write right after that first call (for example `create_secret` in a classic folder) succeeds.
 - KSM-2017 - **BREAKING**: `Utils.generate_password` defaults to `length: 32`, a count of `0` now excludes that group, and counts above `length` no longer raise. The default special characters change, so pass `special_characterset:` for a custom set or `length: 64` for the old default length.
+- KSM-2111 - **BREAKING**: The disk cache now uses a private directory. See [Disaster recovery cache](#disaster-recovery-cache).
 
 ## 17.2.1
 - KSM-1193 - Security fix: `create_secret` now encrypts the record key to the application owner's public key before sending it, matching the other SDKs. Earlier versions placed the record key in the create payload without that wrap, while the same request carried the record data encrypted under it. All previously published versions are affected (17.0.3, 17.0.4, 17.1.0, 17.2.0). A record key cannot be changed after creation, so upgrading protects newly created records only; records created by an earlier version must be re-created to place them under a new key. `create_secret` now raises an error if the application configuration has no `appOwnerPublicKey`. This key is only persisted during binding, so an already-bound configuration cannot acquire it after the fact; re-bind with a fresh one-time token, or set the `KSM_APPOWNERPUBLICKEY` environment variable when using the read-only `EnvironmentStorage`.
@@ -75,6 +76,26 @@ password = record.password
 ## Update transactions
 
 `update_secret_with_options` and `save_with_options` apply updates without a transaction type by default. To stage an update, set `transaction_type: 'general'` in `UpdateOptions`. Call `complete_transaction` to finalize the staged update. `update_secret` still stages and finalizes the update for you by default.
+
+## Disaster recovery cache
+
+To enable the disk cache, set `custom_post_function`:
+
+```ruby
+secrets_manager = KeeperSecretsManager.from_file(
+  'keeper_config.json',
+  custom_post_function: KeeperSecretsManager::CachingPostFunction
+)
+```
+
+The default file is `~/.ksm-ruby-cache/ksm_cache.bin`.
+To use a different directory, set `KSM_CACHE_DIR` to an existing directory with mode `0700`.
+The process user must own the directory. Other accounts must not be able to change the path.
+Do not use a symbolic link as the cache directory.
+Disk caching is not available on native Windows.
+
+The SDK no longer uses the previous default location.
+After you upgrade, make a successful online `get_secrets` call to fill the new cache.
 
 ## Linked Credentials (PAM)
 
