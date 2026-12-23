@@ -47,7 +47,12 @@ jobs:
         run: cargo fmt -- --check
 
       - name: Run Clippy
-        run: cargo clippy --all-features -- -D warnings
+        run: cargo clippy --locked --all-features -- -D warnings
+
+      - name: Check and test without default features
+        run: |
+          cargo check --locked --no-default-features
+          cargo test --locked --no-default-features --features password-gen --lib --test error_handling_tests
 
       - name: Run lib tests
         run: cargo test --all-features --lib

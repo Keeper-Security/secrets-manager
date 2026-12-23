@@ -17,7 +17,7 @@
 //! ## Features
 //!
 //! - **Type-Safe API** - Leverages Rust's type system for compile-time safety
-//! - **Never Panics** - All operations return `Result<T, KSMRError>` with comprehensive error handling
+//! - **Error Handling** - Client operations report errors with `KSMRError`
 //! - **Multiple Storage Options** - File-based, in-memory, and caching support
 //! - **Zero-Knowledge Architecture** - All encryption/decryption happens client-side
 //! - **Keeper Notation** - URI-based field access (`keeper://UID/field/password`)
@@ -82,7 +82,7 @@
 //!
 //! | Feature | Default | Description |
 //! |---------|---------|-------------|
-//! | `blocking` | yes | Enables `reqwest/blocking` HTTP client |
+//! | `blocking` | yes | Compatibility flag. The HTTP client always uses blocking mode. |
 //! | `totp` | yes | TOTP code generation (`get_totp_code`) |
 //! | `password-gen` | yes | Password generation (`generate_password`) |
 //! | `tracing-init` | yes | `env_logger` initializer in the binary |
