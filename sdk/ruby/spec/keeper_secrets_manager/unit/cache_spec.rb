@@ -418,6 +418,7 @@ end
 RSpec.describe KeeperSecretsManager::CachingPostFunction do
   let(:url) { 'https://keepersecurity.com/api/rest/sm/v1/get_secret' }
   let(:cache_app_key) { SecureRandom.random_bytes(32) }
+  let(:sample_request_json) { '{"clientId":"test-client-id"}' }
   let(:network_error) { KeeperSecretsManager::NetworkError.new('Connection failed') }
   let(:transmission_key) do
     KeeperSecretsManager::Dto::TransmissionKey.new(
@@ -445,8 +446,8 @@ RSpec.describe KeeperSecretsManager::CachingPostFunction do
     FileUtils.rm_rf(temp_dir)
   end
 
-  def post(request_url = url, request_key = transmission_key, app_key: cache_app_key)
-    described_class.call(request_url, request_key, encrypted_payload, true, app_key: app_key)
+  def post(request_url = url, request_key = transmission_key, app_key: cache_app_key, request_json: sample_request_json)
+    described_class.call(request_url, request_key, encrypted_payload, true, app_key: app_key, request_json: request_json)
   end
 
   def ok_response(data)
@@ -602,6 +603,15 @@ RSpec.describe KeeperSecretsManager::CachingPostFunction do
       end
     end
 
+    it 'does not read or write an entry without request JSON' do
+      expect(KeeperSecretsManager::Cache).not_to receive(:get_cached_data)
+      expect(KeeperSecretsManager::Cache).not_to receive(:save_cache)
+
+      expect(post(request_json: nil)).to equal(live_response)
+      go_offline
+      expect_original_error { post(request_json: nil) }
+    end
+
     it 'returns the live response if cache protection fails' do
       allow(OpenSSL::KDF).to receive(:hkdf).and_raise(OpenSSL::KDF::KDFError)
 
@@ -623,6 +633,15 @@ RSpec.describe KeeperSecretsManager::CachingPostFunction do
 
       expect(post).to equal(response)
       expect(KeeperSecretsManager::Cache.cache_exists?).to be false
+    end
+
+    it 'does not use the cache when a request error has an HTTP status' do
+      post
+      error = KeeperSecretsManager::NetworkError.new('HTTP error', status_code: 503)
+      allow(described_class).to receive(:make_http_request).and_raise(error)
+
+      expect(KeeperSecretsManager::Cache).not_to receive(:get_cached_data)
+      expect { post }.to raise_error(KeeperSecretsManager::NetworkError) { |raised| expect(raised).to equal(error) }
     end
 
     [nil, ''].each do |data|
@@ -734,28 +753,24 @@ RSpec.describe KeeperSecretsManager::CachingPostFunction do
       payload
     end
 
-    it 'raises NetworkError on connection failure' do
-      allow(Net::HTTP).to receive(:new).and_raise(SocketError, 'getaddrinfo: Name or service not known')
+    {
+      'connection failure' => SocketError,
+      'timeout' => Timeout::Error,
+      'TLS error' => OpenSSL::SSL::SSLError
+    }.each do |name, error_type|
+      it "raises NetworkError on a #{name}" do
+        http = instance_double(Net::HTTP)
+        allow(Net::HTTP).to receive(:new).and_return(http)
+        %i[use_ssl= verify_mode= cert_store=].each { |method| allow(http).to receive(method) }
+        error = error_type.new('Request failed')
+        allow(http).to receive(:request).and_raise(error)
 
-      expect {
-        described_class.make_http_request(url, transmission_key, encrypted_payload, true)
-      }.to raise_error(KeeperSecretsManager::NetworkError, /HTTP request failed/)
-    end
-
-    it 'raises NetworkError on timeout' do
-      allow(Net::HTTP).to receive(:new).and_raise(Timeout::Error, 'execution expired')
-
-      expect {
-        described_class.make_http_request(url, transmission_key, encrypted_payload, true)
-      }.to raise_error(KeeperSecretsManager::NetworkError, /HTTP request failed/)
-    end
-
-    it 'raises NetworkError on SSL errors' do
-      allow(Net::HTTP).to receive(:new).and_raise(OpenSSL::SSL::SSLError, 'certificate verify failed')
-
-      expect {
-        described_class.make_http_request(url, transmission_key, encrypted_payload, true)
-      }.to raise_error(KeeperSecretsManager::NetworkError, /HTTP request failed/)
+        expect {
+          described_class.make_http_request(url, transmission_key, encrypted_payload, true)
+        }.to raise_error(KeeperSecretsManager::NetworkError, /HTTP request failed/) do |raised|
+          expect(raised.cause).to equal(error)
+        end
+      end
     end
 
     it 'configures SSL verification when verify_ssl_certs is true' do

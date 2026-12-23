@@ -1,6 +1,8 @@
+require 'json'
+require 'net/http'
+require 'openssl'
 require 'tempfile'
 require 'uri'
-require 'openssl'
 
 module KeeperSecretsManager
   # File-based caching for disaster recovery
@@ -149,7 +151,7 @@ module KeeperSecretsManager
         key.is_a?(String) && key.bytesize == KEY_LENGTH
       end
 
-      def self.encode(transmission_key, body, app_key, context: ''.b)
+      def self.encode(transmission_key, body, app_key, context:)
         return nil unless key?(app_key) && key?(transmission_key) && body.is_a?(String) && !body.empty?
 
         cipher = OpenSSL::Cipher.new('aes-256-gcm')
@@ -163,7 +165,7 @@ module KeeperSecretsManager
         nil
       end
 
-      def self.decode(data, app_key, context: ''.b)
+      def self.decode(data, app_key, context:)
         return nil unless key?(app_key) && data.is_a?(String) && data.start_with?(HEADER)
 
         iv_offset = HEADER.bytesize
@@ -193,26 +195,44 @@ module KeeperSecretsManager
     end
     private_constant :CacheEntry
 
-    # Only get_secret uses the cache. The SDK supplies the app key after binding.
-    def self.call(url, transmission_key, encrypted_payload, verify_ssl_certs = true, app_key: nil)
-      unless cacheable_url?(url) && CacheEntry.key?(app_key)
+    # Only get_secret uses the cache. The SDK supplies the app key and request JSON.
+    def self.call(url, transmission_key, encrypted_payload, verify_ssl_certs = true, app_key: nil, request_json: nil)
+      unless cacheable_url?(url) && CacheEntry.key?(app_key) && request_json.is_a?(String) && !request_json.empty?
         return make_http_request(url, transmission_key, encrypted_payload, verify_ssl_certs)
       end
 
+      # Match the server URL and the request JSON. The JSON includes the client ID.
+      context = JSON.generate([url.to_s, request_json]).b
+
       begin
         response = make_http_request(url, transmission_key, encrypted_payload, verify_ssl_certs)
-      rescue StandardError
-        entry = CacheEntry.decode(Cache.get_cached_data, app_key)
+      rescue NetworkError => error
+        raise unless cache_fallback_error?(error)
+
+        entry = CacheEntry.decode(Cache.get_cached_data, app_key, context: context)
         raise unless entry
 
         transmission_key.key, body = entry
         return Dto::KSMHttpResponse.new(status_code: 200, data: body)
       end
 
-      entry = CacheEntry.encode(transmission_key.key, response.data, app_key) if response.success?
+      entry = CacheEntry.encode(transmission_key.key, response.data, app_key, context: context) if response.success?
       Cache.save_cache(entry) if entry
       response
     end
+
+    def self.cache_fallback_error?(error)
+      return false unless error.status_code.nil?
+
+      # Do not use the cache after a TLS or HTTP protocol error.
+      case error.cause
+      when nil, SocketError, SystemCallError, IOError, Timeout::Error
+        true
+      else
+        false
+      end
+    end
+    private_class_method :cache_fallback_error?
 
     # True when the URL is a get_secret request
     def self.cacheable_url?(url)
@@ -226,9 +246,6 @@ module KeeperSecretsManager
     # This duplicates some logic from Core::SecretsManager#post_function
     # because that method is an instance method
     def self.make_http_request(url, transmission_key, encrypted_payload, verify_ssl_certs)
-      require 'net/http'
-      require 'uri'
-
       uri = URI(url)
 
       request = Net::HTTP::Post.new(uri)
@@ -253,15 +270,20 @@ module KeeperSecretsManager
         http.verify_mode = OpenSSL::SSL::VERIFY_NONE
       end
 
-      response = http.request(request)
+      status_code = nil
+      begin
+        # Get the status before Net::HTTP reads the reply body.
+        response = http.request(request) { |reply| status_code = reply.code.to_i }
+      rescue SocketError, SystemCallError, IOError, Timeout::Error, OpenSSL::SSL::SSLError,
+             Net::HTTPBadResponse, Net::HTTPHeaderSyntaxError, Net::HTTPExceptions => e
+        raise NetworkError.new("HTTP request failed: #{e.message}", status_code: status_code)
+      end
 
       Dto::KSMHttpResponse.new(
         status_code: response.code.to_i,
         data: response.body,
         http_response: response
       )
-    rescue StandardError => e
-      raise NetworkError, "HTTP request failed: #{e.message}"
     end
   end
 end

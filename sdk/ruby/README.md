@@ -18,6 +18,7 @@ For more information see our official documentation page https://docs.keeper.io/
 - KSM-2017 - **BREAKING**: `Utils.generate_password` defaults to `length: 32`, a count of `0` now excludes that group, and counts above `length` no longer raise. The default special characters change, so pass `special_characterset:` for a custom set or `length: 64` for the old default length.
 - KSM-2111 - **BREAKING**: The disk cache now uses a private directory. See [Disaster recovery cache](#disaster-recovery-cache).
 - KSM-1350 - **BREAKING**: The disk cache uses a new format. See [Disaster recovery cache](#disaster-recovery-cache).
+- KSM-1390 - Offline `get_secrets` requires a matching cache entry. See [Disaster recovery cache](#disaster-recovery-cache).
 
 ## 17.2.1
 - KSM-1193 - Security fix: `create_secret` now encrypts the record key to the application owner's public key before sending it, matching the other SDKs. Earlier versions placed the record key in the create payload without that wrap, while the same request carried the record data encrypted under it. All previously published versions are affected (17.0.3, 17.0.4, 17.1.0, 17.2.0). A record key cannot be changed after creation, so upgrading protects newly created records only; records created by an earlier version must be re-created to place them under a new key. `create_secret` now raises an error if the application configuration has no `appOwnerPublicKey`. This key is only persisted during binding, so an already-bound configuration cannot acquire it after the fact; re-bind with a fresh one-time token, or set the `KSM_APPOWNERPUBLICKEY` environment variable when using the read-only `EnvironmentStorage`.
@@ -80,7 +81,7 @@ password = record.password
 
 ## Disaster recovery cache
 
-To enable the disk cache, set `custom_post_function`:
+To enable the disk cache for a bound client, set `custom_post_function`:
 
 ```ruby
 secrets_manager = KeeperSecretsManager.from_file(
@@ -90,6 +91,11 @@ secrets_manager = KeeperSecretsManager.from_file(
 ```
 
 Pass `KeeperSecretsManager::CachingPostFunction` directly, as shown. A custom wrapper that uses the old four-argument call does not use the disk cache.
+
+The SDK tries the network first. If a connection error or timeout occurs before the SDK receives an HTTP status, it can use the last successful `get_secret` reply.
+The cached reply must match the server, client, and request. Use the same filters in the same order and the same `request_links` setting.
+If no valid entry matches, the SDK raises the original `NetworkError`.
+The SDK does not use the cache for HTTP, TLS, or protocol errors.
 
 The default file is `~/.ksm-ruby-cache/ksm_cache.bin`.
 To use a different directory, set `KSM_CACHE_DIR` to an existing directory with mode `0700`.
