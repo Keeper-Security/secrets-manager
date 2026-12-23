@@ -1471,7 +1471,10 @@ module KeeperSecretsManager
           # Make request
           # Use custom post function for read-only operations (get_secret, get_folders)
           # This enables caching for disaster recovery
-          response = if @custom_post_function && (path == 'get_secret' || path == 'get_folders')
+          response = if @custom_post_function.equal?(CachingPostFunction) && path == 'get_secret'
+                       CachingPostFunction.call(url, transmission_key, encrypted_payload, @verify_ssl_certs,
+                                                app_key: config.get_bytes(ConfigKeys::KEY_APP_KEY))
+                     elsif @custom_post_function && (path == 'get_secret' || path == 'get_folders')
                        @custom_post_function.call(url, transmission_key, encrypted_payload, @verify_ssl_certs)
                      else
                        post_function(url, transmission_key, encrypted_payload)

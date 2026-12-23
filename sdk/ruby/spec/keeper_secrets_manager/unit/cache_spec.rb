@@ -417,6 +417,8 @@ end
 
 RSpec.describe KeeperSecretsManager::CachingPostFunction do
   let(:url) { 'https://keepersecurity.com/api/rest/sm/v1/get_secret' }
+  let(:cache_app_key) { SecureRandom.random_bytes(32) }
+  let(:network_error) { KeeperSecretsManager::NetworkError.new('Connection failed') }
   let(:transmission_key) do
     KeeperSecretsManager::Dto::TransmissionKey.new(
       public_key_id: '10',
@@ -443,172 +445,241 @@ RSpec.describe KeeperSecretsManager::CachingPostFunction do
     FileUtils.rm_rf(temp_dir)
   end
 
+  def post(request_url = url, request_key = transmission_key, app_key: cache_app_key)
+    described_class.call(request_url, request_key, encrypted_payload, true, app_key: app_key)
+  end
+
+  def ok_response(data)
+    KeeperSecretsManager::Dto::KSMHttpResponse.new(status_code: 200, data: data)
+  end
+
+  def go_offline
+    allow(described_class).to receive(:make_http_request).and_raise(network_error)
+  end
+
+  def expect_original_error
+    expect { yield }.to raise_error(KeeperSecretsManager::NetworkError, 'Connection failed') do |error|
+      expect(error).to equal(network_error)
+    end
+  end
+
+  def cached_record_response(request_key, app_key = cache_app_key)
+    crypto = KeeperSecretsManager::Crypto
+    record_key = crypto.generate_encryption_key_bytes
+    record_data = JSON.generate('title' => 'Test record', 'type' => 'login',
+                                'fields' => [{ 'type' => 'password', 'value' => ['test password'] }])
+    record = {
+      'recordUid' => 'test-record-uid',
+      'recordKey' => crypto.bytes_to_base64(crypto.encrypt_aes_gcm(record_key, app_key)),
+      'data' => crypto.bytes_to_base64(crypto.encrypt_aes_gcm(record_data, record_key)),
+      'revision' => 1
+    }
+    body = crypto.encrypt_aes_gcm(JSON.generate('records' => [record]), request_key.key)
+    ok_response(body)
+  end
+
+  def bound_config
+    config = KeeperSecretsManager::Storage::InMemoryStorage.new(
+      'hostname' => 'test.keepersecurity.com',
+      'clientId' => 'test-client-id'
+    )
+    config.save_bytes(KeeperSecretsManager::ConfigKeys::KEY_APP_KEY, cache_app_key)
+    config.save_bytes(KeeperSecretsManager::ConfigKeys::KEY_PRIVATE_KEY,
+                      KeeperSecretsManager::Crypto.generate_ecc_keys.fetch(:private_key_bytes))
+    config
+  end
+
   describe '.call' do
-    context 'on successful network request' do
-      it 'saves response to cache' do
-        # Mock successful HTTP response
-        response = KeeperSecretsManager::Dto::KSMHttpResponse.new(
-          status_code: 200,
-          data: 'response data'
-        )
+    let(:live_response) { ok_response('response data') }
 
+    before do
+      allow(described_class).to receive(:make_http_request).and_return(live_response)
+    end
+
+    it 'saves a protected entry and returns the original response' do
+      expect(post).to equal(live_response)
+
+      cached = KeeperSecretsManager::Cache.get_cached_data
+      expect(cached).not_to be_nil
+      expect(cached).not_to include(transmission_key.key, live_response.data, cache_app_key)
+    end
+
+    it 'uses a new IV when it saves the same reply again' do
+      now = Time.now
+      allow(Time).to receive(:now).and_return(now)
+
+      post
+      first = KeeperSecretsManager::Cache.get_cached_data
+      post
+      expect(KeeperSecretsManager::Cache.get_cached_data).not_to eq(first)
+    end
+
+    it 'restores the response and its transmission key' do
+      post
+      stored_key = transmission_key.key
+      transmission_key.key = SecureRandom.random_bytes(32)
+      go_offline
+
+      result = post
+      expect(result.status_code).to eq(200)
+      expect(result.data).to eq(live_response.data)
+      expect(transmission_key.key).to eq(stored_key)
+    end
+
+    it 'raises the original error when no entry exists' do
+      go_offline
+      expect_original_error { post }
+    end
+
+    it 'rejects a damaged entry without changing the transmission key' do
+      post
+      entry = KeeperSecretsManager::Cache.get_cached_data
+      index = entry.bytesize - 1
+      entry.setbyte(index, entry.getbyte(index) ^ 1)
+      KeeperSecretsManager::Cache.save_cache(entry)
+      go_offline
+      current_key = SecureRandom.random_bytes(32)
+      transmission_key.key = current_key
+
+      expect_original_error { post }
+      expect(transmission_key.key).to equal(current_key)
+    end
+
+    it 'ignores a cache entry from an earlier version' do
+      KeeperSecretsManager::Cache.save_cache('previous cache format' * 4)
+      go_offline
+
+      expect_original_error { post }
+    end
+
+    it 'ignores a truncated entry' do
+      post
+      entry = KeeperSecretsManager::Cache.get_cached_data
+      KeeperSecretsManager::Cache.save_cache(entry.byteslice(0, 20))
+      go_offline
+
+      expect_original_error { post }
+    end
+
+    it 'rejects an entry from a different application' do
+      post
+      go_offline
+
+      expect_original_error { post(app_key: SecureRandom.random_bytes(32)) }
+    end
+
+    it 'rejects an entry at its 24-hour expiry' do
+      written_at = Time.at(1_800_000_000)
+      allow(Time).to receive(:now).and_return(written_at)
+      post
+      go_offline
+
+      allow(Time).to receive(:now).and_return(written_at + (24 * 60 * 60) - 1)
+      expect(post.data).to eq(live_response.data)
+
+      allow(Time).to receive(:now).and_return(written_at + (24 * 60 * 60))
+      expect_original_error { post }
+    end
+
+    it 'rejects an entry dated in the future' do
+      written_at = Time.at(1_800_000_000)
+      allow(Time).to receive(:now).and_return(written_at)
+      post
+      go_offline
+
+      allow(Time).to receive(:now).and_return(written_at - 1)
+      expect_original_error { post }
+    end
+
+    [nil, 'invalid key'].each do |app_key|
+      it "does not read or write an entry when the application key is #{app_key.nil? ? 'missing' : 'invalid'}" do
+        expect(KeeperSecretsManager::Cache).not_to receive(:get_cached_data)
+        expect(KeeperSecretsManager::Cache).not_to receive(:save_cache)
+
+        expect(post(app_key: app_key)).to equal(live_response)
+        go_offline
+        expect_original_error { post(app_key: app_key) }
+      end
+    end
+
+    it 'returns the live response if cache protection fails' do
+      allow(OpenSSL::KDF).to receive(:hkdf).and_raise(OpenSSL::KDF::KDFError)
+
+      expect(post).to equal(live_response)
+      expect(KeeperSecretsManager::Cache.cache_exists?).to be false
+    end
+
+    it 'raises the original error if reopening the cache fails' do
+      post
+      go_offline
+      allow(OpenSSL::KDF).to receive(:hkdf).and_raise(OpenSSL::KDF::KDFError)
+
+      expect_original_error { post }
+    end
+
+    it 'does not cache unsuccessful responses' do
+      response = KeeperSecretsManager::Dto::KSMHttpResponse.new(status_code: 500, data: 'error')
+      allow(described_class).to receive(:make_http_request).and_return(response)
+
+      expect(post).to equal(response)
+      expect(KeeperSecretsManager::Cache.cache_exists?).to be false
+    end
+
+    [nil, ''].each do |data|
+      it "does not cache a successful response with #{data.nil? ? 'no body' : 'an empty body'}" do
+        response = ok_response(data)
         allow(described_class).to receive(:make_http_request).and_return(response)
 
-        result = described_class.call(url, transmission_key, encrypted_payload, true)
-
-        expect(result).to eq(response)
-        expect(KeeperSecretsManager::Cache.cache_exists?).to be true
-
-        # Verify cache contains transmission key + response data
-        cached = KeeperSecretsManager::Cache.get_cached_data
-        expect(cached[0...32]).to eq(transmission_key.key)
-        expect(cached[32..-1]).to eq('response data')
-      end
-    end
-
-    context 'on network failure with cache available' do
-      it 'falls back to cached data' do
-        # Prime cache first
-        cache_data = transmission_key.key + 'cached response data'
-        KeeperSecretsManager::Cache.save_cache(cache_data)
-
-        # Simulate network failure
-        allow(described_class).to receive(:make_http_request).and_raise(
-          KeeperSecretsManager::NetworkError, 'Connection failed'
-        )
-
-        result = described_class.call(url, transmission_key, encrypted_payload, true)
-
-        expect(result).to be_a(KeeperSecretsManager::Dto::KSMHttpResponse)
-        expect(result.status_code).to eq(200)
-        expect(result.data).to eq('cached response data')
-      end
-
-      it 'updates transmission key with cached version' do
-        original_key = transmission_key.key.dup
-        cached_key = SecureRandom.random_bytes(32)
-        cache_data = cached_key + 'response'
-        KeeperSecretsManager::Cache.save_cache(cache_data)
-
-        allow(described_class).to receive(:make_http_request).and_raise(
-          KeeperSecretsManager::NetworkError
-        )
-
-        described_class.call(url, transmission_key, encrypted_payload, true)
-
-        expect(transmission_key.key).to eq(cached_key)
-        expect(transmission_key.key).not_to eq(original_key)
-      end
-    end
-
-    context 'on network failure without cache' do
-      it 're-raises the network error' do
-        allow(described_class).to receive(:make_http_request).and_raise(
-          KeeperSecretsManager::NetworkError, 'No connection'
-        )
-
-        expect {
-          described_class.call(url, transmission_key, encrypted_payload, true)
-        }.to raise_error(KeeperSecretsManager::NetworkError, 'No connection')
-      end
-    end
-
-    context 'with invalid cache data' do
-      it 're-raises error if cache is too small' do
-        # Cache with less than 32 bytes (invalid)
-        KeeperSecretsManager::Cache.save_cache('too short')
-
-        allow(described_class).to receive(:make_http_request).and_raise(
-          KeeperSecretsManager::NetworkError.new('Network error')
-        )
-
-        expect {
-          described_class.call(url, transmission_key, encrypted_payload, true)
-        }.to raise_error(KeeperSecretsManager::NetworkError, 'Network error')
-      end
-
-      it 're-raises error if cache is exactly 32 bytes (no response data)' do
-        # Cache with exactly 32 bytes (transmission key only, no response)
-        KeeperSecretsManager::Cache.save_cache(SecureRandom.random_bytes(32))
-
-        allow(described_class).to receive(:make_http_request).and_raise(
-          KeeperSecretsManager::NetworkError.new('Network error')
-        )
-
-        expect {
-          described_class.call(url, transmission_key, encrypted_payload, true)
-        }.to raise_error(KeeperSecretsManager::NetworkError, 'Network error')
-      end
-
-      it 're-raises error if cache is empty' do
-        KeeperSecretsManager::Cache.save_cache('')
-
-        allow(described_class).to receive(:make_http_request).and_raise(
-          KeeperSecretsManager::NetworkError.new('Network error')
-        )
-
-        expect {
-          described_class.call(url, transmission_key, encrypted_payload, true)
-        }.to raise_error(KeeperSecretsManager::NetworkError, 'Network error')
-      end
-    end
-
-    context 'response variations' do
-      it 'does not cache unsuccessful responses' do
-        response = KeeperSecretsManager::Dto::KSMHttpResponse.new(
-          status_code: 500,
-          data: 'error response'
-        )
-
-        allow(described_class).to receive(:make_http_request).and_return(response)
-
-        described_class.call(url, transmission_key, encrypted_payload, true)
-
+        expect(post).to equal(response)
         expect(KeeperSecretsManager::Cache.cache_exists?).to be false
       end
+    end
+  end
 
-      it 'does not cache responses without data' do
-        response = KeeperSecretsManager::Dto::KSMHttpResponse.new(
-          status_code: 200,
-          data: nil
-        )
-
-        allow(described_class).to receive(:make_http_request).and_return(response)
-
-        described_class.call(url, transmission_key, encrypted_payload, true)
-
-        expect(KeeperSecretsManager::Cache.cache_exists?).to be false
+  describe 'SDK integration' do
+    it 'reads encrypted records offline with a new SDK instance' do
+      allow(described_class).to receive(:make_http_request) do |_, request_key, *_|
+        cached_record_response(request_key)
       end
+      config = bound_config
+      online = KeeperSecretsManager.new(config: config, custom_post_function: described_class)
+      expect(online.get_secrets.map(&:title)).to eq(['Test record'])
 
-      it 'caches responses with empty data' do
-        response = KeeperSecretsManager::Dto::KSMHttpResponse.new(
-          status_code: 200,
-          data: ''
-        )
-
-        allow(described_class).to receive(:make_http_request).and_return(response)
-
-        described_class.call(url, transmission_key, encrypted_payload, true)
-
-        # Empty string is truthy in Ruby, so it will be cached
-        expect(KeeperSecretsManager::Cache.cache_exists?).to be true
-      end
+      go_offline
+      offline = KeeperSecretsManager.new(config: config, custom_post_function: described_class)
+      records = offline.get_secrets
+      expect(records.map(&:title)).to eq(['Test record'])
+      expect(records.map(&:password)).to eq(['test password'])
     end
 
-    context 'cache with minimal valid data' do
-      it 'uses cache with exactly 33 bytes (32 key + 1 byte response)' do
-        cache_data = SecureRandom.random_bytes(32) + 'x'
-        KeeperSecretsManager::Cache.save_cache(cache_data)
-
-        allow(described_class).to receive(:make_http_request).and_raise(
-          KeeperSecretsManager::NetworkError
-        )
-
-        result = described_class.call(url, transmission_key, encrypted_payload, true)
-
-        expect(result.status_code).to eq(200)
-        expect(result.data).to eq('x')
+    it 'binds online without a cache entry and caches later reads' do
+      crypto = KeeperSecretsManager::Crypto
+      binding_key = crypto.generate_encryption_key_bytes
+      encrypted_app_key = crypto.encrypt_aes_gcm(cache_app_key, binding_key)
+      allow(described_class).to receive(:make_http_request) do |_, request_key, *_|
+        data = JSON.generate('encryptedAppKey' => crypto.bytes_to_url_safe_str(encrypted_app_key))
+        ok_response(crypto.encrypt_aes_gcm(data, request_key.key))
       end
+
+      token = crypto.bytes_to_url_safe_str(binding_key)
+      manager = KeeperSecretsManager.from_token(token, custom_post_function: described_class)
+      expect(KeeperSecretsManager::Cache.cache_exists?).to be false
+
+      allow(described_class).to receive(:make_http_request) do |_, request_key, *_|
+        cached_record_response(request_key)
+      end
+      expect(manager.get_secrets.map(&:title)).to eq(['Test record'])
+      expect(KeeperSecretsManager::Cache.cache_exists?).to be true
+    end
+
+    it 'keeps the four arguments to a custom post function' do
+      custom_post = lambda do |_, request_key, _, _|
+        cached_record_response(request_key)
+      end
+      manager = KeeperSecretsManager.new(config: bound_config, custom_post_function: custom_post)
+
+      expect(manager.get_secrets.map(&:title)).to eq(['Test record'])
+      expect(KeeperSecretsManager::Cache.cache_exists?).to be false
     end
   end
 
@@ -616,42 +687,31 @@ RSpec.describe KeeperSecretsManager::CachingPostFunction do
     let(:secret_url) { 'https://keepersecurity.com/api/rest/sm/v1/get_secret' }
     let(:folders_url) { 'https://keepersecurity.com/api/rest/sm/v1/get_folders' }
 
-    def ok_response(data)
-      KeeperSecretsManager::Dto::KSMHttpResponse.new(status_code: 200, data: data)
-    end
-
     it 'keeps the get_secret reply after an online get_folders call' do
       allow(described_class).to receive(:make_http_request).and_return(ok_response('secrets reply'))
-      described_class.call(secret_url, transmission_key, encrypted_payload, true)
+      post(secret_url)
 
       allow(described_class).to receive(:make_http_request).and_return(ok_response('folders reply'))
-      described_class.call(folders_url, transmission_key, encrypted_payload, true)
+      post(folders_url)
 
-      allow(described_class).to receive(:make_http_request).and_raise(
-        KeeperSecretsManager::NetworkError, 'offline'
-      )
-      result = described_class.call(secret_url, transmission_key, encrypted_payload, true)
+      go_offline
+      result = post(secret_url)
 
       expect(result.data).to eq('secrets reply')
     end
 
     it 'does not serve the cached get_secret reply to an offline get_folders call' do
       allow(described_class).to receive(:make_http_request).and_return(ok_response('secrets reply'))
-      described_class.call(secret_url, transmission_key, encrypted_payload, true)
+      post(secret_url)
 
-      allow(described_class).to receive(:make_http_request).and_raise(
-        KeeperSecretsManager::NetworkError, 'offline'
-      )
-
-      expect {
-        described_class.call(folders_url, transmission_key, encrypted_payload, true)
-      }.to raise_error(KeeperSecretsManager::NetworkError, 'offline')
+      go_offline
+      expect_original_error { post(folders_url) }
     end
 
     it 'sends get_folders requests to the network and does not cache them' do
       allow(described_class).to receive(:make_http_request).and_return(ok_response('folders reply'))
 
-      result = described_class.call(folders_url, transmission_key, encrypted_payload, true)
+      result = post(folders_url)
 
       expect(result.data).to eq('folders reply')
       expect(KeeperSecretsManager::Cache.cache_exists?).to be false

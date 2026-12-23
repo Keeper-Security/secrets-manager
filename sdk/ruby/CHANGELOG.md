@@ -31,6 +31,7 @@
 - **KSM-1225**: The DEBUG log no longer shows keys, signatures or payload values. The payload line shows the field names and the size only. The DEBUG line for a file download no longer shows the URL query.
 - **KSM-1872**: The error log for a record, file or folder that fails to decrypt now shows the UID and the exception class only. It no longer includes the exception message, which for a JSON parse error quotes part of the decrypted text.
 - **KSM-1992**: The disaster-recovery cache file `ksm_cache.bin` is now created with mode 0600, and a rewrite also sets 0600 on an existing file that has a wider mode. Other accounts on the host can no longer read the file.
+- **KSM-1350**: `CachingPostFunction` protects cache entries and expires them after 24 hours. After you upgrade, make a successful online `get_secrets` call before you use the cache offline.
 
 ## [17.2.1]
 
