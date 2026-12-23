@@ -27,6 +27,11 @@ module KeeperSecretsManager
       BASE_THROTTLE_DELAY_SEC = 11  # 1s safety margin over the backend's 10s memcached TTL
       MAX_THROTTLE_DELAY_SEC = 176  # cap on server-supplied retry_after (BASE * 2**4)
 
+      # One request follows the server's "use a different public key" reply at most this many times.
+      # A rotation needs one retry; the cap stops a configuration that cannot keep the new key id from
+      # looping forever.
+      MAX_KEY_ROTATION_RETRIES = 3
+
       # Field types that can be inflated
       INFLATE_REF_TYPES = {
         'addressRef' => ['address'],
@@ -95,6 +100,10 @@ module KeeperSecretsManager
         # Check environment variable if no config provided
         config = Storage::InMemoryStorage.new(ENV['KSM_CONFIG']) if config.nil? && ENV['KSM_CONFIG']
 
+        # A federated (OIDC) configuration is checked, and a one-time token refused, before anything
+        # is written into the configuration.
+        federated = init_oidc(config, token, options)
+
         # If we have config, check if it's already initialized
         if config
           @config = config
@@ -119,14 +128,23 @@ module KeeperSecretsManager
         end
 
         # programmatic custom key wins over token/config (applied once @config is set).
-        @config.save_string(ConfigKeys::KEY_SERVER_PUBLIC_KEY, @server_public_key_override) if @server_public_key_override && !@server_public_key_override.empty?
-        @config.save_string(ConfigKeys::KEY_SERVER_PUBLIC_KEY_ID, @server_public_key_id_override.to_s) if @server_public_key_id_override
+        # A federated configuration may be read-only, so there both are kept in memory instead (see
+        # custom_server_public_key and server_public_key_id_for).
+        if federated
+          @oidc_key_id_override = @server_public_key_id_override&.to_s&.strip
+          @oidc_key_id_override = nil if @oidc_key_id_override&.empty?
+        else
+          @config.save_string(ConfigKeys::KEY_SERVER_PUBLIC_KEY, @server_public_key_override) if @server_public_key_override && !@server_public_key_override.empty?
+          @config.save_string(ConfigKeys::KEY_SERVER_PUBLIC_KEY_ID, @server_public_key_id_override.to_s) if @server_public_key_id_override
+        end
 
         # if the configured key id is not in the built-in table AND no custom key backs it,
         # fall back to the default (mirrors Python). A persisted custom serverPublicKey is preserved.
         current_key_id = @config.get_string(ConfigKeys::KEY_SERVER_PUBLIC_KEY_ID)
         custom_server_key = @config.get_string(ConfigKeys::KEY_SERVER_PUBLIC_KEY)
-        if current_key_id && !KeeperGlobals::KEEPER_PUBLIC_KEYS.key?(current_key_id) && (custom_server_key.nil? || custom_server_key.empty?)
+        # A federated configuration may be read-only (a mounted Kubernetes Secret), so the default is
+        # not written to it; server_public_key_id_for uses the default in memory.
+        if current_key_id && !KeeperGlobals::KEEPER_PUBLIC_KEYS.key?(current_key_id) && (custom_server_key.nil? || custom_server_key.empty?) && !federated
           @logger.debug("Public key id #{current_key_id} unknown and no custom key present; using default #{DEFAULT_KEY_ID}")
           @config.save_string(ConfigKeys::KEY_SERVER_PUBLIC_KEY_ID, DEFAULT_KEY_ID)
         end
@@ -134,11 +152,19 @@ module KeeperSecretsManager
         # Override hostname if provided
         if options[:hostname]
           @hostname = options[:hostname]
-          @config.save_string(ConfigKeys::KEY_HOSTNAME, @hostname)
+          # Kept in memory only for a federated configuration, which may be read-only.
+          @config.save_string(ConfigKeys::KEY_HOSTNAME, @hostname) unless federated
         else
           @hostname = @config.get_string(ConfigKeys::KEY_HOSTNAME) || KeeperGlobals::DEFAULT_SERVER
         end
 
+      end
+
+      # True when the client uses a federated (OIDC) configuration (authType "oauth").
+      def oidc_config?
+        Oidc.oidc_config?(@config)
+      rescue ConfigurationError
+        false
       end
 
       # Get secrets with optional filtering
@@ -946,6 +972,101 @@ module KeeperSecretsManager
 
       private
 
+      # Checks a federated (OIDC) configuration and keeps the token options. Returns true for a
+      # federated configuration. It runs before the one-time token and key generation paths, so a
+      # federated configuration never binds, never gets a key pair and never sends publicKey.
+      def init_oidc(config, token, options)
+        @oidc_mutex = Mutex.new # guards @unsaved_key_id and @unsaved_key_id_warned
+        @unsaved_key_id = nil
+        @unsaved_key_id_warned = false
+        provider = options[:oidc_token_provider]
+        fixed = options[:oidc_token]
+        provider_supplied = options.key?(:oidc_token_provider)
+        fixed_supplied = options.key?(:oidc_token)
+        has_option = provider_supplied || fixed_supplied
+
+        unless Oidc.oidc_config?(config)
+          if has_option
+            @logger.warn('An OIDC token option is set, but the configuration is not a federated ' \
+                         "(authType 'oauth') configuration. The SDK ignores the token and signs requests.")
+          end
+          return false
+        end
+
+        unless token.nil? || token.to_s.strip.empty?
+          raise ConfigurationError, "A one-time access token cannot be used with a federated (authType 'oauth') configuration"
+        end
+        if provider_supplied && fixed_supplied
+          raise ConfigurationError, 'Pass the oidc_token option or the oidc_token_provider option, not both'
+        end
+        raise ConfigurationError, 'The oidc_token_provider option must respond to call' if provider_supplied && !provider.respond_to?(:call)
+        raise ConfigurationError, 'The oidc_token option must be a String' if fixed_supplied && !fixed.is_a?(String)
+
+        Oidc.validate_config!(config)
+        @oidc_token_provider = provider
+        @oidc_token = fixed
+        owner_key = config.get_string(ConfigKeys::KEY_OWNER_PUBLIC_KEY)
+        @logger.warn("WARNING: #{Oidc::OWNER_KEY_WARNING}") if owner_key.nil? || owner_key.strip.empty?
+        true
+      end
+
+      # The server public key id for the next request. For a federated configuration, a rotated id that
+      # could not be saved wins while the stored id is still the one that the failed save left, and a
+      # missing or unknown stored id means the default, in memory. Other configurations behave as before.
+      def server_public_key_id_for(config, federated)
+        stored = config.get_string(ConfigKeys::KEY_SERVER_PUBLIC_KEY_ID)
+        return stored || DEFAULT_KEY_ID unless federated
+
+        stored = stored.to_s.strip
+        unsaved, id_override = @oidc_mutex.synchronize { [@unsaved_key_id, @oidc_key_id_override] }
+        return unsaved[:rotated] if unsaved && unsaved[:stored] == stored
+
+        # A server_public_key_id option is kept in memory and wins over the stored id until the
+        # server rotates the key.
+        stored = id_override if id_override
+        custom_key = custom_server_public_key(config, true)
+        return stored if custom_key && !custom_key.empty? && !stored.empty?
+        return DEFAULT_KEY_ID if stored.empty? || !KeeperGlobals::KEEPER_PUBLIC_KEYS.key?(stored)
+
+        stored
+      end
+
+      # Saves a rotated server public key id. A federated configuration that can't save it (a read-only
+      # file or environment storage) keeps the id in memory and logs one warning. The warning has no
+      # error text, because that text can hold the configuration's path.
+      def save_rotated_key_id(config, key_id, federated)
+        # The rotation replaces a server_public_key_id option kept in memory.
+        @oidc_mutex.synchronize { @oidc_key_id_override = nil } if federated
+        config.save_string(ConfigKeys::KEY_SERVER_PUBLIC_KEY_ID, key_id)
+        @oidc_mutex.synchronize { @unsaved_key_id = nil } if federated
+      rescue StandardError => e
+        raise unless federated
+
+        # The id that the failed save left in the storage. A failed read must not hide the save error.
+        stored = begin
+          config.get_string(ConfigKeys::KEY_SERVER_PUBLIC_KEY_ID).to_s.strip
+        rescue StandardError
+          raise e
+        end
+        warn =@oidc_mutex.synchronize do
+          @unsaved_key_id = { stored: stored, rotated: key_id }
+          first = !@unsaved_key_id_warned
+          @unsaved_key_id_warned = true
+          first
+        end
+        @logger.warn('WARNING: Could not save the serverPublicKeyId to the configuration. The SDK keeps the id in memory only.') if warn
+      end
+
+      # The custom (IL5) server public key: for a federated configuration the server_public_key option,
+      # kept in memory, wins over the stored key. Other configurations read the stored key, as before.
+      def custom_server_public_key(config, federated)
+        if federated && @server_public_key_override && !@server_public_key_override.to_s.empty?
+          return @server_public_key_override.to_s
+        end
+
+        config&.get_string(ConfigKeys::KEY_SERVER_PUBLIC_KEY)
+      end
+
       # Process token binding
       def process_token_binding(token, hostname = nil)
         # Parse token
@@ -1457,16 +1578,25 @@ module KeeperSecretsManager
         server = get_server(@hostname)
         url = "https://#{server}/api/rest/sm/v1/#{path}"
 
+        # A federated (OIDC) configuration is checked before anything is encrypted or sent.
+        federated = Oidc.oidc_config?(config)
+        Oidc.validate_config!(config) if federated
+
         throttle_attempt = 0
+        key_rotations = 0
         loop do
           # Generate transmission key
-          key_id = config.get_string(ConfigKeys::KEY_SERVER_PUBLIC_KEY_ID) || DEFAULT_KEY_ID
+          key_id = server_public_key_id_for(config, federated)
           # a custom (IL5) server public key in config overrides the built-in key table.
-          custom_public_key = config.get_string(ConfigKeys::KEY_SERVER_PUBLIC_KEY)
+          custom_public_key = custom_server_public_key(config, federated)
           transmission_key = generate_transmission_key(key_id, custom_public_key)
 
+          # A federated client gets its token again for every attempt, so a rotated token is never
+          # reused. The token is checked before any request is sent.
+          oidc_token, oidc_source = federated ? resolve_oidc_token : nil
+
           # Encrypt and sign payload
-          encrypted_payload = encrypt_and_sign_payload(config, transmission_key, payload)
+          encrypted_payload = encrypt_and_sign_payload(config, transmission_key, payload, oidc_token: oidc_token)
 
           # Make request
           # Use custom post function for read-only operations (get_secret, get_folders)
@@ -1504,9 +1634,42 @@ module KeeperSecretsManager
               next
             end
 
-            handle_http_error(response, config)
+            begin
+              handle_http_error(response, config, federated: federated)
+            rescue ServerError, NetworkError => e
+              raise if !federated || e.is_a?(ThrottledError)
+
+              raise oidc_request_error(response, oidc_source)
+            end
+
+            # The only retry handle_http_error asks for is a server key rotation. Stop if the server
+            # keeps asking, so a configuration that cannot keep the new key id does not loop forever.
+            key_rotations += 1
+            if key_rotations > MAX_KEY_ROTATION_RETRIES
+              @logger.error("The server asked for a different public key #{key_rotations} times; giving up")
+              raise Error, "The server public key rotation did not complete after #{MAX_KEY_ROTATION_RETRIES} attempts"
+            end
           end
         end
+      end
+
+      # The token for one federated request attempt, and the name of its source.
+      def resolve_oidc_token
+        Oidc.resolve_token(provider: @oidc_token_provider, token: @oidc_token)
+      end
+
+      # The error for a server rejection of a federated request. It keeps the HTTP status and the
+      # server's error code and message. The original error becomes the cause.
+      def oidc_request_error(response, token_source)
+        body = begin
+          JSON.parse(response.data.to_s)
+        rescue JSON::ParserError
+          nil
+        end
+        body = {} unless body.is_a?(Hash)
+        result_code = body['result_code'] || body['error']
+        Oidc.request_error(status_code: response.status_code, result_code: result_code&.to_s,
+                           server_message: body['message']&.to_s, token_source: token_source)
       end
 
       # Generate transmission key
@@ -1541,7 +1704,7 @@ module KeeperSecretsManager
       end
 
       # Encrypt and sign payload
-      def encrypt_and_sign_payload(config, transmission_key, payload)
+      def encrypt_and_sign_payload(config, transmission_key, payload, oidc_token: nil)
         # Convert payload to JSON
         payload_json = payload.to_json
 
@@ -1551,6 +1714,16 @@ module KeeperSecretsManager
 
         # Encrypt payload
         encrypted_payload = Crypto.encrypt_aes_gcm(payload_json, transmission_key.key)
+
+        if oidc_token
+          # A federated client has no private key, so nothing is signed. The token is encrypted with
+          # this request's transmission key, as the payload is, and never sent in the clear.
+          encrypted_token = Crypto.encrypt_aes_gcm(oidc_token.b, transmission_key.key)
+          return Dto::EncryptedPayload.new(
+            encrypted_payload: encrypted_payload,
+            authorization: "EncryptedBearer #{Utils.bytes_to_base64(encrypted_token)}"
+          )
+        end
 
         # Generate signature
         signature_base = transmission_key.encrypted_key + encrypted_payload
@@ -1650,7 +1823,9 @@ module KeeperSecretsManager
         request['Content-Type'] = 'application/octet-stream'
         request['PublicKeyId'] = transmission_key.public_key_id.to_s
         request['TransmissionKey'] = Utils.bytes_to_base64(transmission_key.encrypted_key)
-        request['Authorization'] = "Signature #{Utils.bytes_to_base64(encrypted_payload.signature)}"
+        # "EncryptedBearer <base64>" for a federated (OIDC) client, else "Signature <base64>"
+        bearer = encrypted_payload.authorization if encrypted_payload.respond_to?(:authorization)
+        request['Authorization'] = bearer || "Signature #{Utils.bytes_to_base64(encrypted_payload.signature)}"
         request['Content-Length'] = encrypted_payload.encrypted_payload.bytesize.to_s
         request.body = encrypted_payload.encrypted_payload
 
@@ -1673,7 +1848,7 @@ module KeeperSecretsManager
       end
 
       # Handle HTTP errors
-      def handle_http_error(response, config = nil)
+      def handle_http_error(response, config = nil, federated: false)
         error_data = JSON.parse(response.data)
         result_code = error_data['result_code'] || error_data['error']
         message = error_data['message']
@@ -1687,7 +1862,7 @@ module KeeperSecretsManager
           key_id = error_data['key_id']
           # Use passed config or fall back to instance config
           config_to_use = config || @config
-          custom_key = config_to_use&.get_string(ConfigKeys::KEY_SERVER_PUBLIC_KEY)
+          custom_key = custom_server_public_key(config_to_use, federated)
 
           # when a custom (IL5) server public key is configured, the server rejecting it
           # cannot be fixed by switching to a built-in key, and retrying would loop on the same key.
@@ -1704,7 +1879,7 @@ module KeeperSecretsManager
           end
 
           @logger.info("Server requested key ID: #{key_id}")
-          config_to_use.save_string(ConfigKeys::KEY_SERVER_PUBLIC_KEY_ID, key_id.to_s) if config_to_use
+          save_rotated_key_id(config_to_use, key_id.to_s, federated) if config_to_use
           nil # Retry
         else
           raise ErrorFactory.from_server_response(result_code, message)

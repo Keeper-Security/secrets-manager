@@ -5,6 +5,7 @@ For more information see our official documentation page https://docs.keeper.io/
 # Change Log
 
 ## 18.0.0
+- KSM-2092 - Added federated (OIDC) client support. A configuration with `authType` `oauth` has no private key. Each request carries an OIDC token, encrypted with the request's transmission key, as `Authorization: EncryptedBearer`, and the SDK does not sign it. The token comes from the `oidc_token_provider:` or `oidc_token:` option, or from the file named by `KSM_OIDC_TOKEN_FILE` (read before every request), or from `KSM_OIDC_TOKEN`. One request now follows at most 3 server key rotations. See "Federated (OIDC) clients" below.
 - KSM-1869 - **BREAKING**: The minimum Ruby version is now 3.3. Ruby 3.1 and 3.2 are end of life. The `json` gem is now a runtime dependency at version 2.21.2 or later, which removes the older versions with published advisories and limits how much input a parse error message quotes.
 - KSM-1964 - Security fix: `inspect` on `SecretsManager` and on the storage classes no longer prints the application key, the private key or the proxy credentials. `SecretsManager#inspect` now shows the hostname only, and a storage object shows its class name only. Values that reach irb, test failure messages or a log line through `inspect` no longer carry key material.
 - KSM-1279 - Security fix: a `proxy_url` that contains a user name and password no longer appears in `ArgumentError` messages or in the DEBUG log. The validation errors now describe the expected form, and the DEBUG line logs the scheme, host and port only.
@@ -181,6 +182,30 @@ rescue KeeperSecretsManager::ThrottledError => e
   puts e.message
 end
 ```
+
+## Federated (OIDC) clients
+
+A federated client has no private key. Keeper trusts tokens from one OIDC issuer, for one exact subject, instead. Examples are a GitHub Actions job or a Kubernetes ServiceAccount. The client's configuration has `"authType": "oauth"`, and each request carries a token from that issuer. Create the client in Keeper Commander with `secrets-manager client add --app <APP> --federated --oidc-issuer <ISS> --oidc-subject <SUB>`. It writes the configuration for you.
+
+The token's audience must be `https://<Keeper host>`, for example `https://keepersecurity.com`. Supply the token in one of these ways:
+
+- **`KSM_OIDC_TOKEN_FILE`** names a file that holds the token. The SDK reads the file before every request, so a token that is rotated in place is picked up. A Kubernetes projected ServiceAccount token is an example.
+- **`KSM_OIDC_TOKEN`** holds the token itself. The SDK reads it only when `KSM_OIDC_TOKEN_FILE` is not set. If `KSM_OIDC_TOKEN_FILE` is set but the file can't be read, the SDK raises an error. It does not fall back to `KSM_OIDC_TOKEN`.
+- **`oidc_token_provider:`** takes any object that responds to `call` (a lambda, for example). The SDK calls it before every request attempt, including retries. **`oidc_token:`** takes a fixed token. Either option takes precedence over the environment. Pass one of them, not both. A supplied token or provider must be valid; a blank selected source does not fall back to another source.
+
+```ruby
+require 'keeper_secrets_manager'
+
+secrets_manager = KeeperSecretsManager.from_config(
+  ENV['KSM_CONFIG'], # the federated config
+  oidc_token_provider: -> { File.read('/var/run/secrets/keeper.security/oidc/token') }
+)
+records = secrets_manager.get_secrets
+```
+
+The token is encrypted with each request's transmission key and is sent as `Authorization: EncryptedBearer <base64>`. It is never sent in the clear, and the SDK never logs it. A token must be a signed JWT of at most 16384 characters. A token that can't be used raises `KeeperSecretsManager::OidcTokenError` before any request is sent. A server rejection raises `KeeperSecretsManager::OidcRequestError`, a `ServerError` with `status_code`, `result_code`, `server_message`, `token_source` and `hint`. Neither error message contains the token or the token file's path.
+
+A one-time access token can't be used with a federated configuration. The configuration can be read-only, for example a mounted Secret or `EnvironmentStorage` (`KSM_AUTHTYPE=oauth`). The SDK does not write the default server key id or the `hostname:`, `server_public_key:` and `server_public_key_id:` options to it; it keeps them in memory. If the server moves the client to a different server key and the new id can't be saved, the SDK keeps the id in memory and logs one warning. A custom post function should send `encrypted_payload.authorization_header` as the `Authorization` header.
 
 # Documentation
 
