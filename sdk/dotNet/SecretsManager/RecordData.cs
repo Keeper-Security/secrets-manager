@@ -588,6 +588,49 @@ namespace SecretsManager
         public PamRemoteBrowserSettings(PamRemoteBrowserSetting fieldValue) { type = "pamRemoteBrowserSettings"; value = new List<PamRemoteBrowserSetting> { fieldValue }; }
     }
 
+    // The vault stores portForward and connection as one object. SDK 17.x wrote one-element arrays.
+    // Reads accept both. A single element is written back as the object that the Web Vault uses.
+    // A list with more than one element stays a list.
+    public class SingleOrListConverter<T> : JsonConverter<List<T>>
+    {
+        public override List<T> Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+        {
+            if (reader.TokenType != JsonTokenType.StartArray)
+                return new List<T> { JsonSerializer.Deserialize<T>(ref reader, options) };
+
+            var list = new List<T>();
+            while (reader.Read() && reader.TokenType != JsonTokenType.EndArray)
+                list.Add(JsonSerializer.Deserialize<T>(ref reader, options));
+            return list;
+        }
+
+        public override void Write(Utf8JsonWriter writer, List<T> value, JsonSerializerOptions options)
+        {
+            if (value.Count == 1) JsonSerializer.Serialize(writer, value[0], options);
+            else JsonSerializer.Serialize(writer, (IEnumerable<T>)value, options);
+        }
+    }
+
+    // Commander writes ports as integers. The typed port is a string, so the value is written back as a string.
+    public class FlexibleStringConverter : JsonConverter<string>
+    {
+        public override string Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+        {
+            switch (reader.TokenType)
+            {
+                case JsonTokenType.String:
+                    return reader.GetString();
+                case JsonTokenType.Number:
+                    return reader.GetDecimal().ToString(System.Globalization.CultureInfo.InvariantCulture);
+                default:
+                    throw new JsonException("Expected a string or a number.");
+            }
+        }
+
+        public override void Write(Utf8JsonWriter writer, string value, JsonSerializerOptions options)
+            => writer.WriteStringValue(value);
+    }
+
     public class PamSettingsConnection
     {
         public string protocol { get; set; }
@@ -596,18 +639,25 @@ namespace SecretsManager
         public bool? ignoreCert { get; set; }
         public string resizeMethod { get; set; }
         public string colorScheme { get; set; }
+        public string dbConnectionMethod { get; set; }
+        [JsonExtensionData] public Dictionary<string, JsonElement> extra { get; set; }
     }
 
     public class PamSettingsPortForward
     {
         public bool? reusePort { get; set; }
+        [JsonConverter(typeof(FlexibleStringConverter))]
         public string port { get; set; }
+        [JsonExtensionData] public Dictionary<string, JsonElement> extra { get; set; }
     }
 
     public class PamSetting
     {
+        [JsonConverter(typeof(SingleOrListConverter<PamSettingsPortForward>))]
         public List<PamSettingsPortForward> portForward { get; set; }
+        [JsonConverter(typeof(SingleOrListConverter<PamSettingsConnection>))]
         public List<PamSettingsConnection> connection { get; set; }
+        [JsonExtensionData] public Dictionary<string, JsonElement> extra { get; set; }
     }
 
     public class PamSettings : KeeperField

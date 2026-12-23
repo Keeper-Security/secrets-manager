@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+    <!-- This small .NET Framework program loads the SDK with its package dependencies and runs
+         the JSON code of the SDK. The Test-DotNet-PowerShell workflow runs it on Windows. The
+         program is not part of SecretsManager.sln. -->
+    <PropertyGroup>
+        <OutputType>Exe</OutputType>
+        <TargetFramework>net48</TargetFramework>
+        <LangVersion>9</LangVersion>
+    </PropertyGroup>
+
+    <ItemGroup>
+        <ProjectReference Include="..\SecretsManager\SecretsManager.csproj" />
+    </ItemGroup>
+
+</Project>
