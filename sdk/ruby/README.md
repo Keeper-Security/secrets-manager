@@ -76,6 +76,23 @@ password = record.password
 
 `update_secret_with_options` and `save_with_options` apply updates without a transaction type by default. To stage an update, set `transaction_type: 'general'` in `UpdateOptions`. Call `complete_transaction` to finalize the staged update. `update_secret` still stages and finalizes the update for you by default.
 
+## Disaster recovery cache
+
+To enable the disk cache for a bound client, set `custom_post_function`:
+
+```ruby
+secrets_manager = KeeperSecretsManager.from_file(
+  'keeper_config.json',
+  custom_post_function: KeeperSecretsManager::CachingPostFunction
+)
+```
+
+The SDK tries the network first. If the request fails with a network error, the SDK can use the last successful `get_secret` reply. The reply must match the server, client, and request. It expires after 24 hours. If no valid entry matches, the SDK raises the original network error.
+
+The default file is `~/.ksm-ruby-cache/ksm_cache.bin`. To use a different directory, set `KSM_CACHE_DIR` to an existing directory with mode `0700` that the process user owns. Do not use a shared directory. Disk caching is not available on Windows.
+
+The SDK does not use cache files from earlier releases. After you upgrade, make a successful online `get_secrets` call before you use the cache offline.
+
 ## Linked Credentials (PAM)
 
 PAM records can carry linked credentials. Request them with `request_links: true`, then use the typed `KeeperRecordLink` accessors returned by `record.get_links` (the raw entries remain available on `record.links`):
