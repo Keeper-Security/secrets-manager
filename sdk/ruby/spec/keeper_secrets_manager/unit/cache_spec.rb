@@ -7,11 +7,16 @@ RSpec.describe KeeperSecretsManager::Cache do
 
   before do
     # Override cache file location for tests
+    allow(ENV).to receive(:[]).and_call_original
     allow(described_class).to receive(:cache_file_path).and_return(cache_file)
   end
 
   after do
     FileUtils.rm_rf(temp_dir)
+  end
+
+  def write_private_cache(data)
+    File.open(cache_file, 'wb', 0o600) { |file| file.write(data) }
   end
 
   describe '.save_cache' do
@@ -42,7 +47,7 @@ RSpec.describe KeeperSecretsManager::Cache do
   describe '.get_cached_data' do
     it 'retrieves cached data' do
       data = 'cached content'
-      File.write(cache_file, data)
+      write_private_cache(data)
 
       result = described_class.get_cached_data
       expect(result).to eq(data)
@@ -55,7 +60,7 @@ RSpec.describe KeeperSecretsManager::Cache do
 
     it 'handles binary data' do
       binary_data = "\x00\x01\x02\xFF\xFE".force_encoding('ASCII-8BIT')
-      File.binwrite(cache_file, binary_data)
+      write_private_cache(binary_data)
 
       result = described_class.get_cached_data
       expect(result).to eq(binary_data)
@@ -95,25 +100,106 @@ RSpec.describe KeeperSecretsManager::Cache do
       expect(described_class.cache_file_path).to eq('/custom/path/ksm_cache.bin')
     end
 
-    it 'defaults to current directory when KSM_CACHE_DIR not set' do
+    it 'uses a private directory in the home directory when KSM_CACHE_DIR is not set' do
       allow(ENV).to receive(:[]).with('KSM_CACHE_DIR').and_return(nil)
       allow(described_class).to receive(:cache_file_path).and_call_original
 
-      expect(described_class.cache_file_path).to eq('./ksm_cache.bin')
+      expect(described_class.cache_file_path).to eq(File.join(Dir.home, '.ksm-ruby-cache', 'ksm_cache.bin'))
     end
 
-    it 'defaults to current directory when KSM_CACHE_DIR is empty' do
+    it 'uses the default directory when KSM_CACHE_DIR is empty' do
       allow(ENV).to receive(:[]).with('KSM_CACHE_DIR').and_return('')
       allow(described_class).to receive(:cache_file_path).and_call_original
 
-      expect(described_class.cache_file_path).to eq('./ksm_cache.bin')
+      expect(described_class.cache_file_path).to eq(File.join(Dir.home, '.ksm-ruby-cache', 'ksm_cache.bin'))
     end
 
-    it 'defaults to current directory when KSM_CACHE_DIR is blank' do
+    it 'uses the default directory when KSM_CACHE_DIR is blank' do
       allow(ENV).to receive(:[]).with('KSM_CACHE_DIR').and_return("  \t")
       allow(described_class).to receive(:cache_file_path).and_call_original
 
-      expect(described_class.cache_file_path).to eq('./ksm_cache.bin')
+      expect(described_class.cache_file_path).to eq(File.join(Dir.home, '.ksm-ruby-cache', 'ksm_cache.bin'))
+    end
+  end
+
+  describe 'cache directory checks' do
+    before do
+      allow(described_class).to receive(:cache_file_path).and_call_original
+    end
+
+    it 'creates the default directory on the first write' do
+      allow(Dir).to receive(:home).and_return(temp_dir)
+      allow(ENV).to receive(:[]).with('KSM_CACHE_DIR').and_return(nil)
+      directory = File.join(temp_dir, '.ksm-ruby-cache')
+
+      expect(described_class.get_cached_data).to be_nil
+      expect(Dir.exist?(directory)).to be false
+
+      described_class.save_cache('data')
+
+      expect(File.stat(directory).mode & 0o777).to eq(0o700)
+      expect(described_class.get_cached_data).to eq('data')
+    end
+
+    it 'does not change the mode of an override directory' do
+      allow(ENV).to receive(:[]).with('KSM_CACHE_DIR').and_return(temp_dir)
+      File.chmod(0o755, temp_dir)
+      write_private_cache('old data')
+
+      described_class.save_cache('new data')
+
+      expect(described_class.get_cached_data).to be_nil
+      expect(described_class.cache_exists?).to be false
+      expect(File.stat(temp_dir).mode & 0o777).to eq(0o755)
+      expect(File.binread(cache_file)).to eq('old data')
+    end
+
+    it 'does not create a missing override directory' do
+      directory = File.join(temp_dir, 'missing')
+      allow(ENV).to receive(:[]).with('KSM_CACHE_DIR').and_return(directory)
+
+      described_class.save_cache('data')
+
+      expect(Dir.exist?(directory)).to be false
+    end
+
+    it 'does not use a linked override directory' do
+      directory = File.join(temp_dir, 'target')
+      link = File.join(temp_dir, 'link')
+      Dir.mkdir(directory, 0o700)
+      File.symlink(directory, link)
+      allow(ENV).to receive(:[]).with('KSM_CACHE_DIR').and_return(link)
+
+      described_class.save_cache('data')
+
+      expect(Dir.children(directory)).to be_empty
+      expect(described_class.cache_exists?).to be false
+    end
+
+    it 'does not use a directory in a tree that fails the directory checks' do
+      parent = File.join(temp_dir, 'parent')
+      directory = File.join(parent, 'cache')
+      Dir.mkdir(parent)
+      File.chmod(0o777, parent)
+      Dir.mkdir(directory, 0o700)
+      allow(ENV).to receive(:[]).with('KSM_CACHE_DIR').and_return(directory)
+
+      described_class.save_cache('data')
+
+      expect(Dir.children(directory)).to be_empty
+    end
+
+    it 'does not use the cache if the system cannot verify file access' do
+      allow(ENV).to receive(:[]).with('KSM_CACHE_DIR').and_return(temp_dir)
+      allow(described_class).to receive(:cache_io_supported?).and_return(false)
+      write_private_cache('old data')
+
+      described_class.save_cache('new data')
+      described_class.clear_cache
+
+      expect(described_class.get_cached_data).to be_nil
+      expect(described_class.cache_exists?).to be false
+      expect(File.binread(cache_file)).to eq('old data')
     end
   end
 
@@ -138,14 +224,14 @@ RSpec.describe KeeperSecretsManager::Cache do
       end
 
       it 'warns when KSM_DEBUG is enabled' do
-        allow(File).to receive(:open).and_raise(StandardError, 'Test error')
+        allow(File).to receive(:open).and_raise(IOError, 'Test error')
         allow(ENV).to receive(:[]).with('KSM_DEBUG').and_return('true')
 
         expect { described_class.save_cache('test') }.to output(/Failed to write cache/).to_stderr
       end
 
       it 'does not warn when KSM_DEBUG is disabled' do
-        allow(File).to receive(:open).and_raise(StandardError, 'Test error')
+        allow(File).to receive(:open).and_raise(IOError, 'Test error')
         allow(ENV).to receive(:[]).with('KSM_DEBUG').and_return(nil)
 
         expect { described_class.save_cache('test') }.not_to output.to_stderr
@@ -154,30 +240,30 @@ RSpec.describe KeeperSecretsManager::Cache do
 
     context 'get_cached_data with read errors' do
       it 'returns nil on permission denied' do
-        File.write(cache_file, 'test')
+        write_private_cache('test')
         allow(File).to receive(:open).and_raise(Errno::EACCES, 'Permission denied')
 
         expect(described_class.get_cached_data).to be_nil
       end
 
       it 'returns nil on file corruption' do
-        File.write(cache_file, 'test')
-        allow(File).to receive(:open).and_raise(StandardError, 'Corrupted file')
+        write_private_cache('test')
+        allow(File).to receive(:open).and_raise(IOError, 'Corrupted file')
 
         expect(described_class.get_cached_data).to be_nil
       end
 
       it 'warns when KSM_DEBUG is enabled' do
-        File.write(cache_file, 'test')
-        allow(File).to receive(:open).and_raise(StandardError, 'Test error')
+        write_private_cache('test')
+        allow(File).to receive(:open).and_raise(IOError, 'Test error')
         allow(ENV).to receive(:[]).with('KSM_DEBUG').and_return('true')
 
         expect { described_class.get_cached_data }.to output(/Failed to read cache/).to_stderr
       end
 
       it 'does not warn when KSM_DEBUG is disabled' do
-        File.write(cache_file, 'test')
-        allow(File).to receive(:open).and_raise(StandardError, 'Test error')
+        write_private_cache('test')
+        allow(File).to receive(:open).and_raise(IOError, 'Test error')
         allow(ENV).to receive(:[]).with('KSM_DEBUG').and_return(nil)
 
         expect { described_class.get_cached_data }.not_to output.to_stderr
@@ -194,7 +280,7 @@ RSpec.describe KeeperSecretsManager::Cache do
 
       it 'warns when KSM_DEBUG is enabled' do
         described_class.save_cache('test')
-        allow(File).to receive(:delete).and_raise(StandardError, 'Test error')
+        allow(File).to receive(:delete).and_raise(IOError, 'Test error')
         allow(ENV).to receive(:[]).with('KSM_DEBUG').and_return('true')
 
         expect { described_class.clear_cache }.to output(/Failed to delete cache/).to_stderr
@@ -262,6 +348,69 @@ RSpec.describe KeeperSecretsManager::Cache do
 
       expect(file_mode(cache_file)).to eq(0o600)
       expect(File.binread(cache_file)).to eq('new data')
+    end
+
+    it 'does not read a cache file with a wider mode' do
+      File.binwrite(cache_file, 'data')
+      File.chmod(0o644, cache_file)
+
+      expect(described_class.get_cached_data).to be_nil
+      expect(described_class.cache_exists?).to be false
+    end
+  end
+
+  describe 'cache file checks' do
+    it 'replaces a link at the cache path without a change to its target' do
+      other_file = File.join(temp_dir, 'other')
+      File.binwrite(other_file, 'other data')
+      File.symlink(other_file, cache_file)
+
+      described_class.save_cache('cache data')
+
+      expect(File.symlink?(cache_file)).to be false
+      expect(File.binread(cache_file)).to eq('cache data')
+      expect(File.binread(other_file)).to eq('other data')
+    end
+
+    it 'does not read a linked cache file' do
+      other_file = File.join(temp_dir, 'other')
+      File.open(other_file, 'wb', 0o600) { |file| file.write('other data') }
+      File.symlink(other_file, cache_file)
+
+      expect(described_class.get_cached_data).to be_nil
+      expect(described_class.cache_exists?).to be false
+    end
+
+    it 'checks the file owner after it opens the file' do
+      write_private_cache('data')
+      allow(File).to receive(:open).and_wrap_original do |open, *args, &block|
+        open.call(*args) do |file|
+          stat = file.stat
+          allow(stat).to receive(:owned?).and_return(false)
+          allow(file).to receive(:stat).and_return(stat)
+          expect(file).not_to receive(:read)
+          block.call(file)
+        end
+      end
+
+      expect(described_class.get_cached_data).to be_nil
+    end
+
+    it 'does not read a directory at the cache file path' do
+      Dir.mkdir(cache_file, 0o700)
+
+      expect(described_class.get_cached_data).to be_nil
+      expect(described_class.cache_exists?).to be false
+    end
+
+    it 'keeps the current cache file and removes the temporary file if replacement fails' do
+      write_private_cache('old data')
+      allow(File).to receive(:rename).and_raise(Errno::EACCES)
+
+      described_class.save_cache('new data')
+
+      expect(File.binread(cache_file)).to eq('old data')
+      expect(Dir.children(temp_dir)).to eq(['ksm_cache.bin'])
     end
   end
 end
