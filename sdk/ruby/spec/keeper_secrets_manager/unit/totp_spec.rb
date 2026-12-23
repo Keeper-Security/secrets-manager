@@ -1,18 +1,22 @@
 require 'spec_helper'
 
-# Skip these unit tests if base32 gem is not available
-begin
-  require 'keeper_secrets_manager/totp'
-  TOTP_AVAILABLE = true
-rescue LoadError
-  TOTP_AVAILABLE = false
-end
+RSpec.describe 'TOTP support' do
+  it 'declares base32 as a runtime dependency' do
+    spec = Gem::Specification.load(File.expand_path('../../../keeper_secrets_manager.gemspec', __dir__))
 
-if TOTP_AVAILABLE
-  RSpec.describe KeeperSecretsManager::TOTP do
+    expect(spec.runtime_dependencies.map(&:name)).to include('base32')
+  end
+
+  describe KeeperSecretsManager::TOTP do
     let(:valid_secret) { 'JBSWY3DPEHPK3PXP' }
 
     describe '.generate_code' do
+      it 'generates the RFC 6238 SHA1 test code' do
+        secret = 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ'
+
+        expect(described_class.generate_code(secret, time: Time.at(59), digits: 8)).to eq('94287082')
+      end
+
       context 'input validation' do
         it 'raises ArgumentError for invalid algorithm' do
           expect {
@@ -468,12 +472,6 @@ if TOTP_AVAILABLE
       it 'has exactly 3 algorithms' do
         expect(described_class::ALGORITHMS.size).to eq(3)
       end
-    end
-  end
-else
-  RSpec.describe 'TOTP support' do
-    it 'is not available (base32 gem not installed)' do
-      skip 'base32 gem required for TOTP support'
     end
   end
 end

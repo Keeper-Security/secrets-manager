@@ -372,6 +372,7 @@ RSpec.describe KeeperSecretsManager::Core::SecretsManager do
     end
 
     it 'raises Error when folder not found in provided folders list' do
+      allow(manager).to receive(:get_secrets_with_options).and_return(KeeperSecretsManager::Dto::SecretsManagerResponse.new)
       expect {
         manager.create_secret_with_options(create_options, record_data, folders: [])
       }.to raise_error(KeeperSecretsManager::Error, /Folder folder-uid-123 not found/)
@@ -468,6 +469,7 @@ RSpec.describe KeeperSecretsManager::Core::SecretsManager do
         options = KeeperSecretsManager::Dto::CreateOptions.new(folder_uid: 'nonexistent_folder')
 
         allow(manager).to receive(:get_folders).and_return([])
+        allow(manager).to receive(:get_secrets_with_options).and_return(KeeperSecretsManager::Dto::SecretsManagerResponse.new)
 
         expect {
           manager.create_secret(record_data, options)
@@ -582,6 +584,63 @@ RSpec.describe KeeperSecretsManager::Core::SecretsManager do
     end
   end
 
+  describe '#update_secret_with_options' do
+    let(:manager) { described_class.new(config: mock_config) }
+    let(:record_key) { KeeperSecretsManager::Crypto.generate_encryption_key_bytes }
+    let(:record) { KeeperSecretsManager::Dto::KeeperRecord.new(mock_record_data) }
+
+    before do
+      allow(record).to receive(:record_key).and_return(record_key)
+      allow(manager).to receive(:get_secrets).with([record.uid]).and_return([record])
+    end
+
+    it 'sends the updated data without staging a transaction with default options' do
+      record.set_field('text', 'new value', 'Custom Field')
+      expect(manager).to receive(:post_query).with('update_secret', anything) do |_, payload|
+        expect(payload.to_h).not_to have_key('transactionType')
+        encrypted = KeeperSecretsManager::Utils.base64_to_bytes(payload.data)
+        data = JSON.parse(KeeperSecretsManager::Crypto.decrypt_aes_gcm(encrypted, record_key))
+        expect(data.dig('custom', 0, 'value')).to eq(['new value'])
+      end
+
+      manager.update_secret_with_options(record, KeeperSecretsManager::Dto::UpdateOptions.new)
+    end
+
+    it 'omits transactionType when the caller supplies no options' do
+      expect(manager).to receive(:post_query).with('update_secret', anything) do |_, payload|
+        expect(payload.to_h).not_to have_key('transactionType')
+      end
+
+      manager.update_secret_with_options(record)
+    end
+
+    %w[general rotation].each do |transaction_type|
+      it "keeps an explicit #{transaction_type} transaction" do
+        expect(manager).to receive(:post_query).with('update_secret', anything) do |_, payload|
+          expect(payload.to_h['transactionType']).to eq(transaction_type)
+        end
+        options = KeeperSecretsManager::Dto::UpdateOptions.new(transaction_type: transaction_type)
+
+        manager.update_secret_with_options(record, options)
+      end
+    end
+
+    it 'removes file links without staging a transaction by default' do
+      record.set_field('fileRef', %w[remove-file keep-file])
+      options = KeeperSecretsManager::Dto::UpdateOptions.new(links_to_remove: ['remove-file'])
+      expect(manager).to receive(:post_query).with('update_secret', anything) do |_, payload|
+        expect(payload.to_h).not_to have_key('transactionType')
+        expect(payload.to_h['links2Remove']).to eq(['remove-file'])
+        encrypted = KeeperSecretsManager::Utils.base64_to_bytes(payload.data)
+        data = JSON.parse(KeeperSecretsManager::Crypto.decrypt_aes_gcm(encrypted, record_key))
+        file_refs = data['fields'].find { |field| field['type'] == 'fileRef' }
+        expect(file_refs['value']).to eq(['keep-file'])
+      end
+
+      manager.update_secret_with_options(record, options)
+    end
+  end
+
   describe '#save_with_options' do
     let(:manager) { described_class.new(config: mock_config) }
     let(:record_key) { KeeperSecretsManager::Crypto.generate_encryption_key_bytes }
@@ -596,8 +655,11 @@ RSpec.describe KeeperSecretsManager::Core::SecretsManager do
       r
     end
 
-    it 'POSTs to update_secret and returns true' do
-      allow(manager).to receive(:post_query).with('update_secret', anything).and_return('')
+    it 'saves without staging a transaction by default' do
+      expect(manager).to receive(:post_query).with('update_secret', anything) do |_, payload|
+        expect(payload.to_h).not_to have_key('transactionType')
+      end
+
       expect(manager.save_with_options(record)).to be true
     end
 
@@ -712,8 +774,10 @@ RSpec.describe KeeperSecretsManager::Core::SecretsManager do
       manager.update_secret(record)
     end
 
-    it 'calls complete_transaction with the record uid to finalize the staged update' do
-      expect(manager).to receive(:complete_transaction).with('test-uid-1094')
+    it 'stages a general transaction before it finalizes the update' do
+      expect(manager).to receive(:update_secret_with_options)
+        .with(record, have_attributes(transaction_type: 'general')).ordered
+      expect(manager).to receive(:complete_transaction).with('test-uid-1094').ordered
       manager.update_secret(record)
     end
 

@@ -131,6 +131,14 @@ RSpec.describe KeeperSecretsManager::Core::SecretsManager do
       expect { manager.send(:generate_transmission_key, '99', nil) }
         .to raise_error(/Unknown public key ID: 99/)
     end
+
+    it 'does not write transmission key material to the debug log' do
+      log = StringIO.new
+      debug_manager = described_class.new(config: bound_config, logger: Logger.new(log), log_level: Logger::DEBUG)
+      tk = debug_manager.send(:generate_transmission_key, '10', nil)
+      expect(log.string).to include('Generated transmission key')
+      expect(log.string).not_to include(utils.bytes_to_base64(tk.key)[0..7])
+    end
   end
 
   describe 'restore from saved config + precedence' do

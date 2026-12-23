@@ -101,6 +101,20 @@ RSpec.describe KeeperSecretsManager::Cache do
 
       expect(described_class.cache_file_path).to eq('./ksm_cache.bin')
     end
+
+    it 'defaults to current directory when KSM_CACHE_DIR is empty' do
+      allow(ENV).to receive(:[]).with('KSM_CACHE_DIR').and_return('')
+      allow(described_class).to receive(:cache_file_path).and_call_original
+
+      expect(described_class.cache_file_path).to eq('./ksm_cache.bin')
+    end
+
+    it 'defaults to current directory when KSM_CACHE_DIR is blank' do
+      allow(ENV).to receive(:[]).with('KSM_CACHE_DIR').and_return("  \t")
+      allow(described_class).to receive(:cache_file_path).and_call_original
+
+      expect(described_class.cache_file_path).to eq('./ksm_cache.bin')
+    end
   end
 
   describe 'error handling' do
@@ -203,6 +217,51 @@ RSpec.describe KeeperSecretsManager::Cache do
 
       result = described_class.get_cached_data
       expect(result).to eq('')
+    end
+  end
+
+  describe 'cache file mode' do
+    before { skip 'POSIX file modes only' if Gem.win_platform? }
+
+    def file_mode(path)
+      File.stat(path).mode & 0o777
+    end
+
+    def with_umask(mask)
+      old_mask = File.umask(mask)
+      yield
+    ensure
+      File.umask(old_mask)
+    end
+
+    it 'creates the cache file with owner-only mode' do
+      with_umask(0o022) { described_class.save_cache('data') }
+
+      expect(file_mode(cache_file)).to eq(0o600)
+    end
+
+    it 'creates the cache file with owner-only mode when the umask is 000' do
+      with_umask(0) { described_class.save_cache('data') }
+
+      expect(file_mode(cache_file)).to eq(0o600)
+    end
+
+    it 'creates the cache file owner-only before the explicit chmod runs' do
+      allow_any_instance_of(File).to receive(:chmod).and_return(0)
+
+      with_umask(0o022) { described_class.save_cache('data') }
+
+      expect(file_mode(cache_file)).to eq(0o600)
+    end
+
+    it 'narrows a wider existing cache file on rewrite' do
+      File.binwrite(cache_file, 'old data')
+      File.chmod(0o666, cache_file)
+
+      described_class.save_cache('new data')
+
+      expect(file_mode(cache_file)).to eq(0o600)
+      expect(File.binread(cache_file)).to eq('new data')
     end
   end
 end
@@ -401,6 +460,52 @@ RSpec.describe KeeperSecretsManager::CachingPostFunction do
         expect(result.status_code).to eq(200)
         expect(result.data).to eq('x')
       end
+    end
+  end
+
+  describe 'cache slot' do
+    let(:secret_url) { 'https://keepersecurity.com/api/rest/sm/v1/get_secret' }
+    let(:folders_url) { 'https://keepersecurity.com/api/rest/sm/v1/get_folders' }
+
+    def ok_response(data)
+      KeeperSecretsManager::Dto::KSMHttpResponse.new(status_code: 200, data: data)
+    end
+
+    it 'keeps the get_secret reply after an online get_folders call' do
+      allow(described_class).to receive(:make_http_request).and_return(ok_response('secrets reply'))
+      described_class.call(secret_url, transmission_key, encrypted_payload, true)
+
+      allow(described_class).to receive(:make_http_request).and_return(ok_response('folders reply'))
+      described_class.call(folders_url, transmission_key, encrypted_payload, true)
+
+      allow(described_class).to receive(:make_http_request).and_raise(
+        KeeperSecretsManager::NetworkError, 'offline'
+      )
+      result = described_class.call(secret_url, transmission_key, encrypted_payload, true)
+
+      expect(result.data).to eq('secrets reply')
+    end
+
+    it 'does not serve the cached get_secret reply to an offline get_folders call' do
+      allow(described_class).to receive(:make_http_request).and_return(ok_response('secrets reply'))
+      described_class.call(secret_url, transmission_key, encrypted_payload, true)
+
+      allow(described_class).to receive(:make_http_request).and_raise(
+        KeeperSecretsManager::NetworkError, 'offline'
+      )
+
+      expect {
+        described_class.call(folders_url, transmission_key, encrypted_payload, true)
+      }.to raise_error(KeeperSecretsManager::NetworkError, 'offline')
+    end
+
+    it 'sends get_folders requests to the network and does not cache them' do
+      allow(described_class).to receive(:make_http_request).and_return(ok_response('folders reply'))
+
+      result = described_class.call(folders_url, transmission_key, encrypted_payload, true)
+
+      expect(result.data).to eq('folders reply')
+      expect(KeeperSecretsManager::Cache.cache_exists?).to be false
     end
   end
 

@@ -25,7 +25,7 @@ module KeeperSecretsManager
           # If it's a file and auto_download is enabled, download it
           if options[:auto_download] && value.is_a?(Hash) && value['fileUid']
             begin
-              file_data = @secrets_manager.download_file(value['fileUid'])
+              file_data = @secrets_manager.download_file(value)
               return file_data['data'] # Return file content
             rescue StandardError => e
               raise NotationError, "Failed to download file: #{e.message}"
