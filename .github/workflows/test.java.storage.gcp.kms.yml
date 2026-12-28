@@ -34,13 +34,18 @@ concurrency:
 
 jobs:
   test-java-storage-gcp-kms:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
-      # One flaky JDK must not hide the results of the other three.
+      # One flaky JDK must not hide the results of the other jobs.
       fail-fast: false
       matrix:
+        os: [ ubuntu-latest ]
         java-version: [ '8', '11', '17', '21' ]
-    name: Test GCP KMS Storage with Java ${{ matrix.java-version }}
+        # Windows runs the non-POSIX file code: the folder access list, NTFS replace, links.
+        include:
+          - os: windows-latest
+            java-version: '8'
+    name: Test GCP KMS Storage with Java ${{ matrix.java-version }} on ${{ matrix.os }}
     defaults:
       run:
         working-directory: ./sdk/java/storage/keeper_secrets_manager_storage_gcp_kms
