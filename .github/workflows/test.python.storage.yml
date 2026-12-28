@@ -8,7 +8,9 @@ on:
       - 'sdk/python/storage/keeper_secrets_manager_storages/**'
       - '.github/workflows/test.python.storage.yml'
   pull_request:
-    branches: [ master ]
+    branches:
+      - master
+      - 'release/sdk/python/storage/**'
     paths:
       - 'sdk/python/storage/keeper_secrets_manager_storages/**'
       - '.github/workflows/test.python.storage.yml'

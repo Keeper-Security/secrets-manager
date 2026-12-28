@@ -46,20 +46,15 @@ dependencies {
     implementation("com.fasterxml.jackson.core:jackson-core:2.23.1")
     
     // Logging - Only API for library consumers
-    implementation("org.slf4j:slf4j-api:1.7.32") {
+    implementation("org.slf4j:slf4j-api:1.7.36") {
         exclude("org.slf4j:slf4j-log4j12")
     }
-    
-    // Test dependencies
-    testImplementation("org.junit.jupiter:junit-jupiter:5.10.2")
-    testImplementation("org.junit.jupiter:junit-jupiter-api:5.10.2")
-    testImplementation("org.junit.jupiter:junit-jupiter-engine:5.10.2")
-    testImplementation("org.mockito:mockito-core:5.8.0")
-    testImplementation("org.mockito:mockito-junit-jupiter:5.8.0")
-    
-    // Logging implementation for tests only
-    testImplementation("ch.qos.logback:logback-classic:1.2.6")
-    testImplementation("ch.qos.logback:logback-core:1.2.6")
+
+    // Test dependencies. Stay on JUnit 5: JUnit 6 needs Java 17, and the tests also run on Java 8.
+    testImplementation("org.junit.jupiter:junit-jupiter:5.14.5")
+    testImplementation("org.junit.jupiter:junit-jupiter-api:5.14.5")
+    testImplementation("org.junit.jupiter:junit-jupiter-engine:5.14.5")
+    testRuntimeOnly("org.junit.platform:junit-platform-launcher:1.14.5")
 }
 
 tasks.jar {
