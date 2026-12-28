@@ -224,15 +224,30 @@ module KeeperSecretsManager
     def self.cache_fallback_error?(error)
       return false unless error.status_code.nil?
 
-      # Do not use the cache after a TLS or HTTP protocol error.
+      # Use the cache after a connection error, a timeout, or a proxy gateway error.
+      # Do not use it after a TLS error or an HTTP protocol error.
       case error.cause
       when nil, SocketError, SystemCallError, IOError, Timeout::Error
         true
+      when Net::HTTPExceptions
+        proxy_gateway_error?(error.cause.response)
       else
         false
       end
     end
     private_class_method :cache_fallback_error?
+
+    # Net::HTTP raises Net::HTTPExceptions before it sends the request if a proxy refuses the tunnel.
+    # A proxy sends one of these replies when it cannot reach the server.
+    def self.proxy_gateway_error?(reply)
+      case reply
+      when Net::HTTPBadGateway, Net::HTTPServiceUnavailable, Net::HTTPGatewayTimeout
+        true
+      else
+        false
+      end
+    end
+    private_class_method :proxy_gateway_error?
 
     # True when the URL is a get_secret request
     def self.cacheable_url?(url)

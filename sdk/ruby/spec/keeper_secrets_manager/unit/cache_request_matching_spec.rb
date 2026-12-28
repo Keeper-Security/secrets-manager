@@ -163,6 +163,74 @@ RSpec.describe 'Disaster recovery cache requests' do
     end
   end
 
+  # Net::HTTP raises these errors when a proxy answers the tunnel request with an error.
+  def proxy_tunnel_error(error_type, reply_type, code)
+    error_type.new("#{code} \"Proxy reply\"", reply_type.new('1.1', code, 'Proxy reply'))
+  end
+
+  [
+    [Net::HTTPBadGateway, '502'],
+    [Net::HTTPServiceUnavailable, '503'],
+    [Net::HTTPGatewayTimeout, '504']
+  ].each do |reply_type, code|
+    it "uses the cache when a proxy answers the tunnel request with #{code}" do
+      prime_cache
+      error = proxy_tunnel_error(Net::HTTPFatalError, reply_type, code)
+      allow(use_http_client).to receive(:request).and_raise(error)
+
+      expect(build_manager.get_secrets(record_uid).map(&:uid)).to eq([record_uid])
+    end
+  end
+
+  [
+    [Net::HTTPClientException, Net::HTTPProxyAuthenticationRequired, '407'],
+    [Net::HTTPClientException, Net::HTTPForbidden, '403'],
+    [Net::HTTPFatalError, Net::HTTPInternalServerError, '500'],
+    [Net::HTTPFatalError, Net::HTTPNotImplemented, '501'],
+    [Net::HTTPFatalError, Net::HTTPNetworkAuthenticationRequired, '511']
+  ].each do |error_type, reply_type, code|
+    it "does not use the cache when a proxy answers the tunnel request with #{code}" do
+      prime_cache
+      error = proxy_tunnel_error(error_type, reply_type, code)
+      allow(use_http_client).to receive(:request).and_raise(error)
+
+      expect(cache).not_to receive(:get_cached_data)
+      expect { manager.get_secrets(record_uid) }.to raise_error(KeeperSecretsManager::NetworkError) do |raised|
+        expect(raised.status_code).to be_nil
+        expect(raised.cause).to equal(error)
+      end
+    end
+  end
+
+  it 'does not use the cache when the server answers with 502' do
+    prime_cache
+    reply = Net::HTTPBadGateway.new('1.1', '502', 'Bad Gateway')
+    allow(reply).to receive(:body).and_return('Bad Gateway')
+    allow(use_http_client).to receive(:request) do |_request, &receive_reply|
+      receive_reply.call(reply)
+      reply
+    end
+
+    expect(cache).not_to receive(:get_cached_data)
+    expect { manager.get_secrets(record_uid) }.to raise_error(KeeperSecretsManager::NetworkError) do |error|
+      expect(error.status_code).to eq(502)
+    end
+  end
+
+  it 'does not use the cache for a gateway error after the server sends a status' do
+    prime_cache
+    allow(use_http_client).to receive(:request) do |_request, &receive_reply|
+      reply = Net::HTTPBadGateway.new('1.1', '502', 'Bad Gateway')
+      receive_reply.call(reply)
+      raise proxy_tunnel_error(Net::HTTPFatalError, Net::HTTPBadGateway, '502')
+    end
+
+    expect(cache).not_to receive(:get_cached_data)
+    expect { manager.get_secrets(record_uid) }.to raise_error(KeeperSecretsManager::NetworkError) do |error|
+      expect(error.status_code).to eq(502)
+    end
+  end
+
   it 'does not use the cache when the reply body times out' do
     prime_cache
     allow(use_http_client).to receive(:request) do |_request, &receive_reply|

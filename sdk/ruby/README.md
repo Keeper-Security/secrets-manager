@@ -93,9 +93,10 @@ secrets_manager = KeeperSecretsManager.from_file(
 Pass `KeeperSecretsManager::CachingPostFunction` directly, as shown. A custom wrapper that uses the old four-argument call does not use the disk cache.
 
 The SDK tries the network first. If a connection error or timeout occurs before the SDK receives an HTTP status, it can use the last successful `get_secret` reply.
+If the proxy in `http_proxy` answers the `CONNECT` request with status 502, 503, or 504, the SDK can also use the cache.
 The cached reply must match the server, client, and request. Use the same filters in the same order and the same `request_links` setting.
 If no valid entry matches, the SDK raises the original `NetworkError`.
-The SDK does not use the cache for HTTP, TLS, or protocol errors.
+The SDK does not use the cache for other HTTP errors, TLS errors, or protocol errors.
 
 The default file is `~/.ksm-ruby-cache/ksm_cache.bin`.
 To use a different directory, set `KSM_CACHE_DIR` to an existing directory with mode `0700`.
