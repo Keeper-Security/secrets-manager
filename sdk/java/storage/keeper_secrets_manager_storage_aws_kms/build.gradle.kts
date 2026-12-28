@@ -1,6 +1,5 @@
 import org.gradle.api.publish.maven.MavenPublication
 import org.gradle.kotlin.dsl.`maven-publish`
-import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 group = "com.keepersecurity.secrets-manager"
 
@@ -9,10 +8,9 @@ version = "1.0.0"
 
 plugins {
     `java-library`
-    kotlin("jvm") version "2.0.20"
-    kotlin("plugin.serialization") version "2.0.20"
     `maven-publish`
-    id("org.jreleaser") version "1.18.0"
+    id("org.jreleaser") version "1.27.0"
+    id("org.cyclonedx.bom") version "3.6.1"
 }
 
 java {
@@ -28,11 +26,6 @@ tasks.withType<JavaCompile>().configureEach {
     })
 }
 
-tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach {
-    compilerOptions {
-        jvmTarget.set(JvmTarget.JVM_1_8)
-    }
-}
 
 repositories {
     mavenCentral()
@@ -40,16 +33,17 @@ repositories {
 
 dependencies {
     // Core Keeper Secrets Manager dependency
-    implementation("com.keepersecurity.secrets-manager:core:17.1.1")
+    // api: AwsKeyValueStorage implements core's KeyValueStorage, so consumers compile against core
+    api("com.keepersecurity.secrets-manager:core:18.0.0")
 
     // AWS KMS dependencies
-    implementation("software.amazon.awssdk:kms:2.34.0")
-    implementation("software.amazon.awssdk:auth:2.34.0")
+    implementation("software.amazon.awssdk:kms:2.61.7")
+    implementation("software.amazon.awssdk:auth:2.61.7")
 
     // JSON processing
     implementation("com.google.code.gson:gson:2.12.1")
-    implementation("com.fasterxml.jackson.core:jackson-databind:2.18.2")
-    implementation("com.fasterxml.jackson.core:jackson-core:2.18.2")
+    implementation("com.fasterxml.jackson.core:jackson-databind:2.23.1")
+    implementation("com.fasterxml.jackson.core:jackson-core:2.23.1")
 
     // Logging - Only API for library consumers
     implementation("org.slf4j:slf4j-api:1.7.32") {
@@ -60,8 +54,6 @@ dependencies {
     testImplementation("org.junit.jupiter:junit-jupiter:5.10.2")
     testImplementation("org.junit.jupiter:junit-jupiter-api:5.10.2")
     testImplementation("org.junit.jupiter:junit-jupiter-engine:5.10.2")
-    testImplementation("org.mockito:mockito-core:5.8.0")
-    testImplementation("org.mockito:mockito-junit-jupiter:5.8.0")
 
     // Logging implementation for tests only
     testImplementation("ch.qos.logback:logback-classic:1.2.6")
@@ -170,6 +162,24 @@ tasks.javadoc {
     }
 }
 
+val testJavaVersion = providers.gradleProperty("testJavaVersion")
+    .map { JavaLanguageVersion.of(it.toInt()) }
+    .orElse(JavaLanguageVersion.of(8))
+
 tasks.named<Test>("test") {
     useJUnitPlatform()
+    javaLauncher.set(javaToolchains.launcherFor {
+        languageVersion.set(testJavaVersion)
+    })
+}
+
+tasks.named<org.cyclonedx.gradle.CyclonedxDirectTask>("cyclonedxDirectBom") {
+    includeConfigs.set(listOf("runtimeClasspath"))
+    includeBuildEnvironment.set(false)
+    failOnUnresolvedDependencies.set(true)
+    componentName.set("keeper-secrets-manager-storage-aws-kms")
+}
+
+tasks.named<org.cyclonedx.gradle.CyclonedxAggregateTask>("cyclonedxBom") {
+    componentName.set("keeper-secrets-manager-storage-aws-kms")
 }

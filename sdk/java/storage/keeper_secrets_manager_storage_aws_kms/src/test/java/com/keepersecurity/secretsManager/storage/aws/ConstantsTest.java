@@ -69,8 +69,8 @@ class ConstantsTest {
 
     @Test
     void testGcmTagLengthConstant() {
-        // Then - 96 bits = 12 bytes
-        assertEquals(96, Constants.GCM_TAG_LENGTH);
+        // Then - 128 bits = 16 bytes
+        assertEquals(128, Constants.GCM_TAG_LENGTH);
     }
 
     @Test
