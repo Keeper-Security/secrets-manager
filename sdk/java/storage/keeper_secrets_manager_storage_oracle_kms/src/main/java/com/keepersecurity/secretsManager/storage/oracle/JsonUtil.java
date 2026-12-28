@@ -53,7 +53,7 @@ public class JsonUtil {
 			JsonElement jsonElement = JsonParser.parseReader(reader);
 			return jsonElement != null;
 		} catch (IOException | JsonSyntaxException e) {
-			logger.debug(e.getMessage());
+			logger.debug("Not valid JSON: " + e.getClass().getSimpleName());
 		}
 		return false;
 	}
@@ -69,7 +69,7 @@ public class JsonUtil {
 			JsonElement jsonElement = JsonParser.parseString(jsonContent);
 			return jsonElement != null;
 		} catch (JsonSyntaxException e) {
-			logger.debug(e.getMessage());
+			logger.debug("Not valid JSON: " + e.getClass().getSimpleName());
 		}
 		return false;
 	}

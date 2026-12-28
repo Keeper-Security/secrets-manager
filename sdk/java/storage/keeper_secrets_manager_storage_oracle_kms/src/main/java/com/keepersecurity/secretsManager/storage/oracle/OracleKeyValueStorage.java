@@ -17,15 +17,23 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.security.InvalidAlgorithmParameterException;
 import java.security.InvalidKeyException;
 import java.security.MessageDigest;
+import java.security.SecureRandom;
 import java.security.NoSuchAlgorithmException;
 import java.security.spec.InvalidKeySpecException;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.HashMap;
 import java.util.Map;
@@ -37,7 +45,6 @@ import javax.crypto.spec.SecretKeySpec;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
 import com.keepersecurity.secretsManager.core.KeyValueStorage;
 
 /**
@@ -57,6 +64,7 @@ public class OracleKeyValueStorage implements KeyValueStorage {
 	private Map<String, Object> configMap;
 
 	private OracleKeyVaultConnector ociClient;
+	private static final SecureRandom RANDOM = new SecureRandom();
 
 	/**
 	 * Constructor used to initialize Oracle KeyValueStorage
@@ -77,6 +85,19 @@ public class OracleKeyValueStorage implements KeyValueStorage {
 		this.configMap = new HashMap<String, Object>();
 		ociClient = new OracleKeyVaultConnector(sessionConfig, profile);
 		logger.info("Oracle KMS Client initiated.");
+		loadConfig();
+	}
+
+	/**
+	 * Constructor for tests: uses the given OCI connector instead of creating one.
+	 */
+	OracleKeyValueStorage(String configFileLocation, OracleSessionConfig sessionConfig,
+			OracleKeyVaultConnector ociClient) throws Exception {
+		this.configFileLocation = configFileLocation;
+		this.keyId = sessionConfig.getKeyId();
+		this.keyVersionId = sessionConfig.getKeyVersionId();
+		this.configMap = new HashMap<String, Object>();
+		this.ociClient = ociClient;
 		loadConfig();
 	}
 
@@ -165,27 +186,94 @@ public class OracleKeyValueStorage implements KeyValueStorage {
 				save(decryptedContent, updatedConfig);
 			}
 		} catch (Exception e) {
-			logger.error("Exception:" + e.getMessage());
+			logger.error("Failed to encrypt and save the KSM config: " + e.getClass().getSimpleName());
+			throw new IllegalStateException("Failed to encrypt and save the KSM config", e);
 		}
 	}
 
-	private void save(String configJson, Map<String, Object> updatedConfig) {
+	private void save(String configJson, Map<String, Object> updatedConfig) throws Exception {
 		if (updatedConfig != null && updatedConfig.size() > 0) {
-			try {
-				lastSavedConfigHash = calculateMd5(configJson);
-				String updatedConfigJson = JsonUtil.convertToString(updatedConfig);
-				updateConfigHash = calculateMd5(updatedConfigJson);
-				if (updateConfigHash != lastSavedConfigHash) {
-					lastSavedConfigHash = updateConfigHash;
-					configJson = updatedConfigJson;
-					configMap = JsonUtil.convertToMap(configJson);
-				}
-				byte[] encryptedData = encryptBuffer(configJson);
-				Files.write(Paths.get(configFileLocation), encryptedData);
-				logger.info("KSM config saved fo file success.");
-			} catch (Exception e) {
-				logger.error("Exception:" + e.getMessage());
+			lastSavedConfigHash = calculateMd5(configJson);
+			String updatedConfigJson = JsonUtil.convertToString(updatedConfig);
+			updateConfigHash = calculateMd5(updatedConfigJson);
+			if (updateConfigHash != lastSavedConfigHash) {
+				lastSavedConfigHash = updateConfigHash;
+				configJson = updatedConfigJson;
+				configMap = JsonUtil.convertToMap(configJson);
 			}
+			byte[] encryptedData = encryptBuffer(configJson);
+			writeConfigFile(encryptedData);
+			logger.info("KSM config saved to file.");
+		}
+	}
+
+	/**
+	 * Writes the config file, readable and writable by the owner only on POSIX
+	 * systems. The data goes to a temporary file in the same directory, which then
+	 * replaces the config file. If that is not possible, for example when the
+	 * config file is a mount point or its directory is read-only, the file is
+	 * written in place. A symbolic link is followed, not replaced.
+	 */
+	private void writeConfigFile(byte[] data) throws IOException {
+		Path target = Paths.get(configFileLocation).toAbsolutePath();
+		if (Files.exists(target)) {
+			target = target.toRealPath();
+		}
+		Path tmp;
+		try {
+			tmp = Files.createTempFile(target.getParent(), "ksm_", ".tmp");
+		} catch (IOException e) {
+			writeInPlace(target, data);
+			return;
+		}
+		try {
+			restrictToOwner(tmp);
+			writeAndSync(tmp, data);
+			try {
+				Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE);
+			} catch (AtomicMoveNotSupportedException e) {
+				Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
+			}
+		} catch (IOException e) {
+			Files.deleteIfExists(tmp);
+			logger.debug("Replacing the config file failed, writing it in place: " + e.getClass().getSimpleName());
+			writeInPlace(target, data);
+		} catch (RuntimeException e) {
+			Files.deleteIfExists(tmp);
+			throw e;
+		}
+	}
+
+	private static void writeInPlace(Path target, byte[] data) throws IOException {
+		if (!Files.exists(target)) {
+			Files.createFile(target);
+		}
+		restrictToOwner(target);
+		writeAndSync(target, data);
+	}
+
+	private static void writeAndSync(Path path, byte[] data) throws IOException {
+		try (FileChannel channel = FileChannel.open(path, StandardOpenOption.WRITE,
+				StandardOpenOption.TRUNCATE_EXISTING)) {
+			ByteBuffer buffer = ByteBuffer.wrap(data);
+			while (buffer.hasRemaining()) {
+				channel.write(buffer);
+			}
+			channel.force(true);
+		}
+	}
+
+	private static void restrictToOwner(Path path) {
+		try {
+			Files.setPosixFilePermissions(path, PosixFilePermissions.fromString("rw-------"));
+		} catch (UnsupportedOperationException e) {
+			File f = path.toFile();
+			f.setReadable(false, false);
+			f.setWritable(false, false);
+			f.setReadable(true, true);
+			f.setWritable(true, true);
+		} catch (IOException e) {
+			logger.warn("Could not restrict the config file permissions: " + e.getClass().getSimpleName());
 		}
 	}
 
@@ -222,11 +310,11 @@ public class OracleKeyValueStorage implements KeyValueStorage {
 	 * @throws InvalidKeyException
 	 * @throws InvalidKeySpecException
 	 */
-	private Cipher getGCMCipher(int mode, byte[] iv, byte[] key) throws NoSuchPaddingException,
+	private Cipher getGCMCipher(int mode, byte[] iv, byte[] key, int tagLengthBits) throws NoSuchPaddingException,
 			NoSuchAlgorithmException, InvalidAlgorithmParameterException, InvalidKeyException, InvalidKeySpecException {
 
 		Cipher cipher = Cipher.getInstance(Constants.AES_GCM);
-		GCMParameterSpec gcmParameterSpec = new GCMParameterSpec(Constants.GCM_TAG_LENGTH, iv);
+		GCMParameterSpec gcmParameterSpec = new GCMParameterSpec(tagLengthBits, iv);
 		SecretKeySpec keySpec = new SecretKeySpec(key, Constants.AES);
 		cipher.init(mode, keySpec, gcmParameterSpec);
 		return cipher;
@@ -234,27 +322,36 @@ public class OracleKeyValueStorage implements KeyValueStorage {
 
 	private byte[] encryptBuffer(String message) throws Exception {
 		if (ociClient.isSymmetricKey(keyId)) {
-			byte[] encrypted = ociClient.encryptAES(message.getBytes());
+			byte[] encrypted = ociClient.encryptAES(message.getBytes(StandardCharsets.UTF_8));
 			ByteArrayOutputStream blob = new ByteArrayOutputStream();
 			writeLengthPrefixed(blob, encrypted);
 			return blob.toByteArray();
 		} else {
-			byte[] nance = new byte[Constants.BLOCK_SIZE];
-			byte[] key = new byte[Constants.KEY_SIZE];
-			Cipher cipher = getGCMCipher(Cipher.ENCRYPT_MODE, key, nance);
-			byte[] ciphertext = cipher.doFinal(message.getBytes());
-
-			byte[] tag = cipher.getIV();
+			// Envelope: a new random AES-256-GCM data key and nonce for every save,
+			// with the data key wrapped by the OCI RSA key.
+			byte[] key = randomBytes(Constants.KEY_SIZE);
+			byte[] nonce = randomBytes(Constants.GCM_NONCE_SIZE);
+			Cipher cipher = getGCMCipher(Cipher.ENCRYPT_MODE, nonce, key, Constants.GCM_TAG_LENGTH);
+			byte[] sealed = cipher.doFinal(message.getBytes(StandardCharsets.UTF_8));
+			int tagSize = Constants.GCM_TAG_LENGTH / 8;
+			byte[] ciphertext = Arrays.copyOfRange(sealed, 0, sealed.length - tagSize);
+			byte[] tag = Arrays.copyOfRange(sealed, sealed.length - tagSize, sealed.length);
 			byte[] encryptedKey = ociClient.encryptRSA(key);
 
 			ByteArrayOutputStream blob = new ByteArrayOutputStream();
 			blob.write(Constants.BLOB_HEADER);
 			writeLengthPrefixed(blob, encryptedKey);
-			writeLengthPrefixed(blob, nance);
+			writeLengthPrefixed(blob, nonce);
 			writeLengthPrefixed(blob, tag);
 			writeLengthPrefixed(blob, ciphertext);
 			return blob.toByteArray();
 		}
+	}
+
+	private static byte[] randomBytes(int length) {
+		byte[] bytes = new byte[length];
+		RANDOM.nextBytes(bytes);
+		return bytes;
 	}
 
 	/**
@@ -287,11 +384,18 @@ public class OracleKeyValueStorage implements KeyValueStorage {
 			byte[] tag = readLengthPrefixed(blobInputStream);
 			byte[] ciphertext = readLengthPrefixed(blobInputStream);
 
+			if (nonce.length != Constants.GCM_NONCE_SIZE || tag.length != Constants.GCM_TAG_LENGTH / 8) {
+				throw new IllegalArgumentException("Invalid blob: unexpected nonce or tag length");
+			}
+
 			// Decrypt the AES key using RSA (unwrap the key)
 			byte[] key = ociClient.decryptRSA(encryptedKey);
-			Cipher cipher = getGCMCipher(Cipher.DECRYPT_MODE, key, nonce);
+			Cipher cipher = getGCMCipher(Cipher.DECRYPT_MODE, nonce, key, Constants.GCM_TAG_LENGTH);
 
-			byte[] decryptedMessage = cipher.doFinal(ciphertext);
+			byte[] sealed = new byte[ciphertext.length + tag.length];
+			System.arraycopy(ciphertext, 0, sealed, 0, ciphertext.length);
+			System.arraycopy(tag, 0, sealed, ciphertext.length, tag.length);
+			byte[] decryptedMessage = cipher.doFinal(sealed);
 			return new String(decryptedMessage, StandardCharsets.UTF_8);
 		}
 	}
@@ -312,7 +416,7 @@ public class OracleKeyValueStorage implements KeyValueStorage {
 			if (autosave) {
 				Path path = Paths.get(configFileLocation);
 				if (Files.exists(path)) {
-					Files.write(path, decryptedContent.getBytes(StandardCharsets.UTF_8));
+					writeConfigFile(decryptedContent.getBytes(StandardCharsets.UTF_8));
 					logger.info("Decrypted KSM config saved into file success.");
 				}
 			}
@@ -337,7 +441,7 @@ public class OracleKeyValueStorage implements KeyValueStorage {
 	private void createConfigFileIfMissing() throws Exception {
 		Path path = Paths.get(configFileLocation);
 		if (!Files.exists(path)) {
-			Files.write(path, encryptBuffer("{}"));
+			writeConfigFile(encryptBuffer("{}"));
 		}
 	}
 
@@ -424,20 +528,12 @@ public class OracleKeyValueStorage implements KeyValueStorage {
 		saveConfig(configMap);
 	}
 
+	/**
+	 * Returns the config file location only. The config itself is not included.
+	 */
 	@Override
 	public String toString() {
-		if (configMap.isEmpty()) {
-			try {
-				loadConfig();
-			} catch (Exception e) {
-				logger.error("Failed to load config file.", e);
-			}
-		}
-		try {
-			return JsonUtil.convertToString(configMap);
-		} catch (JsonProcessingException e) {
-			logger.error("Exception: " + e.getMessage());
-		}
-		return null;
+		return "OracleKeyValueStorage{configFileLocation=" + configFileLocation + "}";
 	}
+
 }
