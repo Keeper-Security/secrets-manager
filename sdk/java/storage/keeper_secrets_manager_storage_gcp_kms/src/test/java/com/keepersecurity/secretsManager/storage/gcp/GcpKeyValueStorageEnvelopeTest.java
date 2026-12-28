@@ -7,6 +7,7 @@ import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.Base64;
@@ -173,6 +174,14 @@ class GcpKeyValueStorageEnvelopeTest {
 		writePart(blob, cipher.getIV());
 		writePart(blob, ciphertext);
 		return blob.toByteArray();
+	}
+
+	private static void createSymbolicLinkOrSkip(Path link, Path target) {
+		try {
+			Files.createSymbolicLink(link, target);
+		} catch (UnsupportedOperationException | java.io.IOException e) {
+			org.junit.jupiter.api.Assumptions.abort("Symbolic links are not available: " + e.getMessage());
+		}
 	}
 
 	private static boolean runningAsRoot() {
@@ -364,7 +373,7 @@ class GcpKeyValueStorageEnvelopeTest {
 		Path real = dir.resolve("real-config.json");
 		Files.write(real, CONFIG.getBytes(StandardCharsets.UTF_8));
 		Path link = dir.resolve("config.json");
-		Files.createSymbolicLink(link, real);
+		createSymbolicLinkOrSkip(link, real);
 		FakeKms kms = new FakeKms(false);
 
 		open(link, kms).saveString("extra", "value");
@@ -389,5 +398,84 @@ class GcpKeyValueStorageEnvelopeTest {
 		} finally {
 			Files.setPosixFilePermissions(sub, PosixFilePermissions.fromString("rwx------"));
 		}
+	}
+
+	@Test
+	void saveReplacesTheFileThroughATemporaryFile() throws Exception {
+		Path file = dir.resolve("config.json");
+		Files.write(file, CONFIG.getBytes(StandardCharsets.UTF_8));
+		FakeKms kms = new FakeKms(false);
+		GcpKeyValueStorage storage = open(file, kms);
+		Path hardLink = dir.resolve("hard-link.json");
+		try {
+			Files.createLink(hardLink, file);
+		} catch (UnsupportedOperationException | java.io.IOException e) {
+			org.junit.jupiter.api.Assumptions.abort("Hard links are not available: " + e.getMessage());
+		}
+		byte[] before = Files.readAllBytes(hardLink);
+
+		storage.saveString("extra", "value");
+		// An in-place write would change the hard link too; a replaced file does not.
+		assertArrayEquals(before, Files.readAllBytes(hardLink));
+		assertFalse(java.util.Arrays.equals(before, Files.readAllBytes(file)));
+		try (java.util.stream.Stream<Path> files = Files.list(dir)) {
+			assertEquals(0, files.filter(f -> f.getFileName().toString().endsWith(".tmp")).count());
+		}
+	}
+
+	@Test
+	void readOnlyConfigFileIsNotChanged() throws Exception {
+		org.junit.jupiter.api.Assumptions.assumeFalse(runningAsRoot(), "root can write read-only files");
+		Path file = dir.resolve("config.json");
+		Files.write(file, CONFIG.getBytes(StandardCharsets.UTF_8));
+		FakeKms kms = new FakeKms(false);
+		GcpKeyValueStorage storage = open(file, kms);
+		byte[] before = Files.readAllBytes(file);
+		assertTrue(file.toFile().setWritable(false, false));
+		try {
+			assertThrows(IllegalStateException.class, () -> storage.saveString("extra", "value"));
+			assertArrayEquals(before, Files.readAllBytes(file));
+		} finally {
+			file.toFile().setWritable(true, true);
+		}
+	}
+
+	@Test
+	void danglingSymlinkCreatesItsTarget() throws Exception {
+		Path real = dir.resolve("real-config.json");
+		Path link = dir.resolve("config.json");
+		createSymbolicLinkOrSkip(link, dir.relativize(real));
+		FakeKms kms = new FakeKms(false);
+
+		open(link, kms).saveString("extra", "value");
+		assertTrue(Files.isSymbolicLink(link));
+		assertTrue(Files.isRegularFile(real));
+		assertEquals("value", open(real, kms).getString("extra"));
+	}
+
+	/**
+	 * Runs only when KSM_TEST_SMALL_FS names a directory on a small file system,
+	 * for example a 256 KB tmpfs. A save that does not fit must leave the old config.
+	 */
+	@Test
+	void failedWriteOnAFullDiskKeepsTheOldConfig() throws Exception {
+		String small = System.getenv("KSM_TEST_SMALL_FS");
+		org.junit.jupiter.api.Assumptions.assumeTrue(small != null && !small.isEmpty(), "KSM_TEST_SMALL_FS is not set");
+		Path sub = Files.createTempDirectory(Paths.get(small), "ksm-full-");
+		Path file = sub.resolve("config.json");
+		Files.write(file, CONFIG.getBytes(StandardCharsets.UTF_8));
+		FakeKms kms = new FakeKms(false);
+		GcpKeyValueStorage storage = open(file, kms);
+		byte[] before = Files.readAllBytes(file);
+		Path filler = sub.resolve("filler");
+		long free = Files.getFileStore(sub).getUsableSpace();
+		Files.write(filler, new byte[(int) Math.max(0, free - 16 * 1024)]);
+		char[] big = new char[200 * 1024];
+		java.util.Arrays.fill(big, 'x');
+
+		assertThrows(IllegalStateException.class, () -> storage.saveString("extra", new String(big)));
+		assertArrayEquals(before, Files.readAllBytes(file));
+		Files.delete(filler);
+		assertEquals("private-key", open(file, kms).getString("privateKey"));
 	}
 }

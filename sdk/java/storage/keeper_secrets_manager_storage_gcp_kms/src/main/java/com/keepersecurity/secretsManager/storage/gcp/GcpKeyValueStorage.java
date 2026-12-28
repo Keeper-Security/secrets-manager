@@ -22,7 +22,9 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.AccessDeniedException;
 import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.FileSystemException;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.nio.file.StandardOpenOption;
@@ -228,39 +230,70 @@ public class GcpKeyValueStorage implements KeyValueStorage {
 	}
 
 	/**
-	 * Writes the config file, readable and writable by the owner only on POSIX
-	 * systems. The data goes to a temporary file in the same directory, which then
-	 * replaces the config file. If that is not possible, for example when the
-	 * config file is a mount point or its directory is read-only, the file is
-	 * written in place. A symbolic link is followed, not replaced.
+	 * Writes the config file. On Linux and macOS the file is readable and writable
+	 * by the owner only. The data goes to a temporary file in the same directory,
+	 * which then replaces the config file. If the temporary file cannot be created
+	 * or cannot replace the config file, for example when the config file is a
+	 * mount point or its directory is read-only, the file is written in place. If
+	 * writing the temporary file fails, the config file is left unchanged and the
+	 * error is thrown. A config file that is not writable is not changed. A
+	 * symbolic link is followed, also when its target does not exist yet.
 	 */
 	private void writeConfigFile(byte[] data) throws IOException {
-		Path target = Paths.get(configFileLocation).toAbsolutePath();
-		if (Files.exists(target)) {
-			target = target.toRealPath();
+		Path target = resolveLinks(Paths.get(configFileLocation).toAbsolutePath());
+		if (Files.exists(target) && !Files.isWritable(target)) {
+			throw new AccessDeniedException(target.toString(), null, "The config file is not writable");
 		}
 		Path tmp;
 		try {
 			tmp = Files.createTempFile(target.getParent(), "ksm_", ".tmp");
 		} catch (IOException e) {
+			logger.debug("Creating a temporary config file failed, writing it in place: " + e.getClass().getSimpleName());
 			writeInPlace(target, data);
 			return;
 		}
 		try {
 			restrictToOwner(tmp);
 			writeAndSync(tmp, data);
+		} catch (IOException | RuntimeException e) {
+			deleteQuietly(tmp);
+			throw e;
+		}
+		try {
 			try {
 				Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE);
 			} catch (AtomicMoveNotSupportedException e) {
 				Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
 			}
 		} catch (IOException e) {
-			Files.deleteIfExists(tmp);
+			deleteQuietly(tmp);
 			logger.debug("Replacing the config file failed, writing it in place: " + e.getClass().getSimpleName());
 			writeInPlace(target, data);
 		} catch (RuntimeException e) {
-			Files.deleteIfExists(tmp);
+			deleteQuietly(tmp);
 			throw e;
+		}
+	}
+
+	/**
+	 * Follows symbolic links, including a link whose target does not exist yet. A
+	 * relative link target resolves against the directory of the link.
+	 */
+	private static Path resolveLinks(Path path) throws IOException {
+		for (int i = 0; i < 40; i++) {
+			if (!Files.isSymbolicLink(path)) {
+				return Files.exists(path) ? path.toRealPath() : path;
+			}
+			path = path.getParent().resolve(Files.readSymbolicLink(path));
+		}
+		throw new FileSystemException(path.toString(), null, "Too many levels of symbolic links");
+	}
+
+	private static void deleteQuietly(Path path) {
+		try {
+			Files.deleteIfExists(path);
+		} catch (IOException e) {
+			logger.debug("Could not delete the temporary config file: " + e.getClass().getSimpleName());
 		}
 	}
 
@@ -283,15 +316,15 @@ public class GcpKeyValueStorage implements KeyValueStorage {
 		}
 	}
 
+	/**
+	 * Sets owner-only permissions on Linux and macOS. On Windows the file keeps the
+	 * access list it gets from its directory.
+	 */
 	private static void restrictToOwner(Path path) {
 		try {
 			Files.setPosixFilePermissions(path, PosixFilePermissions.fromString("rw-------"));
 		} catch (UnsupportedOperationException e) {
-			File f = path.toFile();
-			f.setReadable(false, false);
-			f.setWritable(false, false);
-			f.setReadable(true, true);
-			f.setWritable(true, true);
+			// Not a POSIX file system.
 		} catch (IOException e) {
 			logger.warn("Could not restrict the config file permissions: " + e.getClass().getSimpleName());
 		}

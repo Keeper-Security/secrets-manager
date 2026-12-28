@@ -234,6 +234,18 @@ public class Test {
 			
 ```
 
+# Windows
+
+On Windows, the file permissions above do not apply. A new config file gets the access list of its directory. A save replaces the config file with a new file, so an access list that was set on the config file itself is replaced by the access list of the directory. Limit access on the directory instead. For example, to allow only the account that runs your application, SYSTEM, and Administrators, run this once in an elevated PowerShell:
+
+```powershell
+$account = "DOMAIN\app-account"
+New-Item -ItemType Directory -Path C:\keeper\config | Out-Null
+icacls C:\keeper\config /inheritance:r /grant:r "${account}:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"
+```
+
+`*S-1-5-18` is SYSTEM and `*S-1-5-32-544` is Administrators. Then put the config file in that directory, for example `C:\keeper\config\client-config.json`.
+
 # Change Log
 
 ## 1.1.0
@@ -241,8 +253,8 @@ public class Test {
 - KSM-1506 - Stop printing the encrypted config to standard output.
 - KSM-1462 - Stop logging raw KMS encrypt and decrypt responses at debug level.
 - KSM-2035 - `toString()` returns the config file location only, not the config.
-- KSM-1504 - A failure to encrypt or save the config now throws `IllegalStateException` instead of only being logged. This includes encrypting a plain JSON config when the storage is created, so the service account needs encrypt permission on the key (and, for RSA keys, permission to read the public key).
-- KSM-1472 - On Linux and macOS, write the config file readable and writable by the owner only. The file is written to a temporary file that replaces it, or in place when the config file is a mount point or its directory is read-only. A symbolic link is followed. An existing file gets the new permissions the next time it is saved. On Windows, the file keeps the permissions of its directory.
+- KSM-1504 - A failure to encrypt or save the config now throws `IllegalStateException` instead of only being logged. This includes encrypting a plain JSON config when the storage is created. The service account therefore needs encrypt permission for symmetric and raw symmetric keys, and permission to read the public key for RSA keys, because RSA encryption runs locally. On a read-only file system, such as a Kubernetes Secret volume, a plain JSON config now makes the constructor throw. An encrypted config still loads there, but a later save throws.
+- KSM-1472 - On Linux and macOS, write the config file readable and writable by the owner only. The data goes to a temporary file in the same directory, which then replaces the config file. If the temporary file cannot be created or cannot replace the config file, for example when the config file is a mount point or its directory is read-only, the file is written in place. If writing the temporary file fails, for example on a full disk, the config file is not changed and the save throws. A config file that is not writable is not changed and the save throws. A symbolic link is followed, also when its target does not exist yet. An existing file gets the new permissions the next time it is saved. On Windows, see [Windows](#windows).
 - Update the core dependency to 18.0.0 and Jackson to 2.23.1. Core is now a compile-scope dependency, because `GcpKeyValueStorage` implements its `KeyValueStorage` interface.
 - Build with Gradle 8.14.8 on Java 17. The library still supports Java 8 and later.
 
