@@ -209,3 +209,14 @@ public class Test {
     }
 }
 ```
+
+# Change Log
+
+## 1.0.0
+- KSM-2124 - Encrypt the config with a new random AES-256-GCM key and nonce on every save. The key is wrapped with the Key Vault key (RSA-OAEP-256).
+- KSM-2124 - `toString()` returns the config file location only, not the config.
+- KSM-2124 - A failure to encrypt or save the config throws `IllegalStateException`. This includes encrypting a plain JSON config when the storage is created.
+- KSM-2124 - On Linux and macOS, write the config file readable and writable by the owner only. The file is written to a temporary file that replaces it, or in place when the config file is a mount point or its directory is read-only. A symbolic link is followed. On Windows, the file keeps the permissions of its directory.
+- KSM-2124 - Do not include parse error text in debug logs.
+- Use core 18.0.0 as a compile-scope dependency, Azure Identity 1.19.1, Azure Key Vault Keys 4.13.2, Gson 2.15.0 and Jackson 2.23.1. Remove the unused BouncyCastle FIPS dependency and the bundled `logback.xml`.
+- Build with Gradle 8.14.8 on Java 17. The library supports Java 8 and later.

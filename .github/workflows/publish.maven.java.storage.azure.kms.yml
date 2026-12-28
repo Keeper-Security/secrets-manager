@@ -15,6 +15,6 @@ jobs:
       working-directory: ./sdk/java/storage/keeper_secrets_manager_storage_azure_kms
       project-name: keeper-secrets-manager-java-storage-azure-kms
       project-title: Keeper Secrets Manager Azure KMS Storage
-      java-version: '8'
+      java-version: '17'
       publish: ${{ github.event.inputs.publish == 'true' }}
     secrets: inherit
