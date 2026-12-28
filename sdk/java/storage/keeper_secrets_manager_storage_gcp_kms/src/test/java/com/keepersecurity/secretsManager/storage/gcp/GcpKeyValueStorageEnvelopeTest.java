@@ -369,34 +369,116 @@ class GcpKeyValueStorageEnvelopeTest {
 	}
 
 	@Test
-	void symlinkedConfigIsWrittenThroughTheLink() throws Exception {
+	void symlinkedConfigIsRefused() throws Exception {
 		Path real = dir.resolve("real-config.json");
 		Files.write(real, CONFIG.getBytes(StandardCharsets.UTF_8));
 		Path link = dir.resolve("config.json");
 		createSymbolicLinkOrSkip(link, real);
 		FakeKms kms = new FakeKms(false);
 
-		open(link, kms).saveString("extra", "value");
+		Exception e = assertThrows(java.io.IOException.class, () -> open(link, kms));
+		assertTrue(e.getMessage().contains("it is a symbolic link"), e.getMessage());
 		assertTrue(Files.isSymbolicLink(link));
-		assertEquals("value", open(real, kms).getString("extra"));
+		assertArrayEquals(CONFIG.getBytes(StandardCharsets.UTF_8), Files.readAllBytes(real));
+		assertTrue(kms.wrappedKeys.isEmpty(), "a refused file must not be encrypted");
 	}
 
 	@Test
-	void configInReadOnlyDirectoryIsWrittenInPlace() throws Exception {
+	void configReplacedByASymlinkIsNotWritten() throws Exception {
+		Path file = dir.resolve("config.json");
+		Files.write(file, CONFIG.getBytes(StandardCharsets.UTF_8));
+		FakeKms kms = new FakeKms(false);
+		GcpKeyValueStorage storage = open(file, kms);
+		Path other = dir.resolve("other.json");
+		Files.write(other, "other".getBytes(StandardCharsets.UTF_8));
+		Files.delete(file);
+		createSymbolicLinkOrSkip(file, other);
+
+		assertThrows(IllegalStateException.class, () -> storage.saveString("extra", "value"));
+		assertTrue(Files.isSymbolicLink(file));
+		assertArrayEquals("other".getBytes(StandardCharsets.UTF_8), Files.readAllBytes(other));
+	}
+
+	/** changeKey writes without a read, so only the write itself can refuse the link. */
+	@Test
+	void changeKeyOnASymlinkedConfigIsRefused() throws Exception {
+		Path file = dir.resolve("config.json");
+		Files.write(file, CONFIG.getBytes(StandardCharsets.UTF_8));
+		FakeKms kms = new FakeKms(false);
+		GcpKeyValueStorage storage = open(file, kms);
+		Path other = dir.resolve("other.json");
+		Files.write(other, "other".getBytes(StandardCharsets.UTF_8));
+		Files.delete(file);
+		createSymbolicLinkOrSkip(file, other);
+		String keyId = kms.getKeyId();
+
+		assertFalse(storage.changeKey("2"));
+		assertEquals(keyId, kms.getKeyId(), "a failed key change must restore the key id");
+		assertTrue(Files.isSymbolicLink(file));
+		assertArrayEquals("other".getBytes(StandardCharsets.UTF_8), Files.readAllBytes(other));
+	}
+
+	/** The link appears after the missing-file check, so only the read itself can refuse it. */
+	@Test
+	void readConfigFileRefusesASymlinkByItself() throws Exception {
+		Path file = dir.resolve("config.json");
+		Files.write(file, CONFIG.getBytes(StandardCharsets.UTF_8));
+		GcpKeyValueStorage storage = open(file, new FakeKms(false));
+		Path other = dir.resolve("other.json");
+		Files.write(other, "other".getBytes(StandardCharsets.UTF_8));
+		Files.delete(file);
+		createSymbolicLinkOrSkip(file, other);
+
+		Exception e = assertThrows(java.io.IOException.class, storage::readConfigFile);
+		assertTrue(e.getMessage().contains("it is a symbolic link"), e.getMessage());
+	}
+
+	@Test
+	void configInReadOnlyDirectoryIsNotChanged() throws Exception {
 		org.junit.jupiter.api.Assumptions.assumeFalse(runningAsRoot(), "root ignores directory permissions");
 		org.junit.jupiter.api.Assumptions.assumeTrue(
 				java.nio.file.FileSystems.getDefault().supportedFileAttributeViews().contains("posix"));
 		Path sub = Files.createDirectory(dir.resolve("ro"));
 		Path file = sub.resolve("config.json");
 		Files.write(file, CONFIG.getBytes(StandardCharsets.UTF_8));
+		FakeKms kms = new FakeKms(false);
+		GcpKeyValueStorage storage = open(file, kms);
+		byte[] before = Files.readAllBytes(file);
 		Files.setPosixFilePermissions(sub, PosixFilePermissions.fromString("r-x------"));
 		try {
-			FakeKms kms = new FakeKms(false);
-			open(file, kms).saveString("extra", "value");
-			assertEquals("value", open(file, kms).getString("extra"));
-			assertEquals("rw-------", PosixFilePermissions.toString(Files.getPosixFilePermissions(file)));
+			assertThrows(IllegalStateException.class, () -> storage.saveString("extra", "value"));
+			assertArrayEquals(before, Files.readAllBytes(file));
+			assertEquals("private-key", open(file, kms).getString("privateKey"));
 		} finally {
 			Files.setPosixFilePermissions(sub, PosixFilePermissions.fromString("rwx------"));
+		}
+	}
+
+	/**
+	 * macOS only: an access list entry that denies delete makes the move onto the
+	 * config file fail, but a write into the file still works. The save must throw
+	 * and must not write the file in place.
+	 */
+	@Test
+	void failedMoveKeepsTheOldConfig() throws Exception {
+		org.junit.jupiter.api.Assumptions.assumeTrue(System.getProperty("os.name").toLowerCase().contains("mac"),
+				"needs macOS access lists");
+		org.junit.jupiter.api.Assumptions.assumeFalse(runningAsRoot(), "root ignores access lists");
+		Path file = dir.resolve("config.json");
+		Files.write(file, CONFIG.getBytes(StandardCharsets.UTF_8));
+		FakeKms kms = new FakeKms(false);
+		GcpKeyValueStorage storage = open(file, kms);
+		byte[] before = Files.readAllBytes(file);
+		assertEquals(0, new ProcessBuilder("chmod", "+a", "everyone deny delete", file.toString()).inheritIO()
+				.start().waitFor());
+		try {
+			assertThrows(IllegalStateException.class, () -> storage.saveString("extra", "value"));
+			assertArrayEquals(before, Files.readAllBytes(file));
+		} finally {
+			new ProcessBuilder("chmod", "-N", file.toString()).inheritIO().start().waitFor();
+		}
+		try (java.util.stream.Stream<Path> files = Files.list(dir)) {
+			assertEquals(0, files.filter(f -> f.getFileName().toString().endsWith(".tmp")).count());
 		}
 	}
 
@@ -441,16 +523,193 @@ class GcpKeyValueStorageEnvelopeTest {
 	}
 
 	@Test
-	void danglingSymlinkCreatesItsTarget() throws Exception {
+	void danglingSymlinkIsRefused() throws Exception {
 		Path real = dir.resolve("real-config.json");
 		Path link = dir.resolve("config.json");
 		createSymbolicLinkOrSkip(link, dir.relativize(real));
 		FakeKms kms = new FakeKms(false);
 
-		open(link, kms).saveString("extra", "value");
+		Exception e = assertThrows(java.io.IOException.class, () -> open(link, kms));
+		assertTrue(e.getMessage().contains("it is a symbolic link"), e.getMessage());
 		assertTrue(Files.isSymbolicLink(link));
-		assertTrue(Files.isRegularFile(real));
-		assertEquals("value", open(real, kms).getString("extra"));
+		assertFalse(Files.exists(real, java.nio.file.LinkOption.NOFOLLOW_LINKS));
+		assertTrue(kms.wrappedKeys.isEmpty(), "a refused file must not be encrypted");
+	}
+
+	@Test
+	void groupOrWorldWritableConfigIsRefused() throws Exception {
+		org.junit.jupiter.api.Assumptions.assumeTrue(
+				java.nio.file.FileSystems.getDefault().supportedFileAttributeViews().contains("unix"));
+		FakeKms kms = new FakeKms(false);
+		for (String mode : new String[] { "rw--w----", "rw-----w-", "rw-rw-rw-" }) {
+			Path file = dir.resolve("config-" + mode.replace('-', '_') + ".json");
+			Files.write(file, CONFIG.getBytes(StandardCharsets.UTF_8));
+			Files.setPosixFilePermissions(file, PosixFilePermissions.fromString(mode));
+
+			Exception e = assertThrows(java.io.IOException.class, () -> open(file, kms), mode);
+			assertTrue(e.getMessage().contains("allow group or world write access"), e.getMessage());
+			assertArrayEquals(CONFIG.getBytes(StandardCharsets.UTF_8), Files.readAllBytes(file));
+			assertEquals(mode, PosixFilePermissions.toString(Files.getPosixFilePermissions(file)));
+		}
+		assertTrue(kms.wrappedKeys.isEmpty(), "a refused file must not be encrypted");
+	}
+
+	@Test
+	void ownerAndModeRules() {
+		assertNull(GcpKeyValueStorage.ownershipProblem("c.json", 501, 0100600, 501L));
+		assertNull(GcpKeyValueStorage.ownershipProblem("c.json", 501, 0100644, 501L));
+		assertNull(GcpKeyValueStorage.ownershipProblem("c.json", 0, 0100644, 501L), "a root-owned file is accepted");
+		assertNull(GcpKeyValueStorage.ownershipProblem("c.json", 502, 0100600, null),
+				"with no process uid only the mode is checked");
+		assertNull(GcpKeyValueStorage.ownershipProblem("c.json", -2, 0100600, 4294967294L),
+				"a uid above 2^31 compares as unsigned");
+		assertEquals("Refusing to use c.json: it is owned by uid 502, neither this process (uid 501) nor root.",
+				GcpKeyValueStorage.ownershipProblem("c.json", 502, 0100600, 501L));
+		assertEquals("Refusing to use c.json: its permissions (620) allow group or world write access.",
+				GcpKeyValueStorage.ownershipProblem("c.json", 501, 0100620, 501L));
+		assertEquals("Refusing to use c.json: its permissions (602) allow group or world write access.",
+				GcpKeyValueStorage.ownershipProblem("c.json", 0, 0100602, 501L));
+		assertNotNull(GcpKeyValueStorage.ownershipProblem("c.json", 502, 0100666, null));
+	}
+
+	@Test
+	void processUidIsTheOwnerOfANewFile() throws Exception {
+		org.junit.jupiter.api.Assumptions.assumeTrue(
+				java.nio.file.FileSystems.getDefault().supportedFileAttributeViews().contains("unix"));
+		Path file = Files.createFile(dir.resolve("owner.txt"));
+		Long expected = Integer.toUnsignedLong((Integer) Files.getAttribute(file, "unix:uid"));
+
+		assertEquals(expected, GcpKeyValueStorage.processUid());
+		assertEquals(expected, GcpKeyValueStorage.ownerOfNewTempFile(), "the second source must agree");
+	}
+
+	@Test
+	void emptyConfigIsRefusedAndNotChanged() throws Exception {
+		Path file = dir.resolve("config.json");
+		Files.write(file, new byte[0]);
+		FakeKms kms = new FakeKms(false);
+
+		Exception e = assertThrows(java.io.IOException.class, () -> open(file, kms));
+		assertTrue(e.getMessage().contains("is empty and may be corrupted"), e.getMessage());
+		assertTrue(e.getMessage().contains(file.toString()), e.getMessage());
+		assertEquals(0, Files.size(file));
+		assertTrue(kms.wrappedKeys.isEmpty(), "an empty file must not be encrypted");
+	}
+
+	@Test
+	void nullConfigIsRefusedAndNotChanged() throws Exception {
+		String[] contents = { "null", " null\n" };
+		for (int i = 0; i < contents.length; i++) {
+			Path file = dir.resolve("config-" + i + ".json");
+			Files.write(file, contents[i].getBytes(StandardCharsets.UTF_8));
+			FakeKms kms = new FakeKms(false);
+
+			Exception e = assertThrows(java.io.IOException.class, () -> open(file, kms));
+			assertTrue(e.getMessage().contains("does not contain a JSON object"), e.getMessage());
+			assertEquals(contents[i], new String(Files.readAllBytes(file), StandardCharsets.UTF_8));
+			assertTrue(kms.wrappedKeys.isEmpty(), "a refused file must not be encrypted");
+		}
+		Path encrypted = dir.resolve("encrypted.json");
+		byte[] blob = legacyRsaBlob("null");
+		Files.write(encrypted, blob);
+
+		Exception e = assertThrows(java.io.IOException.class, () -> open(encrypted, new FakeKms(false)));
+		assertTrue(e.getMessage().contains("does not contain a JSON object"), e.getMessage());
+		assertArrayEquals(blob, Files.readAllBytes(encrypted));
+	}
+
+	@Test
+	void configPathThatIsADirectoryIsRefused() throws Exception {
+		Path directory = Files.createDirectory(dir.resolve("config.json"));
+		FakeKms kms = new FakeKms(false);
+
+		Exception e = assertThrows(java.io.IOException.class, () -> open(directory, kms));
+		assertTrue(e.getMessage().contains("it is not a regular file"), e.getMessage());
+		assertTrue(Files.isDirectory(directory));
+		assertTrue(kms.wrappedKeys.isEmpty(), "a refused path must not be encrypted");
+	}
+
+	/** A FIFO must be refused before the open, because an open of a FIFO blocks. */
+	@Test
+	void fifoAtTheConfigPathIsRefused() throws Exception {
+		org.junit.jupiter.api.Assumptions.assumeTrue(
+				java.nio.file.FileSystems.getDefault().supportedFileAttributeViews().contains("unix"));
+		Path fifo = dir.resolve("config.json");
+		int exit;
+		try {
+			exit = new ProcessBuilder("mkfifo", fifo.toString()).inheritIO().start().waitFor();
+		} catch (java.io.IOException e) {
+			exit = -1;
+		}
+		org.junit.jupiter.api.Assumptions.assumeTrue(exit == 0, "mkfifo is not available");
+		FakeKms kms = new FakeKms(false);
+
+		Exception e = assertTimeoutPreemptively(java.time.Duration.ofSeconds(20),
+				() -> assertThrows(java.io.IOException.class, () -> open(fifo, kms)));
+		assertTrue(e.getMessage().contains("it is not a regular file"), e.getMessage());
+		assertTrue(kms.wrappedKeys.isEmpty(), "a refused path must not be encrypted");
+	}
+
+	@Test
+	void tempFileIsNewAndOwnerOnly() throws Exception {
+		byte[] data = "data".getBytes(StandardCharsets.UTF_8);
+
+		Path first = GcpKeyValueStorage.writeTempFile(dir, data);
+		Path second = GcpKeyValueStorage.writeTempFile(dir, data);
+		assertNotEquals(first, second);
+		assertTrue(first.getFileName().toString().matches("ksm_[0-9]+\\.tmp"), first.toString());
+		assertArrayEquals(data, Files.readAllBytes(first));
+		if (java.nio.file.FileSystems.getDefault().supportedFileAttributeViews().contains("posix")) {
+			assertEquals("rw-------", PosixFilePermissions.toString(Files.getPosixFilePermissions(first)));
+		}
+	}
+
+	@Test
+	void truncatedConfigIsNotOverwritten() throws Exception {
+		Path file = dir.resolve("config.json");
+		Files.write(file, CONFIG.getBytes(StandardCharsets.UTF_8));
+		FakeKms kms = new FakeKms(false);
+		GcpKeyValueStorage storage = open(file, kms);
+		Files.write(file, new byte[0]);
+
+		IllegalStateException e = assertThrows(IllegalStateException.class,
+				() -> storage.saveString("extra", "value"));
+		assertTrue(e.getCause().getMessage().contains("is empty"), e.getCause().getMessage());
+		assertThrows(java.io.IOException.class, () -> storage.decryptConfig(true));
+		assertEquals(0, Files.size(file));
+	}
+
+	@Test
+	void unchangedSaveKeepsTheLoadedConfig() throws Exception {
+		Path file = dir.resolve("config.json");
+		Files.write(file, CONFIG.getBytes(StandardCharsets.UTF_8));
+		FakeKms kms = new FakeKms(false);
+		GcpKeyValueStorage storage = open(file, kms);
+		java.lang.reflect.Field field = GcpKeyValueStorage.class.getDeclaredField("configMap");
+		field.setAccessible(true);
+		Object loaded = field.get(storage);
+		int wraps = kms.wrappedKeys.size();
+		byte[] before = Files.readAllBytes(file);
+
+		storage.saveString("hostname", "keepersecurity.com");
+		assertSame(loaded, field.get(storage), "a save with no change must keep the loaded config");
+		assertEquals(wraps + 1, kms.wrappedKeys.size(), "a save with no change still writes the file");
+		assertFalse(java.util.Arrays.equals(before, Files.readAllBytes(file)));
+		storage.saveString("hostname", "keepersecurity.eu");
+		assertNotSame(loaded, field.get(storage));
+		assertEquals("keepersecurity.eu", open(file, kms).getString("hostname"));
+	}
+
+	@Test
+	void saveRecreatesADeletedConfigFile() throws Exception {
+		Path file = dir.resolve("config.json");
+		Files.write(file, CONFIG.getBytes(StandardCharsets.UTF_8));
+		FakeKms kms = new FakeKms(false);
+		GcpKeyValueStorage storage = open(file, kms);
+		Files.delete(file);
+
+		storage.saveString("hostname", "keepersecurity.com");
+		assertEquals("private-key", open(file, kms).getString("privateKey"));
 	}
 
 	/**
@@ -476,6 +735,49 @@ class GcpKeyValueStorageEnvelopeTest {
 		assertThrows(IllegalStateException.class, () -> storage.saveString("extra", new String(big)));
 		assertArrayEquals(before, Files.readAllBytes(file));
 		Files.delete(filler);
+		assertEquals("private-key", open(file, kms).getString("privateKey"));
+	}
+
+	/**
+	 * Runs only when KSM_TEST_SMALL_FS is set. The test fills the file system until
+	 * no new file fits. Then the storage cannot create or write the temporary file.
+	 * The old config must stay.
+	 */
+	@Test
+	void completelyFullDiskKeepsTheOldConfig() throws Exception {
+		String small = System.getenv("KSM_TEST_SMALL_FS");
+		org.junit.jupiter.api.Assumptions.assumeTrue(small != null && !small.isEmpty(), "KSM_TEST_SMALL_FS is not set");
+		Path sub = Files.createTempDirectory(Paths.get(small), "ksm-full-");
+		Path file = sub.resolve("config.json");
+		Files.write(file, CONFIG.getBytes(StandardCharsets.UTF_8));
+		FakeKms kms = new FakeKms(false);
+		GcpKeyValueStorage storage = open(file, kms);
+		byte[] before = Files.readAllBytes(file);
+		List<Path> fillers = new ArrayList<>();
+		java.util.Random random = new java.util.Random();
+		try {
+			boolean full = false;
+			// Random bytes, because a file system that compresses data never fills with zeros.
+			for (int i = 0; i < 10000 && !full; i++) {
+				Path filler = sub.resolve("filler" + i);
+				fillers.add(filler);
+				long free = Files.getFileStore(sub).getUsableSpace();
+				byte[] data = new byte[(int) Math.max(1, Math.min(free, 1 << 20))];
+				random.nextBytes(data);
+				try {
+					Files.write(filler, data);
+				} catch (java.io.IOException e) {
+					full = true;
+				}
+			}
+			org.junit.jupiter.api.Assumptions.assumeTrue(full, "the file system did not fill");
+
+			assertThrows(IllegalStateException.class, () -> storage.saveString("extra", "value"));
+			assertArrayEquals(before, Files.readAllBytes(file));
+		} finally {
+			for (Path filler : fillers)
+				Files.deleteIfExists(filler);
+		}
 		assertEquals("private-key", open(file, kms).getString("privateKey"));
 	}
 }
