@@ -1,40 +1,89 @@
 name: Test-Java-Storage-AWS-KMS
 
 on:
+  # The gate. Runs on the merge result (head merged into base), so it can block
+  # a bad change before it lands, on release branches as well as master.
   pull_request:
-    branches: [ master ]
+    branches:
+      - master
+      - 'release/storage/java/aws-kms/**'
     paths:
       - 'sdk/java/storage/keeper_secrets_manager_storage_aws_kms/**'
+      - '.github/workflows/test.java.storage.aws.kms.yml'
+  # master only. Two purposes: catch a direct push that bypassed a PR, and seed
+  # the writable Gradle cache that every release-branch PR run then restores.
+  # Deliberately NOT on release/**, where it would only re-test a commit the
+  # pull_request run already tested.
   push:
     branches: [ master ]
     paths:
       - 'sdk/java/storage/keeper_secrets_manager_storage_aws_kms/**'
+      - '.github/workflows/test.java.storage.aws.kms.yml'
+  # Manual re-run after a transient infrastructure failure, no empty commit needed.
   workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One in-flight run per ref. A new push supersedes the previous run rather than
+# racing it, which also keeps simultaneous Maven Central requests down. Never
+# cancel a master run, since that is what populates the cache.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test-java-storage-aws-kms:
     runs-on: ubuntu-latest
     strategy:
-      max-parallel: 1
+      # One flaky JDK must not hide the results of the other three.
+      fail-fast: false
       matrix:
-        java-version: [ '8', '11', '17' ]
+        java-version: [ '8', '11', '17', '21' ]
     name: Test AWS KMS Storage with Java ${{ matrix.java-version }}
     defaults:
       run:
         working-directory: ./sdk/java/storage/keeper_secrets_manager_storage_aws_kms
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
+    - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      with:
+        persist-credentials: false
+    - name: Setup test Java ${{ matrix.java-version }}
+      id: test-java
+      uses: actions/setup-java@be666c2fcd27ec809703dec50e508c2fdc7f6654 # v5.2.0
+      with:
+        distribution: 'zulu'
+        java-version: ${{ matrix.java-version }}
 
-      - name: Setup Java ${{ matrix.java-version }}
-        uses: actions/setup-java@v4
-        with:
-          distribution: 'zulu'
-          java-version: ${{ matrix.java-version }}
+    - name: Setup build Java 17
+      uses: actions/setup-java@be666c2fcd27ec809703dec50e508c2fdc7f6654 # v5.2.0
+      with:
+        distribution: 'zulu'
+        java-version: '17'
 
-      - name: Setup, Build and Test
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: 8.9
-          arguments: build test
-          build-root-directory: ./sdk/java/storage/keeper_secrets_manager_storage_aws_kms
+    - name: Setup Gradle
+      uses: gradle/actions/setup-gradle@50e97c2cd7a37755bbfafc9c5b7cafaece252f6e # v6.1.0
+      with:
+        # Writable on master only, so one seeded cache serves every branch.
+        # Without this the cache is never written and every job resolves the
+        # full dependency graph over the network.
+        cache-read-only: ${{ github.event_name != 'push' }}
+
+    - name: Build and Test
+      shell: bash
+      run: |
+        log="${RUNNER_TEMP}/gradle-output.log"
+        for attempt in 1 2 3; do
+          if ./gradlew build test --no-daemon -PtestJavaVersion=${{ matrix.java-version }} "-Porg.gradle.java.installations.paths=${{ steps.test-java.outputs.path }},${JAVA_HOME}" 2>&1 | tee "${log}"; then
+            exit 0
+          fi
+          if ! grep -qE 'Too Many Requests|Could not (resolve|GET|download)' "${log}"; then
+            echo "::error::Build or tests failed; not a dependency-resolution error, so not retrying"
+            exit 1
+          fi
+          delay=$((attempt * 30))
+          echo "::warning::Dependency resolution failed on attempt ${attempt}; retrying in ${delay}s"
+          sleep "${delay}"
+        done
+        echo "::error::Dependency resolution still failing after 3 attempts"
+        exit 1

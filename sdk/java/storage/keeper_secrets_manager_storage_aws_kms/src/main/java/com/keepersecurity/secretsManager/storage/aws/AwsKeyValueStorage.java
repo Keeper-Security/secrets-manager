@@ -22,11 +22,18 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.security.MessageDigest;
+import java.security.SecureRandom;
+import java.util.Arrays;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.Base64;
 import java.util.HashMap;
 import java.util.Map;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
 import com.keepersecurity.secretsManager.core.KeyValueStorage;
 
 import software.amazon.awssdk.core.SdkBytes;
@@ -63,6 +70,7 @@ public class AwsKeyValueStorage implements KeyValueStorage {
 	private Map<String, Object> configMap;
 
 	private AWSKMSClient kmsClient;
+	private static final SecureRandom RANDOM = new SecureRandom();
 
 	/**
 	 * Initializes a new instance of the {@code AwsKeyValueStorage}
@@ -92,6 +100,17 @@ public class AwsKeyValueStorage implements KeyValueStorage {
 			kmsClient = new AWSKMSClient(sessionConfig, region);
 
 		logger.info("AWS KMS Client initiated.");
+		loadConfig();
+	}
+
+	/**
+	 * Constructor for tests: uses the given KMS client instead of creating one.
+	 */
+	AwsKeyValueStorage(String keyId, String configFileLocation, AWSKMSClient kmsClient) throws Exception {
+		this.configFileLocation = configFileLocation;
+		this.keyId = keyId;
+		this.configMap = new HashMap<String, Object>();
+		this.kmsClient = kmsClient;
 		loadConfig();
 	}
 
@@ -177,27 +196,94 @@ public class AwsKeyValueStorage implements KeyValueStorage {
 				save(decryptedContent, updatedConfig);
 			}
 		} catch (Exception e) {
-			logger.error("Exception:" + e.getMessage());
+			logger.error("Failed to encrypt and save the KSM config: " + e.getClass().getSimpleName());
+			throw new IllegalStateException("Failed to encrypt and save the KSM config", e);
 		}
 	}
 
-	private void save(String configJson, Map<String, Object> updatedConfig) {
+	private void save(String configJson, Map<String, Object> updatedConfig) throws Exception {
 		if (updatedConfig != null && updatedConfig.size() > 0) {
-			try {
-				lastSavedConfigHash = calculateMd5(configJson);
-				String updatedConfigJson = JsonUtil.convertToString(updatedConfig);
-				updateConfigHash = calculateMd5(updatedConfigJson);
-				if (updateConfigHash != lastSavedConfigHash) {
-					lastSavedConfigHash = updateConfigHash;
-					configJson = updatedConfigJson;
-					configMap = JsonUtil.convertToMap(configJson);
-				}
-				byte[] encryptedData = encryptBuffer(configJson);
-				Files.write(Paths.get(configFileLocation), encryptedData);
-				logger.info("KSM config saved fo file success.");
-			} catch (Exception e) {
-				logger.error("Exception:" + e.getMessage());
+			lastSavedConfigHash = calculateMd5(configJson);
+			String updatedConfigJson = JsonUtil.convertToString(updatedConfig);
+			updateConfigHash = calculateMd5(updatedConfigJson);
+			if (updateConfigHash != lastSavedConfigHash) {
+				lastSavedConfigHash = updateConfigHash;
+				configJson = updatedConfigJson;
+				configMap = JsonUtil.convertToMap(configJson);
 			}
+			byte[] encryptedData = encryptBuffer(configJson);
+			writeConfigFile(encryptedData);
+			logger.debug("KSM config saved to file.");
+		}
+	}
+
+	/**
+	 * Writes the config file, readable and writable by the owner only on POSIX
+	 * systems. The data goes to a temporary file in the same directory, which then
+	 * replaces the config file. If that is not possible, for example when the
+	 * config file is a mount point or its directory is read-only, the file is
+	 * written in place. A symbolic link is followed, not replaced.
+	 */
+	private void writeConfigFile(byte[] data) throws IOException {
+		Path target = Paths.get(configFileLocation).toAbsolutePath();
+		if (Files.exists(target)) {
+			target = target.toRealPath();
+		}
+		Path tmp;
+		try {
+			tmp = Files.createTempFile(target.getParent(), "ksm_", ".tmp");
+		} catch (IOException e) {
+			writeInPlace(target, data);
+			return;
+		}
+		try {
+			restrictToOwner(tmp);
+			writeAndSync(tmp, data);
+			try {
+				Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE);
+			} catch (AtomicMoveNotSupportedException e) {
+				Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
+			}
+		} catch (IOException e) {
+			Files.deleteIfExists(tmp);
+			logger.debug("Replacing the config file failed, writing it in place: " + e.getClass().getSimpleName());
+			writeInPlace(target, data);
+		} catch (RuntimeException e) {
+			Files.deleteIfExists(tmp);
+			throw e;
+		}
+	}
+
+	private static void writeInPlace(Path target, byte[] data) throws IOException {
+		if (!Files.exists(target)) {
+			Files.createFile(target);
+		}
+		restrictToOwner(target);
+		writeAndSync(target, data);
+	}
+
+	private static void writeAndSync(Path path, byte[] data) throws IOException {
+		try (FileChannel channel = FileChannel.open(path, StandardOpenOption.WRITE,
+				StandardOpenOption.TRUNCATE_EXISTING)) {
+			ByteBuffer buffer = ByteBuffer.wrap(data);
+			while (buffer.hasRemaining()) {
+				channel.write(buffer);
+			}
+			channel.force(true);
+		}
+	}
+
+	private static void restrictToOwner(Path path) {
+		try {
+			Files.setPosixFilePermissions(path, PosixFilePermissions.fromString("rw-------"));
+		} catch (UnsupportedOperationException e) {
+			File f = path.toFile();
+			f.setReadable(false, false);
+			f.setWritable(false, false);
+			f.setReadable(true, true);
+			f.setWritable(true, true);
+		} catch (IOException e) {
+			logger.warn("Could not restrict the config file permissions: " + e.getClass().getSimpleName());
 		}
 	}
 
@@ -244,29 +330,37 @@ public class AwsKeyValueStorage implements KeyValueStorage {
 		return cipher;
 	}
 
+	private static byte[] randomBytes(int length) {
+		byte[] bytes = new byte[length];
+		RANDOM.nextBytes(bytes);
+		return bytes;
+	}
+
 	private byte[] encryptBuffer(String message) throws Exception {
 		if (kmsClient.isSymmetricKey(keyId)) {
 			byte[] encrypted = kmsClient.encrypt(SdkBytes.fromUtf8String(message), keyId);
 			ByteArrayOutputStream blob = new ByteArrayOutputStream();
 			writeLengthPrefixed(blob, encrypted);
 			return blob.toByteArray();
-		} else {
-			byte[] nance = new byte[Constants.BLOCK_SIZE];
-			byte[] key = new byte[Constants.KEY_SIZE];
-			Cipher cipher = getGCMCipher(Cipher.ENCRYPT_MODE, key, nance);
-			byte[] ciphertext = cipher.doFinal(message.getBytes());
-
-			byte[] tag = cipher.getIV();
-			byte[] encryptedKey = kmsClient.encrypt(SdkBytes.fromByteArray(key), keyId);
-
-			ByteArrayOutputStream blob = new ByteArrayOutputStream();
-			blob.write(Constants.BLOB_HEADER);
-			writeLengthPrefixed(blob, encryptedKey);
-			writeLengthPrefixed(blob, nance);
-			writeLengthPrefixed(blob, tag);
-			writeLengthPrefixed(blob, ciphertext);
-			return blob.toByteArray();
 		}
+		// Envelope encryption: a new random AES-256-GCM data key and nonce for each
+		// save. Only the data key is encrypted with the KMS key.
+		byte[] key = randomBytes(Constants.KEY_SIZE);
+		byte[] nonce = randomBytes(Constants.GCM_NONCE_SIZE);
+		Cipher cipher = getGCMCipher(Cipher.ENCRYPT_MODE, nonce, key);
+		byte[] sealed = cipher.doFinal(message.getBytes(StandardCharsets.UTF_8));
+		int tagSize = Constants.GCM_TAG_LENGTH / 8;
+		byte[] ciphertext = Arrays.copyOfRange(sealed, 0, sealed.length - tagSize);
+		byte[] tag = Arrays.copyOfRange(sealed, sealed.length - tagSize, sealed.length);
+		byte[] encryptedKey = kmsClient.encrypt(SdkBytes.fromByteArray(key), keyId);
+
+		ByteArrayOutputStream blob = new ByteArrayOutputStream();
+		blob.write(Constants.BLOB_HEADER);
+		writeLengthPrefixed(blob, encryptedKey);
+		writeLengthPrefixed(blob, nonce);
+		writeLengthPrefixed(blob, tag);
+		writeLengthPrefixed(blob, ciphertext);
+		return blob.toByteArray();
 	}
 
 	/**
@@ -276,32 +370,31 @@ public class AwsKeyValueStorage implements KeyValueStorage {
 	 * @throws Exception
 	 */
 	private String decryptBuffer(byte[] encryptedData) throws Exception {
+		ByteArrayInputStream blobInputStream = new ByteArrayInputStream(encryptedData);
 		if (kmsClient.isSymmetricKey(keyId)) {
-			ByteArrayInputStream blobInputStream = new ByteArrayInputStream(encryptedData);
 			byte[] encrypted = readLengthPrefixed(blobInputStream);
 			byte[] decryptedMessage = kmsClient.decrypt(encrypted, keyId).asByteArray();
 			return new String(decryptedMessage, StandardCharsets.UTF_8);
-
-		} else {
-			ByteArrayInputStream blobInputStream = new ByteArrayInputStream(encryptedData);
-
-			byte[] header = new byte[Constants.BLOB_HEADER.length];
-			blobInputStream.read(header);
-			if (!MessageDigest.isEqual(header, Constants.BLOB_HEADER)) {
-				throw new IllegalArgumentException("Invalid blob header");
-			}
-			byte[] encryptedKey = readLengthPrefixed(blobInputStream);
-			byte[] nonce = readLengthPrefixed(blobInputStream);
-			byte[] tag = readLengthPrefixed(blobInputStream);
-			byte[] ciphertext = readLengthPrefixed(blobInputStream);
-
-			// Decrypt the AES key using RSA (unwrap the key)
-			byte[] key = kmsClient.decrypt(encryptedKey, keyId).asByteArray();
-			Cipher cipher = getGCMCipher(Cipher.DECRYPT_MODE, key, nonce);
-
-			byte[] decryptedMessage = cipher.doFinal(ciphertext);
-			return new String(decryptedMessage, StandardCharsets.UTF_8);
 		}
+		byte[] header = new byte[Constants.BLOB_HEADER.length];
+		blobInputStream.read(header);
+		if (!MessageDigest.isEqual(header, Constants.BLOB_HEADER)) {
+			throw new IllegalArgumentException("Invalid blob header");
+		}
+		byte[] encryptedKey = readLengthPrefixed(blobInputStream);
+		byte[] nonce = readLengthPrefixed(blobInputStream);
+		byte[] tag = readLengthPrefixed(blobInputStream);
+		byte[] ciphertext = readLengthPrefixed(blobInputStream);
+		if (nonce.length != Constants.GCM_NONCE_SIZE || tag.length != Constants.GCM_TAG_LENGTH / 8) {
+			throw new IllegalArgumentException("Invalid blob: unexpected nonce or tag length");
+		}
+
+		byte[] key = kmsClient.decrypt(encryptedKey, keyId).asByteArray();
+		Cipher cipher = getGCMCipher(Cipher.DECRYPT_MODE, nonce, key);
+		byte[] sealed = new byte[ciphertext.length + tag.length];
+		System.arraycopy(ciphertext, 0, sealed, 0, ciphertext.length);
+		System.arraycopy(tag, 0, sealed, ciphertext.length, tag.length);
+		return new String(cipher.doFinal(sealed), StandardCharsets.UTF_8);
 	}
 
 	/**
@@ -320,7 +413,7 @@ public class AwsKeyValueStorage implements KeyValueStorage {
 			if (autosave) {
 				Path path = Paths.get(configFileLocation);
 				if (Files.exists(path)) {
-					Files.write(path, decryptedContent.getBytes(StandardCharsets.UTF_8));
+					writeConfigFile(decryptedContent.getBytes(StandardCharsets.UTF_8));
 					logger.info("Decrypted KSM config saved into file success.");
 				}
 			}
@@ -345,7 +438,7 @@ public class AwsKeyValueStorage implements KeyValueStorage {
 	private void createConfigFileIfMissing() throws Exception {
 		Path path = Paths.get(configFileLocation);
 		if (!Files.exists(path)) {
-			Files.write(path, encryptBuffer("{}"));
+			writeConfigFile(encryptBuffer("{}"));
 		}
 	}
 
@@ -432,21 +525,12 @@ public class AwsKeyValueStorage implements KeyValueStorage {
 		saveConfig(configMap);
 	}
 
+	/**
+	 * Returns the config file location only. The config itself is not included.
+	 */
 	@Override
 	public String toString() {
-		if (configMap.isEmpty()) {
-			try {
-				loadConfig();
-			} catch (Exception e) {
-				logger.error("Failed to load config file.", e);
-			}
-		}
-		try {
-			return JsonUtil.convertToString(configMap);
-		} catch (JsonProcessingException e) {
-			logger.error("Exception: " + e.getMessage());
-		}
-		return null;
+		return "AwsKeyValueStorage{configFileLocation=" + configFileLocation + "}";
 	}
 
 }

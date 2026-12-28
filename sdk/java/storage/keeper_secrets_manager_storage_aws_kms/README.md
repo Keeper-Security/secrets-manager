@@ -205,3 +205,12 @@ public class AWSTest {
     }
 }	
 ```
+
+# Change Log
+
+## 1.0.0
+- KSM-2123 - For asymmetric KMS keys, each save encrypts the config with a new random AES-256-GCM key and nonce. Only that data key is encrypted with the KMS key. Symmetric KMS keys encrypt the config with KMS directly.
+- KSM-2123 - Configuration and KMS responses are not logged, and `toString()` returns the config file location only.
+- KSM-2123 - A failure to encrypt or save the config throws `IllegalStateException`.
+- KSM-2123 - On Linux and macOS, the config file is readable and writable by the owner only. It is written to a temporary file that replaces it, or in place when the config file is a mount point or its directory is read-only. A symbolic link is followed. On Windows, the file keeps the permissions of its directory.
+- Requires core 18.0.0. Uses AWS SDK 2.61.7 and Jackson 2.23.1. Built with Gradle 8.14.8 on Java 17. Supports Java 8 and later.
