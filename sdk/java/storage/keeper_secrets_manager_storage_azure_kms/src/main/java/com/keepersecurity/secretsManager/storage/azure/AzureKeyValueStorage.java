@@ -19,7 +19,6 @@ import com.azure.security.keyvault.keys.cryptography.CryptographyClient;
 import com.azure.security.keyvault.keys.cryptography.CryptographyClientBuilder;
 import com.azure.security.keyvault.keys.cryptography.models.KeyWrapAlgorithm;
 import com.azure.security.keyvault.keys.cryptography.models.UnwrapResult;
-import com.fasterxml.jackson.core.JsonProcessingException;
 import com.keepersecurity.secretsManager.core.KeyValueStorage;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -30,7 +29,15 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.security.MessageDigest;
+import java.security.SecureRandom;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.HashMap;
 import java.util.Map;
@@ -64,6 +71,8 @@ public class AzureKeyValueStorage implements KeyValueStorage {
 	 */
 	public String keyId;
 	private CryptographyClient cryptoClient;
+	private KeyWrapper keyWrapper;
+	private static final SecureRandom RANDOM = new SecureRandom();
 	private TokenCredential tokencredential;
 	private String lastSavedConfigHash, updateConfigHash;
 	private String configFileLocation;
@@ -94,8 +103,43 @@ public class AzureKeyValueStorage implements KeyValueStorage {
 		this.configMap = new HashMap<>();
 		tokencredential = getSecretCredential(azSessionConfig);
 		cryptoClient = getCryptoClient(this.keyId);
+		keyWrapper = keyWrapperFor(cryptoClient);
 		logger.info("Azure Crypto Client initiated.");
 		loadConfig();
+	}
+
+	/**
+	 * Constructor for tests: uses the given key wrapper instead of Azure Key Vault.
+	 */
+	AzureKeyValueStorage(String configFileLocation, KeyWrapper keyWrapper) throws Exception {
+		this.configFileLocation = configFileLocation;
+		this.configMap = new HashMap<>();
+		this.keyWrapper = keyWrapper;
+		loadConfig();
+	}
+
+	/**
+	 * Wraps and unwraps the data key with the master key.
+	 */
+	interface KeyWrapper {
+		byte[] wrapKey(byte[] key);
+
+		byte[] unwrapKey(byte[] wrappedKey);
+	}
+
+	private static KeyWrapper keyWrapperFor(final CryptographyClient client) {
+		return new KeyWrapper() {
+			@Override
+			public byte[] wrapKey(byte[] key) {
+				return client.wrapKey(KeyWrapAlgorithm.RSA_OAEP_256, key).getEncryptedKey();
+			}
+
+			@Override
+			public byte[] unwrapKey(byte[] wrappedKey) {
+				UnwrapResult result = client.unwrapKey(KeyWrapAlgorithm.RSA_OAEP_256, wrappedKey);
+				return result.getKey();
+			}
+		};
 	}
 
 	private CryptographyClient getCryptoClient(String keyId) {
@@ -149,17 +193,21 @@ public class AzureKeyValueStorage implements KeyValueStorage {
 		String oldKey = this.keyId;
 		Map<String, Object> oldconfigMap = this.configMap;
 		CryptographyClient oldCryptoClient = this.cryptoClient;
+		KeyWrapper oldKeyWrapper = this.keyWrapper;
 
 		try {
 			this.keyId = newKeyId;
 			this.cryptoClient = getCryptoClient(newKeyId);
+			this.keyWrapper = keyWrapperFor(this.cryptoClient);
 			save(configJson, configMap);
 			logger.debug("Encrypted using new KeyId");
 			return true;
 		} catch (Exception e) {
 			this.keyId = oldKey;
 			this.cryptoClient = oldCryptoClient;
-			logger.error("Exception: " + e.getMessage());
+			this.keyWrapper = oldKeyWrapper;
+			this.configMap = oldconfigMap;
+			logger.error("Changing the key failed: " + e.getClass().getSimpleName());
 		}
 		return false;
 	}
@@ -200,30 +248,96 @@ public class AzureKeyValueStorage implements KeyValueStorage {
 			} else {
 				String decryptedContent = decryptBuffer(readEncryptedJsonFile());
 				save(decryptedContent, updatedConfig);
-
 			}
 		} catch (Exception e) {
-			logger.error("Exception: " + e.getMessage());
+			logger.error("Failed to encrypt and save the KSM config: " + e.getClass().getSimpleName());
+			throw new IllegalStateException("Failed to encrypt and save the KSM config", e);
 		}
 	}
 
-	private void save(String configJson, Map<String, Object> updatedConfig) {
-		if (updatedConfig != null && updatedConfig.size() > 0) {
+	/**
+	 * Writes the config file, readable and writable by the owner only on POSIX
+	 * systems. The data goes to a temporary file in the same directory, which then
+	 * replaces the config file. If that is not possible, for example when the
+	 * config file is a mount point or its directory is read-only, the file is
+	 * written in place. A symbolic link is followed, not replaced.
+	 */
+	private void writeConfigFile(byte[] data) throws IOException {
+		Path target = Paths.get(configFileLocation).toAbsolutePath();
+		if (Files.exists(target)) {
+			target = target.toRealPath();
+		}
+		Path tmp;
+		try {
+			tmp = Files.createTempFile(target.getParent(), "ksm_", ".tmp");
+		} catch (IOException e) {
+			writeInPlace(target, data);
+			return;
+		}
+		try {
+			restrictToOwner(tmp);
+			writeAndSync(tmp, data);
 			try {
-				lastSavedConfigHash = calculateMd5(configJson);
-				String updatedConfigJson = JsonUtils.convertToString(updatedConfig);
-				updateConfigHash = calculateMd5(updatedConfigJson);
-				if (updateConfigHash != lastSavedConfigHash) {
-					lastSavedConfigHash = updateConfigHash;
-					configJson = updatedConfigJson;
-					configMap = JsonUtils.convertToMap(configJson);
-				}
-				byte[] encryptedData = encryptBuffer(configJson);
-				Files.write(Paths.get(configFileLocation), encryptedData);
-				logger.debug("KSM config saved into file success.");
-			} catch (Exception e) {
-				logger.error("Exception: " + e.getMessage());
+				Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE);
+			} catch (AtomicMoveNotSupportedException e) {
+				Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
 			}
+		} catch (IOException e) {
+			Files.deleteIfExists(tmp);
+			logger.debug("Replacing the config file failed, writing it in place: " + e.getClass().getSimpleName());
+			writeInPlace(target, data);
+		} catch (RuntimeException e) {
+			Files.deleteIfExists(tmp);
+			throw e;
+		}
+	}
+
+	private static void writeInPlace(Path target, byte[] data) throws IOException {
+		if (!Files.exists(target)) {
+			Files.createFile(target);
+		}
+		restrictToOwner(target);
+		writeAndSync(target, data);
+	}
+
+	private static void writeAndSync(Path path, byte[] data) throws IOException {
+		try (FileChannel channel = FileChannel.open(path, StandardOpenOption.WRITE,
+				StandardOpenOption.TRUNCATE_EXISTING)) {
+			ByteBuffer buffer = ByteBuffer.wrap(data);
+			while (buffer.hasRemaining()) {
+				channel.write(buffer);
+			}
+			channel.force(true);
+		}
+	}
+
+	private static void restrictToOwner(Path path) {
+		try {
+			Files.setPosixFilePermissions(path, PosixFilePermissions.fromString("rw-------"));
+		} catch (UnsupportedOperationException e) {
+			File f = path.toFile();
+			f.setReadable(false, false);
+			f.setWritable(false, false);
+			f.setReadable(true, true);
+			f.setWritable(true, true);
+		} catch (IOException e) {
+			logger.warn("Could not restrict the config file permissions: " + e.getClass().getSimpleName());
+		}
+	}
+
+	private void save(String configJson, Map<String, Object> updatedConfig) throws Exception {
+		if (updatedConfig != null && updatedConfig.size() > 0) {
+			lastSavedConfigHash = calculateMd5(configJson);
+			String updatedConfigJson = JsonUtils.convertToString(updatedConfig);
+			updateConfigHash = calculateMd5(updatedConfigJson);
+			if (updateConfigHash != lastSavedConfigHash) {
+				lastSavedConfigHash = updateConfigHash;
+				configJson = updatedConfigJson;
+				configMap = JsonUtils.convertToMap(configJson);
+			}
+			byte[] encryptedData = encryptBuffer(configJson);
+			writeConfigFile(encryptedData);
+			logger.debug("KSM config saved into file success.");
 		}
 	}
 
@@ -243,7 +357,7 @@ public class AzureKeyValueStorage implements KeyValueStorage {
 			if (autosave) {
 				Path path = Paths.get(configFileLocation);
 				if (Files.exists(path)) {
-					Files.write(path, decryptedContent.getBytes(StandardCharsets.UTF_8));
+					writeConfigFile(decryptedContent.getBytes(StandardCharsets.UTF_8));
 					logger.info("Decrypted KSM config saved into file success.");
 				}
 			}
@@ -288,39 +402,47 @@ public class AzureKeyValueStorage implements KeyValueStorage {
 	 * @throws InvalidKeyException
 	 * @throws InvalidKeySpecException
 	 */
-	private Cipher getGCMCipher(int mode, byte[] iv, byte[] key)
+	private Cipher getGCMCipher(int mode, byte[] iv, byte[] key, int tagLengthBits)
 			throws NoSuchPaddingException, NoSuchAlgorithmException,
 			InvalidAlgorithmParameterException, InvalidKeyException, InvalidKeySpecException {
 
 		Cipher cipher = Cipher.getInstance(Constants.AES_GCM);
-		GCMParameterSpec gcmParameterSpec = new GCMParameterSpec(Constants.GCM_TAG_LENGTH, iv);
+		GCMParameterSpec gcmParameterSpec = new GCMParameterSpec(tagLengthBits, iv);
 		SecretKeySpec keySpec = new SecretKeySpec(key, Constants.AES);
 		cipher.init(mode, keySpec, gcmParameterSpec);
 		return cipher;
 	}
 
+	private static byte[] randomBytes(int length) {
+		byte[] bytes = new byte[length];
+		RANDOM.nextBytes(bytes);
+		return bytes;
+	}
+
 	/**
-	 * Azure keyvault supports symmetric keys on Managed HSM only
-	 * generate and wrap temp AES (GCM) 256-bit keys
+	 * Azure Key Vault supports symmetric keys on Managed HSM only, so the config
+	 * is encrypted with a new random AES-256-GCM data key, which the master key
+	 * wraps. The blob is: header, wrapped key, nonce, tag, ciphertext.
 	 * 
 	 * @param message
 	 * @return
 	 * @throws Exception
 	 */
 	private byte[] encryptBuffer(String message) throws Exception {
+		byte[] key = randomBytes(Constants.KEY_SIZE);
+		byte[] nonce = randomBytes(Constants.GCM_NONCE_SIZE);
+		Cipher cipher = getGCMCipher(Cipher.ENCRYPT_MODE, nonce, key, Constants.GCM_TAG_LENGTH);
+		byte[] sealed = cipher.doFinal(message.getBytes(StandardCharsets.UTF_8));
+		int tagSize = Constants.GCM_TAG_LENGTH / 8;
+		byte[] ciphertext = Arrays.copyOfRange(sealed, 0, sealed.length - tagSize);
+		byte[] tag = Arrays.copyOfRange(sealed, sealed.length - tagSize, sealed.length);
 
-		byte[] nance = new byte[Constants.BLOCK_SIZE];
-		byte[] key = new byte[Constants.KEY_SIZE];
-		Cipher cipher = getGCMCipher(Cipher.ENCRYPT_MODE, key, nance);
-		byte[] ciphertext = cipher.doFinal(message.getBytes());
-
-		byte[] tag = cipher.getIV();
-		byte[] encryptedKey = cryptoClient.wrapKey(KeyWrapAlgorithm.RSA_OAEP_256, key).getEncryptedKey();
+		byte[] encryptedKey = keyWrapper.wrapKey(key);
 
 		ByteArrayOutputStream blob = new ByteArrayOutputStream();
 		blob.write(Constants.BLOB_HEADER);
 		writeLengthPrefixed(blob, encryptedKey);
-		writeLengthPrefixed(blob, nance);
+		writeLengthPrefixed(blob, nonce);
 		writeLengthPrefixed(blob, tag);
 		writeLengthPrefixed(blob, ciphertext);
 		return blob.toByteArray();
@@ -345,14 +467,17 @@ public class AzureKeyValueStorage implements KeyValueStorage {
 		byte[] nonce = readLengthPrefixed(blobInputStream);
 		byte[] tag = readLengthPrefixed(blobInputStream);
 		byte[] ciphertext = readLengthPrefixed(blobInputStream);
+		if (tag.length != Constants.GCM_TAG_LENGTH / 8) {
+			throw new IllegalArgumentException("Invalid blob: unexpected tag length");
+		}
 
-		// Decrypt the AES key using RSA (unwrap the key)
-		UnwrapResult unwrapResult = cryptoClient.unwrapKey(KeyWrapAlgorithm.RSA_OAEP_256, encryptedKey);
-		byte[] key = unwrapResult.getKey();
+		byte[] key = keyWrapper.unwrapKey(encryptedKey);
 
-		Cipher cipher = getGCMCipher(Cipher.DECRYPT_MODE, key, nonce);
-
-		byte[] decryptedMessage = cipher.doFinal(ciphertext);
+		Cipher cipher = getGCMCipher(Cipher.DECRYPT_MODE, nonce, key, Constants.GCM_TAG_LENGTH);
+		byte[] sealed = new byte[ciphertext.length + tag.length];
+		System.arraycopy(ciphertext, 0, sealed, 0, ciphertext.length);
+		System.arraycopy(tag, 0, sealed, ciphertext.length, tag.length);
+		byte[] decryptedMessage = cipher.doFinal(sealed);
 		return new String(decryptedMessage, StandardCharsets.UTF_8);
 	}
 
@@ -376,7 +501,7 @@ public class AzureKeyValueStorage implements KeyValueStorage {
 	private void createConfigFileIfMissing() throws Exception {
 		Path path = Paths.get(configFileLocation);
 		if (!Files.exists(path)) {
-			Files.write(path, encryptBuffer("{}"));
+			writeConfigFile(encryptBuffer("{}"));
 		}
 	}
 
@@ -466,21 +591,12 @@ public class AzureKeyValueStorage implements KeyValueStorage {
 		saveConfig(configMap);
 	}
 
+	/**
+	 * Returns the config file location only. The config itself is not included.
+	 */
 	@Override
 	public String toString() {
-		if (configMap.isEmpty()) {
-			try {
-				loadConfig();
-			} catch (Exception e) {
-				logger.error("Failed to load config file.", e);
-			}
-		}
-		try {
-			return JsonUtils.convertToString(configMap);
-		} catch (JsonProcessingException e) {
-			logger.error("Exception: " + e.getMessage());
-		}
-		return null;
+		return "AzureKeyValueStorage{configFileLocation=" + configFileLocation + "}";
 	}
 
 }

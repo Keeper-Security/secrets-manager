@@ -40,7 +40,10 @@ public class Constants {
 	/**
 	 * The tag length (in bits) used for GCM authentication.
 	 */
-	public static final int GCM_TAG_LENGTH = 96;
+	public static final int GCM_TAG_LENGTH = 128;
+
+	/** Nonce size for GCM mode, in bytes. */
+	public static final int GCM_NONCE_SIZE = 12;
 
 	/**
 	 * The environment variable key for the configuration file location.
