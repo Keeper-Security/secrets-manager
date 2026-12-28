@@ -64,6 +64,9 @@ public class Constants {
 	/**
 	 * Constant representing the GCM tag length in bits.
 	 */
-	public static final int GCM_TAG_LENGTH = 96;
+	public static final int GCM_TAG_LENGTH = 128;
+
+	/** Nonce size for GCM mode, in bytes. */
+	public static final int GCM_NONCE_SIZE = 12;
 
 }

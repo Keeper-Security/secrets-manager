@@ -154,3 +154,13 @@ public class Test {
     }
 }
 ```
+
+# Change Log
+
+## 1.0.0
+- KSM-2125 - Asymmetric (RSA) keys: each save encrypts the config with a new random AES-256-GCM key and nonce, and the data key is wrapped with the OCI key. Symmetric keys encrypt the config directly with OCI KMS.
+- KSM-2125 - `toString()` returns the config file location only, not the config. JSON parse errors are logged without their content.
+- KSM-2125 - A failure to encrypt or save the config throws `IllegalStateException` instead of only being logged. This includes encrypting a plain JSON config when the storage is created.
+- KSM-2125 - On Linux and macOS, the config file is readable and writable by the owner only. The file is written to a temporary file that replaces it, or in place when the config file is a mount point or its directory is read-only. A symbolic link is followed. On Windows, the file keeps the permissions of its directory.
+- Use core 18.0.0 as a compile-scope dependency, Jackson 2.23.1 and bc-fips 2.1.3. The library no longer ships a `logback.xml`.
+- Build with Gradle 8.14.8 on Java 17. The library supports Java 8 and later.

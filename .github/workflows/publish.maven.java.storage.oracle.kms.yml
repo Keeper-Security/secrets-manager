@@ -15,6 +15,6 @@ jobs:
       working-directory: ./sdk/java/storage/keeper_secrets_manager_storage_oracle_kms
       project-name: keeper-secrets-manager-java-storage-oracle-kms
       project-title: Keeper Secrets Manager Oracle KMS Storage
-      java-version: '8'
+      java-version: '17'
       publish: ${{ github.event.inputs.publish == 'true' }}
     secrets: inherit
