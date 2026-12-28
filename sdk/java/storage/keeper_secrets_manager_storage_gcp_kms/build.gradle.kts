@@ -1,6 +1,5 @@
 import org.gradle.api.publish.maven.MavenPublication
 import org.gradle.kotlin.dsl.`maven-publish`
-import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 group = "com.keepersecurity.secrets-manager"
 
@@ -9,10 +8,9 @@ version = "1.1.0"
 
 plugins {
     `java-library`
-    kotlin("jvm") version "2.0.20"
-    kotlin("plugin.serialization") version "2.0.20"
     `maven-publish`
-    id("org.jreleaser") version "1.18.0"
+    id("org.jreleaser") version "1.27.0"
+    id("org.cyclonedx.bom") version "3.6.1"
 }
 
 java {
@@ -28,11 +26,6 @@ tasks.withType<JavaCompile>().configureEach {
     })
 }
 
-tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach {
-    compilerOptions {
-        jvmTarget.set(JvmTarget.JVM_1_8)
-    }
-}
 
 repositories {
     // Use Maven Central for resolving dependencies.
@@ -41,15 +34,16 @@ repositories {
 
 dependencies {
     // Core Keeper Secrets Manager dependency
-    implementation("com.keepersecurity.secrets-manager:core:17.0.0")
+    // api: GcpKeyValueStorage implements core's KeyValueStorage, so consumers compile against core
+    api("com.keepersecurity.secrets-manager:core:18.0.0")
     
     // Google Cloud KMS dependencies
     implementation("com.google.cloud:google-cloud-kms:2.62.0")
     implementation("com.google.auth:google-auth-library-oauth2-http:1.33.1")
     
     // JSON processing
-    implementation("com.fasterxml.jackson.core:jackson-databind:2.18.2")
-    implementation("com.fasterxml.jackson.core:jackson-core:2.18.2")
+    implementation("com.fasterxml.jackson.core:jackson-databind:2.23.1")
+    implementation("com.fasterxml.jackson.core:jackson-core:2.23.1")
     
     // Logging - Only API for library consumers
     implementation("org.slf4j:slf4j-api:1.7.32") {
@@ -161,7 +155,25 @@ tasks.javadoc {
     }
 }
 
+val testJavaVersion = providers.gradleProperty("testJavaVersion")
+    .map { JavaLanguageVersion.of(it.toInt()) }
+    .orElse(JavaLanguageVersion.of(8))
+
 tasks.named<Test>("test") {
     // Use JUnit Platform for unit tests.
     useJUnitPlatform()
+    javaLauncher.set(javaToolchains.launcherFor {
+        languageVersion.set(testJavaVersion)
+    })
+}
+
+tasks.named<org.cyclonedx.gradle.CyclonedxDirectTask>("cyclonedxDirectBom") {
+    includeConfigs.set(listOf("runtimeClasspath"))
+    includeBuildEnvironment.set(false)
+    failOnUnresolvedDependencies.set(true)
+    componentName.set("keeper-secrets-manager-storage-gcp-kms")
+}
+
+tasks.named<org.cyclonedx.gradle.CyclonedxAggregateTask>("cyclonedxBom") {
+    componentName.set("keeper-secrets-manager-storage-gcp-kms")
 }

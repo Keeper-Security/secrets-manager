@@ -49,7 +49,13 @@ public class Constants {
 	public static final String AES = "AES";
 
 	/** Tag length for GCM mode, in bits. */
-	public static final int GCM_TAG_LENGTH = 96;
+	public static final int GCM_TAG_LENGTH = 128;
+
+	/** Tag length, in bits, of config files written by version 1.0.0. */
+	public static final int LEGACY_GCM_TAG_LENGTH = 96;
+
+	/** Nonce size for GCM mode, in bytes. */
+	public static final int GCM_NONCE_SIZE = 12;
 
 	/** Add Additional Authenticate Data in bytes. */
 	public static final byte[] additionalAuthenticatedData = "KeeperSecurity".getBytes();
