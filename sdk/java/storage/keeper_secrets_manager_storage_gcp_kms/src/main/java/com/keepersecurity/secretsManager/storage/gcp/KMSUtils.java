@@ -360,7 +360,6 @@ public class KMSUtils {
 					response.append(line.trim());
 				}
 				String responseJson = response.toString();
-				logger.debug("Response JSON: " + responseJson);
 				JsonObject jsonObject = JsonParser.parseString(responseJson).getAsJsonObject();
 				String ciphertext = jsonObject.get("ciphertext").getAsString();
 				String initializeVector = jsonObject.get("initializationVector").getAsString();
@@ -433,7 +432,6 @@ public class KMSUtils {
 				}
 
 				String responseJson = response.toString();
-				logger.debug("Response JSON: " + responseJson);
 				JsonObject jsonObject = JsonParser.parseString(responseJson).getAsJsonObject();
 				String plaintext = jsonObject.get("plaintext").getAsString();
 				return Base64.getDecoder().decode(plaintext);

@@ -233,3 +233,18 @@ public class Test {
 }
 			
 ```
+
+# Change Log
+
+## 1.1.0
+- KSM-1506 - Fix the data key encryption for asymmetric (RSA) and raw symmetric KMS keys. Each save now uses a new random AES-256-GCM key and nonce. Config files written by 1.0.0 are still read and are re-encrypted in the new format when they are loaded. After that, version 1.0.0 can no longer read them. Symmetric KMS keys are not affected.
+- KSM-1506 - Stop printing the encrypted config to standard output.
+- KSM-1462 - Stop logging raw KMS encrypt and decrypt responses at debug level.
+- KSM-2035 - `toString()` returns the config file location only, not the config.
+- KSM-1504 - A failure to encrypt or save the config now throws `IllegalStateException` instead of only being logged. This includes encrypting a plain JSON config when the storage is created, so the service account needs encrypt permission on the key (and, for RSA keys, permission to read the public key).
+- KSM-1472 - On Linux and macOS, write the config file readable and writable by the owner only. The file is written to a temporary file that replaces it, or in place when the config file is a mount point or its directory is read-only. A symbolic link is followed. An existing file gets the new permissions the next time it is saved. On Windows, the file keeps the permissions of its directory.
+- Update the core dependency to 18.0.0 and Jackson to 2.23.1. Core is now a compile-scope dependency, because `GcpKeyValueStorage` implements its `KeyValueStorage` interface.
+- Build with Gradle 8.14.8 on Java 17. The library still supports Java 8 and later.
+
+## 1.0.0
+- Initial release.
