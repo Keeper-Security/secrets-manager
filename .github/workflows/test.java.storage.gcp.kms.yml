@@ -74,6 +74,13 @@ jobs:
         # full dependency graph over the network.
         cache-read-only: ${{ github.event_name != 'push' }}
 
+    - name: Mount a small file system for the full-disk tests
+      if: runner.os == 'Linux' && matrix.java-version == '8'
+      run: |
+        sudo mkdir -p /mnt/ksm-small
+        sudo mount -t tmpfs -o size=256k,mode=1777 tmpfs /mnt/ksm-small
+        echo "KSM_TEST_SMALL_FS=/mnt/ksm-small" >> "$GITHUB_ENV"
+
     - name: Build and Test
       shell: bash
       run: |
