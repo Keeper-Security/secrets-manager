@@ -141,7 +141,7 @@ jobs:
         run: ./gradlew cyclonedxBom --no-daemon
 
       - name: Publish SBOM to Manifest
-        uses: manifest-cyber/manifest-github-action@a90e8d22cb1a607317ec76cc9c53f61769c06213 # v1.6.0
+        uses: manifest-cyber/manifest-github-action@c5845842338a90c1addac971c519d7b04eabc6d6 # main, Node 24 (no release after v1.6.0)
         with:
           apiKey: ${{ secrets.MANIFEST_TOKEN }}
           bomFilePath: ${{ inputs.working-directory }}/build/reports/cyclonedx/bom.json

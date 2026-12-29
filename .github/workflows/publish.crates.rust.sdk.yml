@@ -173,7 +173,7 @@ jobs:
           jq '.metadata.component.name' rust-sdk-sbom.json
 
       - name: Publish SBOM to Manifest Cyber
-        uses: manifest-cyber/manifest-github-action@9aa4e84c80e6d232c3f49506a17f0ff1151e6896 # main
+        uses: manifest-cyber/manifest-github-action@c5845842338a90c1addac971c519d7b04eabc6d6 # main, Node 24 (no release after v1.6.0)
         with:
           apiKey: ${{ secrets.MANIFEST_TOKEN }}
           bomFilePath: ./sdk/rust/rust-sdk-sbom.json
