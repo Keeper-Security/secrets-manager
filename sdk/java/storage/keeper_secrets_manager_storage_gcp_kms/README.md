@@ -233,3 +233,36 @@ public class Test {
 }
 			
 ```
+
+# Windows
+
+On Windows, the owner-only file mode from the change log (KSM-1472) does not apply. A new config file gets the access list of its directory. A save replaces the config file with a new file, so an access list that was set on the config file itself is replaced by the access list of the directory. Limit access on the directory instead. For example, to allow only the account that runs your application, SYSTEM, and Administrators, run this once in an elevated PowerShell:
+
+```powershell
+$account = "DOMAIN\app-account"
+New-Item -ItemType Directory -Path C:\keeper\config | Out-Null
+icacls C:\keeper\config /inheritance:r /grant:r "${account}:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"
+```
+
+`*S-1-5-18` is SYSTEM and `*S-1-5-32-544` is Administrators. Then put the config file in that directory, for example `C:\keeper\config\client-config.json`.
+
+# Change Log
+
+## 1.1.0
+- KSM-1506 - Fix the data key encryption for asymmetric (RSA) and raw symmetric KMS keys. Each save now uses a new random AES-256-GCM key and nonce. Config files written by 1.0.0 are still read and are re-encrypted in the new format when they are loaded. After that, version 1.0.0 can no longer read them. A 1.0.0 file that is not writable is read but not re-encrypted, and the storage logs a warning. Make the file writable for the first load, or create a new config with 1.1.0. Symmetric KMS keys are not affected.
+- KSM-1506 - Stop printing the encrypted config to standard output.
+- KSM-1462 - Stop logging raw KMS encrypt and decrypt responses at debug level.
+- KSM-2035 - `toString()` returns the config file location only, not the config.
+- KSM-1504 - A failure to encrypt or save the config now throws `IllegalStateException` instead of only being logged. This includes encrypting a plain JSON config when the storage is created. The service account therefore needs encrypt permission for symmetric and raw symmetric keys, and permission to read the public key for RSA keys, because RSA encryption runs locally. On a read-only file system, a plain JSON config now makes the constructor throw. An encrypted config still loads there, but a later save throws. For a Kubernetes Secret volume, see KSM-1549.
+- KSM-1472 - On Linux and macOS, write the config file readable and writable by the owner only. The data goes to a temporary file in the same directory, which then replaces the config file. An existing file gets the new permissions at the next save, if the group and other users do not have write access to it. On Windows, see [Windows](#windows).
+- KSM-1503 - If a save cannot complete, the config file does not change and the save throws. This can occur on a full disk, in a read-only directory, or when the config file is a mount point. On Windows, it can also occur when another program has the config file open. If the application saves the config in a container, mount a writable directory that contains the config file. Do not mount the config file itself. A config file that is not writable does not change, and the save throws. A read-only config must also be updated when the Keeper server key changes. The storage cannot save the new key ID, so the first `getSecrets` call in each new process throws until the config file contains it.
+- KSM-1549 - The storage refuses a config file that is a symbolic link, also when the link target does not exist. It also refuses a config path that is not a regular file, for example a directory. On Linux and macOS, the user that runs the application, or root, must own the config file. The group and other users must not have write access to it. Version 1.0.0 created the file with the mode from the umask, for example `664`. Before you upgrade, run `chmod 600` on the file as the user that runs the application. Some file systems, such as a Windows drive in WSL, can show every file as writable by all users. Keep the config file on a different file system. A Kubernetes Secret or ConfigMap volume supplies each file as a symbolic link. To read the config from such a volume, mount the config file with `subPath`. Such a file is read-only, so it must contain an encrypted config. A save to it throws. For example, an application that runs as root in a container refuses a config file that a host user owns. Run `chown` on the file so that the user that runs the application owns it.
+- KSM-1551 - An empty config file, or a config file with only the JSON value `null`, makes the storage throw. The storage does not change the file. Restore the file from a backup, or delete it to create a new configuration.
+- KSM-1505 - Compare the config hashes by value when the storage saves the config.
+- KSM-856 - Close the GCP credentials file after the storage reads it.
+- Update the core dependency to 18.0.0, Jackson to 2.23.1, google-cloud-kms to 2.109.0 and google-auth-library-oauth2-http to 1.61.0. This also updates Guava to 33.8.0 and gRPC to 1.85.1. Core is now a compile-scope dependency, because `GcpKeyValueStorage` implements its `KeyValueStorage` interface.
+- KSM-1272 - Update slf4j-api to 1.7.36 and JUnit to 5.14.5. Remove an unused Gradle version catalog, and the unused Mockito and Logback test dependencies.
+- Build with Gradle 8.14.8 on Java 17. The library still supports Java 8 and later.
+
+## 1.0.0
+- Initial release.

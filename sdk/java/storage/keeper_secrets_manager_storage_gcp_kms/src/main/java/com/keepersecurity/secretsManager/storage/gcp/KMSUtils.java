@@ -15,6 +15,7 @@ package com.keepersecurity.secretsManager.storage.gcp;
 import java.io.BufferedReader;
 import java.io.FileInputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.StringReader;
 import java.net.HttpURLConnection;
@@ -101,8 +102,10 @@ public class KMSUtils {
 				kmsClient = KeyManagementServiceClient.create();
 			} else {
 				// Load the credentials from the JSON key file
-				GoogleCredentials credentials = GoogleCredentials
-						.fromStream(new FileInputStream(sessionConfig.getCredentialsPath()));
+				GoogleCredentials credentials;
+				try (InputStream credentialsStream = new FileInputStream(sessionConfig.getCredentialsPath())) {
+					credentials = GoogleCredentials.fromStream(credentialsStream);
+				}
 
 				// Create the KeyManagementServiceSettings using the credentials
 				KeyManagementServiceSettings kmsSettings = KeyManagementServiceSettings.newBuilder()
@@ -360,7 +363,6 @@ public class KMSUtils {
 					response.append(line.trim());
 				}
 				String responseJson = response.toString();
-				logger.debug("Response JSON: " + responseJson);
 				JsonObject jsonObject = JsonParser.parseString(responseJson).getAsJsonObject();
 				String ciphertext = jsonObject.get("ciphertext").getAsString();
 				String initializeVector = jsonObject.get("initializationVector").getAsString();
@@ -433,7 +435,6 @@ public class KMSUtils {
 				}
 
 				String responseJson = response.toString();
-				logger.debug("Response JSON: " + responseJson);
 				JsonObject jsonObject = JsonParser.parseString(responseJson).getAsJsonObject();
 				String plaintext = jsonObject.get("plaintext").getAsString();
 				return Base64.getDecoder().decode(plaintext);

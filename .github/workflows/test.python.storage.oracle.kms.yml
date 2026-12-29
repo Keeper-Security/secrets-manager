@@ -8,7 +8,9 @@ on:
       - 'sdk/python/storage/keeper_secrets_manager_storage_oracle_kms/**'
       - '.github/workflows/test.python.storage.oracle.kms.yml'
   pull_request:
-    branches: [ master ]
+    branches:
+      - master
+      - 'release/storage/python/oracle-kms/**'
     paths:
       - 'sdk/python/storage/keeper_secrets_manager_storage_oracle_kms/**'
       - '.github/workflows/test.python.storage.oracle.kms.yml'
@@ -19,8 +21,11 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    # ubuntu-latest (26.04) has no Python 3.9, which these packages still support.
+    runs-on: ubuntu-24.04
     strategy:
+      # One Python version must not cancel the others.
+      fail-fast: false
       matrix:
         python-version: ["3.9", "3.10", "3.11", "3.12", "3.13"]
     defaults:

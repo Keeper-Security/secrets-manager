@@ -1,18 +1,16 @@
 import org.gradle.api.publish.maven.MavenPublication
 import org.gradle.kotlin.dsl.`maven-publish`
-import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 group = "com.keepersecurity.secrets-manager"
 
 // During publishing, If version ends with '-SNAPSHOT' then it will be published to Maven snapshot repository
-version = "1.0.0"
+version = "1.1.0"
 
 plugins {
     `java-library`
-    kotlin("jvm") version "2.0.20"
-    kotlin("plugin.serialization") version "2.0.20"
     `maven-publish`
-    id("org.jreleaser") version "1.18.0"
+    id("org.jreleaser") version "1.27.0"
+    id("org.cyclonedx.bom") version "3.6.1"
 }
 
 java {
@@ -28,11 +26,6 @@ tasks.withType<JavaCompile>().configureEach {
     })
 }
 
-tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach {
-    compilerOptions {
-        jvmTarget.set(JvmTarget.JVM_1_8)
-    }
-}
 
 repositories {
     // Use Maven Central for resolving dependencies.
@@ -41,31 +34,27 @@ repositories {
 
 dependencies {
     // Core Keeper Secrets Manager dependency
-    implementation("com.keepersecurity.secrets-manager:core:17.0.0")
+    // api: GcpKeyValueStorage implements core's KeyValueStorage, so consumers compile against core
+    api("com.keepersecurity.secrets-manager:core:18.0.0")
     
     // Google Cloud KMS dependencies
-    implementation("com.google.cloud:google-cloud-kms:2.62.0")
-    implementation("com.google.auth:google-auth-library-oauth2-http:1.33.1")
+    implementation("com.google.cloud:google-cloud-kms:2.109.0")
+    implementation("com.google.auth:google-auth-library-oauth2-http:1.61.0")
     
     // JSON processing
-    implementation("com.fasterxml.jackson.core:jackson-databind:2.18.2")
-    implementation("com.fasterxml.jackson.core:jackson-core:2.18.2")
+    implementation("com.fasterxml.jackson.core:jackson-databind:2.23.1")
+    implementation("com.fasterxml.jackson.core:jackson-core:2.23.1")
     
     // Logging - Only API for library consumers
-    implementation("org.slf4j:slf4j-api:1.7.32") {
+    implementation("org.slf4j:slf4j-api:1.7.36") {
         exclude("org.slf4j:slf4j-log4j12")
     }
-    
-    // Test dependencies
-    testImplementation("org.junit.jupiter:junit-jupiter:5.10.2")
-    testImplementation("org.junit.jupiter:junit-jupiter-api:5.10.2")
-    testImplementation("org.junit.jupiter:junit-jupiter-engine:5.10.2")
-    testImplementation("org.mockito:mockito-core:5.8.0")
-    testImplementation("org.mockito:mockito-junit-jupiter:5.8.0")
-    
-    // Logging implementation for tests only
-    testImplementation("ch.qos.logback:logback-classic:1.2.6")
-    testImplementation("ch.qos.logback:logback-core:1.2.6")
+
+    // Test dependencies. Stay on JUnit 5: JUnit 6 needs Java 17, and the tests also run on Java 8.
+    testImplementation("org.junit.jupiter:junit-jupiter:5.14.5")
+    testImplementation("org.junit.jupiter:junit-jupiter-api:5.14.5")
+    testImplementation("org.junit.jupiter:junit-jupiter-engine:5.14.5")
+    testRuntimeOnly("org.junit.platform:junit-platform-launcher:1.14.5")
 }
 
 tasks.jar {
@@ -161,7 +150,30 @@ tasks.javadoc {
     }
 }
 
+val testJavaVersion = providers.gradleProperty("testJavaVersion")
+    .map { JavaLanguageVersion.of(it.toInt()) }
+    .orElse(JavaLanguageVersion.of(8))
+
 tasks.named<Test>("test") {
     // Use JUnit Platform for unit tests.
     useJUnitPlatform()
+    javaLauncher.set(javaToolchains.launcherFor {
+        languageVersion.set(testJavaVersion)
+    })
+    // Show skipped and failed tests in the build log, so a skip is visible in CI.
+    testLogging {
+        events("skipped", "failed")
+        exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+    }
+}
+
+tasks.named<org.cyclonedx.gradle.CyclonedxDirectTask>("cyclonedxDirectBom") {
+    includeConfigs.set(listOf("runtimeClasspath"))
+    includeBuildEnvironment.set(false)
+    failOnUnresolvedDependencies.set(true)
+    componentName.set("keeper-secrets-manager-storage-gcp-kms")
+}
+
+tasks.named<org.cyclonedx.gradle.CyclonedxAggregateTask>("cyclonedxBom") {
+    componentName.set("keeper-secrets-manager-storage-gcp-kms")
 }
