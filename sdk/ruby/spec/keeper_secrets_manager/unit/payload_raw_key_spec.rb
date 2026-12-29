@@ -178,7 +178,7 @@ RSpec.describe KeeperSecretsManager::Core::SecretsManager, 'write payloads carry
 
     expect(sm.update_secret(record)).to be(true)
 
-    expect(sent.map(&:first)).to include('finalize_secret_update')
+    expect(sent.map(&:first)).not_to include('finalize_secret_update')
     expect_clean_payloads('update_secret')
   end
 

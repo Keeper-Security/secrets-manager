@@ -15,6 +15,7 @@ For more information see our official documentation page https://docs.keeper.io/
 - KSM-1892 - `update_folder` keeps the other folder data, such as the color, when it renames a classic subfolder. It reads the folders again when the data is missing, and raises an error without sending an update if the data stays missing.
 - KSM-1686 - `get_folders` and `get_secrets` read the name of a top-level folder that is encrypted with AES-GCM, including a name that the server zero-padded to 255 bytes, and set `use_gcm` on the folder. A top-level folder with AES-CBC data reads as before.
 - KSM-1046 - `get_folders` now works as the first call on a newly bound application. After the bind reply it sends one more request, so a write right after that first call (for example `create_secret` in a classic folder) succeeds.
+- KSM-2016 - **BREAKING**: `update_secret` no longer accepts `transaction_type:` and no longer calls `complete_transaction`. See [Update transactions](#update-transactions).
 - KSM-2017 - **BREAKING**: `Utils.generate_password` defaults to `length: 32`, a count of `0` now excludes that group, and counts above `length` no longer raise. The default special characters change, so pass `special_characterset:` for a custom set or `length: 64` for the old default length.
 - KSM-2111 - **BREAKING**: The disk cache now uses a private directory. See [Disaster recovery cache](#disaster-recovery-cache).
 - KSM-1350 - **BREAKING**: The disk cache uses a new format. See [Disaster recovery cache](#disaster-recovery-cache).
@@ -78,7 +79,7 @@ password = record.password
 
 ## Update transactions
 
-`update_secret_with_options` and `save_with_options` apply updates without a transaction type by default. To stage an update, set `transaction_type: 'general'` in `UpdateOptions`. Call `complete_transaction` to finalize the staged update. `update_secret` still stages and finalizes the update for you by default.
+`update_secret(record)` applies the update immediately. `update_secret_with_options` and `save_with_options` also apply updates immediately, unless the caller sets `transaction_type` in `UpdateOptions`. To stage an update, pass `transaction_type:` to `save`, or set it in `UpdateOptions` for `update_secret_with_options`. Then call `complete_transaction(record_uid)` to finalize the staged update, or `complete_transaction(record_uid, rollback: true)` to roll it back. The transaction type is `'general'` or `'rotation'`.
 
 ## Disaster recovery cache
 
