@@ -163,14 +163,10 @@ ruby 01_quick_start.rb
 ## Advanced Topics
 
 ### Disaster Recovery Caching
-The SDK includes built-in disaster recovery caching via `CachingPostFunction`:
-- **Automatic failover**: Uses cached data when network is unavailable
-- **Zero configuration**: Just enable the feature
-- **Encrypted cache**: Cached data remains secure
-- **Production-ready**: Network-first with automatic fallback
+Use `CachingPostFunction` to enable the disaster recovery cache.
+See [Disaster recovery cache](../../sdk/ruby/README.md#disaster-recovery-cache) for setup and the cache location.
 
 ```ruby
-# Recommended for production applications
 secrets_manager = KeeperSecretsManager.from_file(
   'keeper_config.json',
   custom_post_function: KeeperSecretsManager::CachingPostFunction

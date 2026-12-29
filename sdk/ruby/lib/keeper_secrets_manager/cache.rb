@@ -1,52 +1,171 @@
-require 'fileutils'
+require 'tempfile'
 require 'uri'
 
 module KeeperSecretsManager
   # File-based caching for disaster recovery
   # Stores encrypted API responses to allow offline access when network is unavailable
   class Cache
-    # Default cache file location - can be overridden with KSM_CACHE_DIR environment variable.
-    # An empty or blank KSM_CACHE_DIR counts as not set.
     def self.cache_file_path
-      cache_dir = ENV['KSM_CACHE_DIR']
-      cache_dir = '.' if cache_dir.nil? || cache_dir.strip.empty?
-      File.join(cache_dir, 'ksm_cache.bin')
+      File.join(cache_directory_override || default_cache_directory, 'ksm_cache.bin')
     end
 
-    # Save encrypted cache data (transmission key + encrypted response).
-    # The file is owner-only (0600). A rewrite also narrows a file that has a wider mode.
     def self.save_cache(data)
-      File.open(cache_file_path, File::WRONLY | File::CREAT | File::TRUNC | File::BINARY, 0o600) do |file|
+      path = safe_cache_path(create_directory: true)
+      return unless path
+
+      Tempfile.create('ksm-cache-', File.dirname(path), binmode: true) do |file|
         file.chmod(0o600)
-        file.write(data)
+        written = file.write(data)
+        file.flush
+        file.fsync
+        file.close
+        File.rename(file.path, path)
+        written
       end
-    rescue StandardError => e
-      # Silently fail on cache write errors (don't break the app)
-      warn "Failed to write cache: #{e.message}" if ENV['KSM_DEBUG']
+    rescue SystemCallError, IOError, ArgumentError, EncodingError => e
+      warn_cache_error('write', e)
     end
 
-    # Load encrypted cache data
     def self.get_cached_data
-      return nil unless File.exist?(cache_file_path)
-
-      File.open(cache_file_path, 'rb', &:read)
-    rescue StandardError => e
-      # Silently fail on cache read errors
-      warn "Failed to read cache: #{e.message}" if ENV['KSM_DEBUG']
+      with_cache_file(&:read)
+    rescue Errno::ENOENT
+      nil
+    rescue SystemCallError, IOError, ArgumentError, EncodingError => e
+      warn_cache_error('read', e)
       nil
     end
 
-    # Remove cache file
     def self.clear_cache
-      File.delete(cache_file_path) if File.exist?(cache_file_path)
-    rescue StandardError => e
-      warn "Failed to delete cache: #{e.message}" if ENV['KSM_DEBUG']
+      path = safe_cache_path
+      File.delete(path) if path
+    rescue Errno::ENOENT
+      nil
+    rescue SystemCallError, IOError, ArgumentError, EncodingError => e
+      warn_cache_error('delete', e)
     end
 
-    # Check if cache file exists
     def self.cache_exists?
-      File.exist?(cache_file_path)
+      with_cache_file { true } == true
+    rescue SystemCallError, IOError, ArgumentError, EncodingError
+      false
     end
+
+    def self.cache_directory_override
+      directory = ENV['KSM_CACHE_DIR']
+      # The value can hold bytes that are not valid text, so check it as bytes.
+      directory unless directory.nil? || directory.b.strip.empty?
+    end
+    private_class_method :cache_directory_override
+
+    def self.default_cache_directory
+      File.join(Dir.home, '.ksm-ruby-cache')
+    end
+    private_class_method :default_cache_directory
+
+    def self.cache_io_supported?
+      File::ALT_SEPARATOR.nil? && File.const_defined?(:NOFOLLOW) && File.const_defined?(:NONBLOCK)
+    end
+    private_class_method :cache_io_supported?
+
+    def self.safe_cache_path(create_directory: false)
+      return skip_cache('this platform does not support the cache file checks') unless cache_io_supported?
+
+      path = File.expand_path(cache_file_path)
+      directory = File.dirname(path)
+      parent = File.realpath(File.dirname(directory))
+      return unless trusted_directory_tree?(parent)
+
+      resolved_directory = File.join(parent, File.basename(directory))
+      create = create_directory && !cache_directory_override && directory == File.expand_path(default_cache_directory)
+      stat = cache_directory_stat(resolved_directory, create)
+      unless stat.directory? && stat.owned? && (stat.mode & 0o077).zero?
+        return skip_cache("#{directory} must be a directory with mode 0700 that the process user owns")
+      end
+
+      File.join(resolved_directory, File.basename(path))
+    end
+    private_class_method :safe_cache_path
+
+    def self.cache_directory_stat(directory, create)
+      File.lstat(directory)
+    rescue Errno::ENOENT
+      raise unless create
+
+      begin
+        Dir.mkdir(directory, 0o700)
+      rescue Errno::EEXIST
+        # Another writer can create the directory first.
+      end
+      File.lstat(directory)
+    end
+    private_class_method :cache_directory_stat
+
+    def self.trusted_directory_tree?(directory)
+      ancestors = [directory]
+      while (parent = File.dirname(ancestors.last)) != ancestors.last
+        ancestors << parent
+      end
+
+      ancestors.reverse_each.all? do |path|
+        stat = File.lstat(path)
+        # In a sticky directory, only a trusted owner can replace its entries.
+        trusted = stat.directory? && (stat.owned? || stat.uid.zero?) &&
+                  ((stat.mode & 0o022).zero? || stat.sticky?)
+        trusted || skip_cache("another account can change #{path}")
+      end
+    end
+    private_class_method :trusted_directory_tree?
+
+    def self.with_cache_file
+      path = safe_cache_path
+      return unless path
+      return skip_cache_file unless private_cache_file?(File.lstat(path))
+
+      flags = File::RDONLY | File::NOFOLLOW | File::NONBLOCK
+      File.open(path, flags) do |file|
+        next skip_cache_file unless private_cache_file?(file.stat)
+
+        yield file.binmode
+      end
+    end
+    private_class_method :with_cache_file
+
+    def self.private_cache_file?(stat)
+      stat.file? && stat.owned? && (stat.mode & 0o077).zero?
+    end
+    private_class_method :private_cache_file?
+
+    # The message names the configured path. The checked path differs from it when a parent directory is a link.
+    def self.skip_cache_file
+      skip_cache("#{File.expand_path(cache_file_path)} must be a file with mode 0600 that the process user owns")
+    end
+    private_class_method :skip_cache_file
+
+    # Always returns nil. A check that fails returns this value, so the cache call does nothing.
+    def self.skip_cache(reason)
+      debug_warning { "Disk cache not used: #{reason}" }
+      nil
+    end
+    private_class_method :skip_cache
+
+    def self.warn_cache_error(action, error)
+      debug_warning do
+        "Failed to #{action} cache #{File.expand_path(cache_file_path)}: #{error.class}"
+      rescue StandardError
+        "Failed to #{action} cache: #{error.class}"
+      end
+    end
+    private_class_method :warn_cache_error
+
+    # With KSM_DEBUG set, writes the message to standard error. The message holds
+    # paths and error types only. A failure here must not change the cache result.
+    def self.debug_warning
+      warn(yield) if ENV['KSM_DEBUG']
+      nil
+    rescue StandardError
+      nil
+    end
+    private_class_method :debug_warning
   end
 
   # Caching post function for disaster recovery
