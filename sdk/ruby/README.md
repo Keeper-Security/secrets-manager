@@ -101,6 +101,7 @@ The SDK does not use the cache for other HTTP errors, TLS errors, or protocol er
 The default file is `~/.ksm-ruby-cache/ksm_cache.bin`.
 To use a different directory, set `KSM_CACHE_DIR` to an existing directory with mode `0700`.
 The process user must own the directory. Other accounts must not be able to change the path.
+If a check fails, the SDK does not use the disk cache. To see the reason on standard error, set `KSM_DEBUG`.
 Do not use a symbolic link as the cache directory.
 Disk caching is not available on native Windows.
 
