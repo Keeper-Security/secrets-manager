@@ -35,13 +35,11 @@ begin
   # For this example, we use InMemoryStorage to demonstrate the concept
   sm = KeeperSecretsManager.new(
     config: storage,
-    verify_ssl_certs: false,
     custom_post_function: KeeperSecretsManager::CachingPostFunction
   )
 
-  # First call - caches response to disk (ksm_cache.bin)
   secrets = sm.get_secrets
-  puts "✓ Retrieved #{secrets.length} secrets (cached for disaster recovery)"
+  puts "✓ Retrieved #{secrets.length} secrets"
 
   # Check if cache exists
   if KeeperSecretsManager::Cache.cache_exists?
@@ -50,9 +48,7 @@ begin
     puts "  Cache saved: #{cache_path} (#{cache_size} bytes)"
   end
 
-  # Customize cache location (optional)
-  puts "\n  To customize cache location, set environment variable:"
-  puts "    export KSM_CACHE_DIR='/var/cache/keeper'"
+  puts "\n  To use a different cache directory, set KSM_CACHE_DIR to an existing private directory."
 
   # Cache management
   puts "\n  Cache Management:"
@@ -61,10 +57,10 @@ begin
   puts "    - KeeperSecretsManager::Cache.clear_cache     # Clear cache"
 
   puts "\n  How it works:"
-  puts "    - Network requests are cached to disk automatically"
-  puts "    - On network failure, cached data is used automatically"
-  puts "    - Always tries network first (disaster recovery fallback)"
-  puts "    - Cache is encrypted for security"
+  puts "    - The SDK tries the network first"
+  puts "    - The cache stores the last successful get_secret reply"
+  puts "    - Offline use requires the same server, client, and request"
+  puts "    - The cached reply expires after 24 hours"
 
 rescue => e
   puts "✗ Error: #{e.message}"
@@ -438,7 +434,6 @@ begin
   # Use built-in caching function
   sm = KeeperSecretsManager.new(
     config: storage,
-    verify_ssl_certs: false,
     custom_post_function: KeeperSecretsManager::CachingPostFunction
   )
 
