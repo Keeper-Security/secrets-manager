@@ -1390,10 +1390,7 @@ module KeeperSecretsManager
         payload.client_version = KeeperGlobals.client_version
 
         # Client ID should be URL-safe base64
-        client_id_str = @config.get_string(ConfigKeys::KEY_CLIENT_ID)
-        payload.client_id = client_id_str
-
-        @logger.debug("Client ID for payload: #{client_id_str}")
+        payload.client_id = @config.get_string(ConfigKeys::KEY_CLIENT_ID)
 
         # Public key is sent during initial binding only
 
@@ -1466,14 +1463,16 @@ module KeeperSecretsManager
           transmission_key = generate_transmission_key(key_id, custom_public_key)
 
           # Encrypt and sign payload
-          encrypted_payload = encrypt_and_sign_payload(config, transmission_key, payload)
+          payload_json = payload.to_json
+          encrypted_payload = encrypt_and_sign_payload(config, transmission_key, payload, payload_json)
 
           # Make request
           # Use custom post function for read-only operations (get_secret, get_folders)
           # This enables caching for disaster recovery
           response = if @custom_post_function.equal?(CachingPostFunction) && path == 'get_secret'
                        CachingPostFunction.call(url, transmission_key, encrypted_payload, @verify_ssl_certs,
-                                                app_key: config.get_bytes(ConfigKeys::KEY_APP_KEY))
+                                                app_key: config.get_bytes(ConfigKeys::KEY_APP_KEY),
+                                                request_json: payload_json)
                      elsif @custom_post_function && (path == 'get_secret' || path == 'get_folders')
                        @custom_post_function.call(url, transmission_key, encrypted_payload, @verify_ssl_certs)
                      else
@@ -1544,10 +1543,7 @@ module KeeperSecretsManager
       end
 
       # Encrypt and sign payload
-      def encrypt_and_sign_payload(config, transmission_key, payload)
-        # Convert payload to JSON
-        payload_json = payload.to_json
-
+      def encrypt_and_sign_payload(config, transmission_key, payload, payload_json = payload.to_json)
         # Log the field names and the size only, never the values
         fields = payload.respond_to?(:to_h) ? payload.to_h.keys : []
         @logger.debug("Payload fields: #{fields.join(', ')} (#{payload_json.bytesize} bytes)")
