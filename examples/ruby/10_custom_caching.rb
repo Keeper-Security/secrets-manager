@@ -48,7 +48,8 @@ begin
     puts "  Cache saved: #{cache_path} (#{cache_size} bytes)"
   end
 
-  puts "\n  To use a different cache directory, set KSM_CACHE_DIR to an existing private directory."
+  puts "\n  On Linux and macOS, set KSM_CACHE_DIR to an existing private directory to use a different cache directory."
+  puts "  On native Windows, the cache is in the user profile, and KSM_CACHE_DIR turns off the disk cache."
 
   # Cache management
   puts "\n  Cache Management:"
@@ -480,6 +481,6 @@ puts "  - Implement offline fallback for resilient applications"
 puts "  - Add request logging for debugging and auditing"
 puts "  - Consider Redis/Memcached for distributed caching"
 puts "  - Always include error handling in custom functions"
-puts "  - Set KSM_CACHE_DIR environment variable to control cache location"
+puts "  - On Linux and macOS, set KSM_CACHE_DIR to control the cache location"
 puts
 puts "=" * 80

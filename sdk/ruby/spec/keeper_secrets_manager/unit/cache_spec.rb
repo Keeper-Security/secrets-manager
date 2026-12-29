@@ -2,13 +2,15 @@ require 'spec_helper'
 require 'tmpdir'
 
 RSpec.describe KeeperSecretsManager::Cache do
-  let(:temp_dir) { Dir.mktmpdir }
-  let(:cache_file) { File.join(temp_dir, 'ksm_cache.bin') }
+  include CacheTestLocation
+
+  let(:temp_dir) { cache_test_directory }
+  let(:cache_file) { use_cache_test_location(temp_dir) }
 
   before do
     # Override cache file location for tests
     allow(ENV).to receive(:[]).and_call_original
-    allow(described_class).to receive(:cache_file_path).and_return(cache_file)
+    cache_file
   end
 
   after do
@@ -16,6 +18,9 @@ RSpec.describe KeeperSecretsManager::Cache do
   end
 
   def write_private_cache(data)
+    # The Windows store accepts only a file with its own private descriptor.
+    return described_class.save_cache(data) if CacheTestLocation.native_windows?
+
     File.open(cache_file, 'wb', 0o600) { |file| file.write(data) }
   end
 
@@ -118,29 +123,41 @@ RSpec.describe KeeperSecretsManager::Cache do
       expect(described_class.cache_file_path).to eq('/custom/path/ksm_cache.bin')
     end
 
-    it 'uses a private directory in the home directory when KSM_CACHE_DIR is not set' do
+    it 'uses a private directory in the home directory when KSM_CACHE_DIR is not set', posix_cache: true do
       allow(ENV).to receive(:[]).with('KSM_CACHE_DIR').and_return(nil)
       allow(described_class).to receive(:cache_file_path).and_call_original
 
       expect(described_class.cache_file_path).to eq(File.join(Dir.home, '.ksm-ruby-cache', 'ksm_cache.bin'))
     end
 
-    it 'uses the default directory when KSM_CACHE_DIR is empty' do
+    it 'uses the default directory when KSM_CACHE_DIR is empty', posix_cache: true do
       allow(ENV).to receive(:[]).with('KSM_CACHE_DIR').and_return('')
       allow(described_class).to receive(:cache_file_path).and_call_original
 
       expect(described_class.cache_file_path).to eq(File.join(Dir.home, '.ksm-ruby-cache', 'ksm_cache.bin'))
     end
 
-    it 'uses the default directory when KSM_CACHE_DIR is blank' do
+    it 'uses the default directory when KSM_CACHE_DIR is blank', posix_cache: true do
       allow(ENV).to receive(:[]).with('KSM_CACHE_DIR').and_return("  \t")
       allow(described_class).to receive(:cache_file_path).and_call_original
 
       expect(described_class.cache_file_path).to eq(File.join(Dir.home, '.ksm-ruby-cache', 'ksm_cache.bin'))
     end
+
+    [nil, '', "  \t"].each do |value|
+      it "uses AppData\\Local in the profile on Windows when KSM_CACHE_DIR is #{value.inspect}",
+         windows_cache: true do
+        allow(ENV).to receive(:[]).with('KSM_CACHE_DIR').and_return(value)
+        allow(described_class).to receive(:cache_file_path).and_call_original
+        profile = CacheTestLocation.native_api.profile_directory
+
+        expect(described_class.cache_file_path).to eq("#{profile}\\AppData\\Local\\ksm-ruby-cache\\ksm_cache.bin")
+        expect(described_class.cache_file_path).to eq(cache_file)
+      end
+    end
   end
 
-  describe 'cache directory checks' do
+  describe 'cache directory checks', posix_cache: true do
     before do
       allow(described_class).to receive(:cache_file_path).and_call_original
     end
@@ -346,7 +363,7 @@ RSpec.describe KeeperSecretsManager::Cache do
     end
   end
 
-  describe 'error handling' do
+  describe 'error handling', posix_cache: true do
     context 'save_cache with write errors' do
       it 'silently handles permission denied errors' do
         allow(File).to receive(:open).and_raise(Errno::EACCES, 'Permission denied')
@@ -500,7 +517,7 @@ RSpec.describe KeeperSecretsManager::Cache do
     end
   end
 
-  describe 'cache file mode' do
+  describe 'cache file mode', posix_cache: true do
     before { skip 'POSIX file modes only' if Gem.win_platform? }
 
     def file_mode(path)
@@ -561,7 +578,7 @@ RSpec.describe KeeperSecretsManager::Cache do
     end
   end
 
-  describe 'cache file checks' do
+  describe 'cache file checks', posix_cache: true do
     it 'replaces a link at the cache path without a change to its target' do
       other_file = File.join(temp_dir, 'other')
       File.binwrite(other_file, 'other data')
@@ -678,11 +695,13 @@ RSpec.describe KeeperSecretsManager::CachingPostFunction do
     payload
   end
 
-  let(:temp_dir) { Dir.mktmpdir }
-  let(:cache_file) { File.join(temp_dir, 'ksm_cache.bin') }
+  include CacheTestLocation
+
+  let(:temp_dir) { cache_test_directory }
+  let(:cache_file) { use_cache_test_location(temp_dir) }
 
   before do
-    allow(KeeperSecretsManager::Cache).to receive(:cache_file_path).and_return(cache_file)
+    cache_file
     KeeperSecretsManager::Cache.clear_cache
   end
 

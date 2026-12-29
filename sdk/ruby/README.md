@@ -19,6 +19,7 @@ For more information see our official documentation page https://docs.keeper.io/
 - KSM-2111 - **BREAKING**: The disk cache now uses a private directory. See [Disaster recovery cache](#disaster-recovery-cache).
 - KSM-1350 - **BREAKING**: The disk cache uses a new format. See [Disaster recovery cache](#disaster-recovery-cache).
 - KSM-1390 - Offline `get_secrets` requires a matching cache entry. See [Disaster recovery cache](#disaster-recovery-cache).
+- KSM-2121 - **BREAKING**: On native Windows, the disk cache is in a private folder in the user profile. On native Windows, a `KSM_CACHE_DIR` value that is not blank turns off the disk cache. See [Native Windows](#native-windows).
 
 ## 17.2.1
 - KSM-1193 - Security fix: `create_secret` now encrypts the record key to the application owner's public key before sending it, matching the other SDKs. Earlier versions placed the record key in the create payload without that wrap, while the same request carried the record data encrypted under it. All previously published versions are affected (17.0.3, 17.0.4, 17.1.0, 17.2.0). A record key cannot be changed after creation, so upgrading protects newly created records only; records created by an earlier version must be re-created to place them under a new key. `create_secret` now raises an error if the application configuration has no `appOwnerPublicKey`. This key is only persisted during binding, so an already-bound configuration cannot acquire it after the fact; re-bind with a fresh one-time token, or set the `KSM_APPOWNERPUBLICKEY` environment variable when using the read-only `EnvironmentStorage`.
@@ -98,16 +99,61 @@ The cached reply must match the server, client, and request. Use the same filter
 If no valid entry matches, the SDK raises the original `NetworkError`.
 The SDK does not use the cache for other HTTP errors, TLS errors, or protocol errors.
 
-The default file is `~/.ksm-ruby-cache/ksm_cache.bin`.
+On Linux, macOS, and other POSIX systems, the default file is `~/.ksm-ruby-cache/ksm_cache.bin`.
 To use a different directory, set `KSM_CACHE_DIR` to an existing directory with mode `0700`.
 The process user must own the directory. Other accounts must not be able to change the path.
-If a check fails, the SDK does not use the disk cache. To see the reason on standard error, set `KSM_DEBUG`.
+If a check fails, the SDK does not use the disk cache. On these systems, set `KSM_DEBUG` to see the reason on standard error.
 Do not use a symbolic link as the cache directory.
-Disk caching is not available on native Windows.
 
 A cache entry expires 24 hours after the SDK saves it.
 The SDK does not use entries in the previous format or look in the previous default location.
 After you upgrade, make a successful online `get_secrets` call to fill the new cache.
+
+### Native Windows
+
+On native Windows, the file is `%USERPROFILE%\AppData\Local\ksm-ruby-cache\ksm_cache.bin`.
+The SDK gets the profile folder of the process account from Windows. It does not use environment variables for this path.
+The SDK makes the folder and each cache file with the process account as owner. Only that account and LocalSystem get access.
+
+Before each cache operation, the SDK checks each folder on the path and the cache folder. It also checks each cache file that it opens or creates.
+For the folders on the path, the SDK trusts only the process account, LocalSystem, the Administrators group, and TrustedInstaller.
+Other accounts must not be able to own, rename, or delete these folders, or change their access rules.
+If a check fails, the SDK does not use the disk cache. Online requests continue to work.
+On native Windows, `KSM_DEBUG` does not show why a check fails. It shows only errors, for example when a cache read fails or the `fiddle` gem does not load.
+
+If the cache folder has another owner or other access rules, the SDK does not use, change, or remove it. To reset the disk cache, delete the `ksm-ruby-cache` folder. The next successful online `get_secrets` call makes the folder again.
+
+The disk cache needs all of these:
+- 64-bit (x64) Ruby. ARM64 and 32-bit Ruby do not use the disk cache.
+- A local, domain, or Microsoft Entra ID user account. This includes a service or a scheduled task that runs as that user.
+- A profile folder on a local NTFS drive.
+
+The SDK does not use the disk cache on native Windows when:
+- `KSM_CACHE_DIR` has a value that is not blank. A blank value has no effect.
+- The process runs as LocalSystem, LocalService, or NetworkService.
+- The process runs as a virtual account, such as `NT SERVICE\...` or `IIS APPPOOL\...`.
+- The process runs as ContainerAdministrator or ContainerUser in a Windows container.
+- The calling thread impersonates an account.
+- The `fiddle` gem does not load.
+
+Ruby 3.3, 3.4, and 4.0 include the `fiddle` gem. With Bundler on Ruby 4.0, add `fiddle` to your Gemfile:
+
+```ruby
+gem 'fiddle', platforms: :windows
+```
+
+With Bundler on Ruby 3.4 or 4.0, Ruby shows a warning if the Gemfile does not list `fiddle`. The warning can also ask you to contact the author of a gem. You do not have to: the line above stops the warning. On Ruby 4.0 without the line, the SDK does not use the disk cache. Ruby 3.3 shows no warning.
+
+The `fiddle` gem has no prebuilt Windows version. When Bundler installs a newer `fiddle` than your Ruby includes, it builds the gem from source.
+This needs the MSYS2 development tools, which the Ruby+Devkit installer of RubyInstaller includes.
+
+The access rules prevent access by other user accounts. They do not prevent access by administrators or by accounts with backup or restore rights. They also do not prevent access by other processes of the same account. The SDK does not add per-user DPAPI encryption to the cache file.
+
+After a restart, the SDK can use the cache only on the same computer, with the same account, profile, and SDK configuration. The cache does not protect against the loss of the computer or the profile.
+Windows deletes a temporary profile, and the cache in it, when the user signs out.
+With Administrator protection in Windows 11, an elevated process runs as a separate account with its own profile. It does not use the same cache as processes that are not elevated.
+
+The release workflow publishes the gem to RubyGems only after the native Windows tests pass on the release commit.
 
 ## Linked Credentials (PAM)
 
