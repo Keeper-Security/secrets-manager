@@ -260,7 +260,7 @@ icacls C:\keeper\config /inheritance:r /grant:r "${account}:(OI)(CI)F" "*S-1-5-1
 - KSM-1551 - An empty config file, or a config file with only the JSON value `null`, makes the storage throw. The storage does not change the file. Restore the file from a backup, or delete it to create a new configuration.
 - KSM-1505 - Compare the config hashes by value when the storage saves the config.
 - KSM-856 - Close the GCP credentials file after the storage reads it.
-- Update the core dependency to 18.0.0 and Jackson to 2.23.1. Core is now a compile-scope dependency, because `GcpKeyValueStorage` implements its `KeyValueStorage` interface.
+- Update the core dependency to 18.0.0, Jackson to 2.23.1, google-cloud-kms to 2.109.0 and google-auth-library-oauth2-http to 1.61.0. This also updates Guava to 33.8.0 and gRPC to 1.85.1. Core is now a compile-scope dependency, because `GcpKeyValueStorage` implements its `KeyValueStorage` interface.
 - KSM-1272 - Update slf4j-api to 1.7.36 and JUnit to 5.14.5. Remove an unused Gradle version catalog, and the unused Mockito and Logback test dependencies.
 - Build with Gradle 8.14.8 on Java 17. The library still supports Java 8 and later.
 
