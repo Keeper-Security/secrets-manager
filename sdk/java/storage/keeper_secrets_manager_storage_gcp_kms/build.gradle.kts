@@ -38,8 +38,8 @@ dependencies {
     api("com.keepersecurity.secrets-manager:core:18.0.0")
     
     // Google Cloud KMS dependencies
-    implementation("com.google.cloud:google-cloud-kms:2.62.0")
-    implementation("com.google.auth:google-auth-library-oauth2-http:1.33.1")
+    implementation("com.google.cloud:google-cloud-kms:2.109.0")
+    implementation("com.google.auth:google-auth-library-oauth2-http:1.61.0")
     
     // JSON processing
     implementation("com.fasterxml.jackson.core:jackson-databind:2.23.1")
