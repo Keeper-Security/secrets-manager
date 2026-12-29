@@ -12,8 +12,9 @@
 - **KSM-2016**: **BREAKING**: `update_secret_with_options` and `save_with_options` apply updates without staging them by default. To stage an update for finalization or rollback, set `transaction_type: 'general'` in `UpdateOptions`. By default, `update_secret` still stages and finalizes the update.
 - **KSM-1992**: **BREAKING**: `CachingPostFunction` no longer caches `get_folders` replies. A `get_folders` call always goes to the network, and with the network off it raises `NetworkError`. The cache holds `get_secret` replies only, as in the Python SDK.
 - **KSM-2017**: **BREAKING**: `Utils.generate_password` defaults to `length: 32`, a count of `0` now excludes that group, and counts above `length` no longer raise. The default special characters change, so pass `special_characterset:` for a custom set or `length: 64` for the old default length.
-- **KSM-2111**: **BREAKING**: The disk cache now uses a private directory. The default is `~/.ksm-ruby-cache`.
+- **KSM-2111**: **BREAKING**: The disk cache now uses a private directory. On Linux, macOS, and other POSIX systems, the default is `~/.ksm-ruby-cache`.
 - **KSM-1350**: **BREAKING**: The disk cache uses a new format. Entries expire after 24 hours.
+- **KSM-2121**: **BREAKING**: On native Windows, the disk cache is in `%USERPROFILE%\AppData\Local\ksm-ruby-cache`. Its permissions give access only to the process account and LocalSystem. On native Windows, the disk cache needs 64-bit (x64) Ruby and a local, domain, or Microsoft Entra ID user account. LocalSystem, LocalService, NetworkService, and virtual accounts get no disk cache. A `KSM_CACHE_DIR` value that is not blank turns off the disk cache on native Windows. With Bundler on Ruby 4.0, add `fiddle` to the Gemfile to use the disk cache.
 
 ### Fixed
 - **KSM-1702**: File notation (`keeper://<UID>/file/<name>`) now works on records from the server. It finds a file by its name, title or file UID. Earlier versions raised `NoMethodError`, and `try_get_notation_results` returned an empty list. With `auto_process: true` and `auto_download: true`, `get_value` now returns the file content.

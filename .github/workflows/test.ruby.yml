@@ -15,6 +15,11 @@ on:
     paths:
       - 'sdk/ruby/**'
       - '.github/workflows/test.ruby.yml'
+  # The RubyGems publish workflow calls this workflow. Its publish job waits for these checks.
+  workflow_call:
+
+permissions:
+  contents: read
 
 jobs:
   test-ruby-sdk:
@@ -54,3 +59,104 @@ jobs:
           KEEPER_MOCK_MODE: 'true'
         run: |
           bundle exec ruby -I lib test/integration/test_offline_mock.rb
+
+  test-ruby-sdk-windows:
+    name: Test Ruby SDK on Windows (Ruby ${{ matrix.ruby-version }})
+    runs-on: windows-latest
+    timeout-minutes: 75
+
+    strategy:
+      fail-fast: false
+      matrix:
+        ruby-version: ['3.3', '3.4', '4.0']
+
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: ./sdk/ruby
+
+    steps:
+      - name: Get the source code
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd  # v5.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Ruby ${{ matrix.ruby-version }}
+        id: setup-ruby
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: ${{ matrix.ruby-version }}
+          working-directory: ./sdk/ruby
+          bundler-cache: true
+
+      - name: Check that Fiddle loads without Bundler
+        working-directory: ${{ runner.temp }}
+        run: |
+          ruby -e "require 'fiddle'; abort('Fiddle is not 64-bit') unless Fiddle::SIZEOF_VOIDP == 8; puts 'Fiddle ' + Fiddle::VERSION"
+          if ($LASTEXITCODE) { throw 'Fiddle did not load' }
+
+      # Every example must run. A failure, a pending example or a spec file with no examples fails the step.
+      # This step and the later steps also run after a failed step, so one run shows all the results.
+      # A failed step still fails the job.
+      - name: Run the cache specs
+        if: ${{ !cancelled() && steps.setup-ruby.outcome == 'success' }}
+        timeout-minutes: 15
+        env:
+          KSM_REQUIRE_WINDOWS_CACHE: '1'
+        run: |
+          $files = @(
+            'spec/keeper_secrets_manager/unit/cache_spec.rb'
+            'spec/keeper_secrets_manager/unit/cache_request_matching_spec.rb'
+            'spec/keeper_secrets_manager/unit/windows_security_spec.rb'
+            'spec/keeper_secrets_manager/unit/windows_cache_store_spec.rb'
+            'spec/keeper_secrets_manager/unit/windows_native_spec.rb'
+            'spec/keeper_secrets_manager/unit/windows_cache_native_spec.rb'
+          )
+          $json = Join-Path $env:RUNNER_TEMP 'ksm-windows-cache-specs.json'
+          bundle exec rspec --tag '~posix_cache' --format documentation --format json --out $json @files
+          $code = $LASTEXITCODE
+          try { $report = Get-Content -LiteralPath $json -Raw | ConvertFrom-Json; $summary = $report.summary }
+          catch { throw "RSpec wrote no JSON report (exit $code)" }
+          Write-Host ("RSpec summary: {0} examples, {1} failures, {2} pending, {3} errors outside examples" -f
+            $summary.example_count, $summary.failure_count, $summary.pending_count, $summary.errors_outside_of_examples_count)
+          if ($code -ne 0) { throw "RSpec failed (exit $code)" }
+          $complete = $summary.example_count -gt 0 -and $summary.failure_count -eq 0 -and
+            $summary.pending_count -eq 0 -and $summary.errors_outside_of_examples_count -eq 0
+          if (-not $complete) { throw 'The cache specs need examples, 0 failures, 0 pending examples and 0 errors' }
+          $ids = @($report.examples | ForEach-Object { "$($_.id)".Replace('\', '/') })
+          foreach ($file in $files) {
+            if (-not ($ids | Where-Object { $_.Contains("$file[") })) { throw "No example ran from $file" }
+          }
+
+      - name: Build and install the gem
+        id: install-gem
+        if: ${{ !cancelled() && steps.setup-ruby.outcome == 'success' }}
+        run: |
+          gem build keeper_secrets_manager.gemspec
+          if ($LASTEXITCODE) { throw 'gem build failed' }
+          # The runtime dependencies come from rubygems.org, which can fail for a short time.
+          $gem = (Get-Item keeper_secrets_manager-*.gem).FullName
+          for ($attempt = 1; ; $attempt++) {
+            gem install --no-document $gem
+            if (-not $LASTEXITCODE) { break }
+            if ($attempt -ge 3) { throw 'gem install failed' }
+            Write-Host "gem install failed (attempt $attempt of 3). The step tries again."
+            Start-Sleep -Seconds (20 * $attempt)
+          }
+
+      - name: Run the cache scenarios as different Windows accounts
+        if: ${{ !cancelled() && steps.install-gem.outcome == 'success' }}
+        timeout-minutes: 45
+        run: |
+          $ruby = ruby -e 'print RbConfig.ruby'
+          ./test/windows/run_cache_scenarios.ps1 -Ruby $ruby
+
+      # This step uses the cache folder of the runner account, so it runs after the scenarios.
+      - name: Check the installed gem in Bundler applications
+        if: ${{ !cancelled() && steps.install-gem.outcome == 'success' }}
+        timeout-minutes: 10
+        run: |
+          $version = ruby -r ./lib/keeper_secrets_manager/version.rb -e 'print KeeperSecretsManager::VERSION'
+          if ($LASTEXITCODE) { throw 'Cannot read the SDK version' }
+          ruby test/windows/bundler_check.rb $version
+          if ($LASTEXITCODE) { throw 'The Bundler check failed' }

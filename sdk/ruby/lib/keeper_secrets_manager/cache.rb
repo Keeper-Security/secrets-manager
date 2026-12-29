@@ -3,16 +3,24 @@ require 'net/http'
 require 'openssl'
 require 'tempfile'
 require 'uri'
+require_relative 'cache/windows_store'
+require_relative 'cache/windows_native'
 
 module KeeperSecretsManager
   # File-based caching for disaster recovery
   # Stores encrypted API responses to allow offline access when network is unavailable
   class Cache
     def self.cache_file_path
-      File.join(cache_directory_override || default_cache_directory, 'ksm_cache.bin')
+      override = cache_directory_override
+      return File.join(override, 'ksm_cache.bin') if override
+      return WindowsStore.display_path if native_windows?
+
+      File.join(default_cache_directory, 'ksm_cache.bin')
     end
 
     def self.save_cache(data)
+      return WindowsStore.default.save(data) if native_windows?
+
       path = safe_cache_path(create_directory: true)
       return unless path
 
@@ -30,6 +38,8 @@ module KeeperSecretsManager
     end
 
     def self.get_cached_data
+      return WindowsStore.default.read if native_windows?
+
       with_cache_file(&:read)
     rescue Errno::ENOENT
       nil
@@ -39,6 +49,8 @@ module KeeperSecretsManager
     end
 
     def self.clear_cache
+      return WindowsStore.default.delete if native_windows?
+
       path = safe_cache_path
       File.delete(path) if path
     rescue Errno::ENOENT
@@ -48,6 +60,8 @@ module KeeperSecretsManager
     end
 
     def self.cache_exists?
+      return WindowsStore.default.exists? if native_windows?
+
       with_cache_file { true } == true
     rescue SystemCallError, IOError, ArgumentError, EncodingError
       false
@@ -64,6 +78,12 @@ module KeeperSecretsManager
       File.join(Dir.home, '.ksm-ruby-cache')
     end
     private_class_method :default_cache_directory
+
+    # Native Windows uses WindowsStore. Cygwin and WSL use the POSIX code below.
+    def self.native_windows?
+      File::ALT_SEPARATOR == '\\' && RUBY_PLATFORM.match?(/mswin|mingw/)
+    end
+    private_class_method :native_windows?
 
     def self.cache_io_supported?
       File::ALT_SEPARATOR.nil? && File.const_defined?(:NOFOLLOW) && File.const_defined?(:NONBLOCK)
