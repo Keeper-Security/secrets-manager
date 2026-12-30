@@ -66,12 +66,7 @@ module KeeperSecretsManager
         if config_data
           parsed = case config_data
                    when String
-                     # Check if it's base64 encoded
-                     if is_base64?(config_data)
-                       JSON.parse(Base64.decode64(config_data))
-                     else
-                       JSON.parse(config_data)
-                     end
+                     parse_config_string(config_data)
                    when Hash
                      config_data
                    else
@@ -103,6 +98,22 @@ module KeeperSecretsManager
       end
 
       private
+
+      # Raise a fixed message with no cause. The parser message quotes the
+      # config text, which holds the client ID and the keys.
+      def parse_config_string(config_data)
+        begin
+          # Check if it's base64 encoded. The binary copy keeps the check from
+          # raising on bytes that are not UTF-8.
+          json = is_base64?(config_data.b) ? Base64.decode64(config_data) : config_data
+          parsed = JSON.parse(json)
+        rescue JSON::ParserError, EncodingError
+          raise ConfigurationError, 'The KSM config is not valid JSON', cause: nil
+        end
+        raise ConfigurationError, 'The KSM config must be a JSON object', cause: nil unless parsed.is_a?(Hash)
+
+        parsed
+      end
 
       def is_base64?(str)
         # Check if string is valid base64
@@ -146,19 +157,26 @@ module KeeperSecretsManager
       private
 
       def load_data
-        if File.exist?(@filename)
-          begin
-            content = File.read(@filename)
-            # Handle empty files
-            @data = if content.strip.empty?
-                      {}
-                    else
-                      JSON.parse(content)
-                    end
-          rescue JSON::ParserError => e
-            raise Error, "Failed to parse config file: #{e.message}"
-          end
+        return unless File.exist?(@filename)
+
+        content = File.read(@filename)
+        # Handle empty files. The binary copy keeps strip from raising on bytes that are not UTF-8.
+        @data = content.b.strip.empty? ? {} : parse_config_file(content)
+      end
+
+      # Raise a fixed message with no cause. The parser message quotes the
+      # file content, which holds the client ID and the keys.
+      def parse_config_file(content)
+        begin
+          parsed = JSON.parse(content)
+        rescue JSON::ParserError, EncodingError
+          raise ConfigurationError, "Failed to parse config file #{@filename}: the file is not valid JSON", cause: nil
         end
+        unless parsed.is_a?(Hash)
+          raise ConfigurationError, "Failed to parse config file #{@filename}: the file must hold a JSON object", cause: nil
+        end
+
+        parsed
       end
 
       def save_data
