@@ -31,9 +31,111 @@ segments). The config-file form sets `serverPublicKey` and
 For deployment-specific details (region prefixes, key id assignments)
 see the official docs link above.
 
+## Federated (OIDC) clients
+
+A federated client has no key pair. It proves its identity with a token from your identity provider. Examples are a GitHub Actions OIDC token and a Kubernetes service account token. The client must be a federated client of your Secrets Manager application. Create it with Commander 18.1.11 or later:
+
+```
+secrets-manager client add --app <APP NAME OR UID> --federated --oidc-issuer <ISSUER URL> --oidc-subject <SUBJECT>
+```
+
+Commander saves the config and prints its path after `Config saved to:` (the default file is `federated-ksm-config.json`). Commander also prints the `Token Audience`. The config has `"authType": "oauth"`.
+
+- Give the path to `FileKeyValueStorage(path)`, or set `KSM_CONFIG_FILE`. If you give no config and do not set `KSM_CONFIG` or `KSM_CONFIG_FILE`, `SecretsManager()` reads `client-config.json`, not the Commander file.
+- Put a base64 config (`--config-init b64`) into `KSM_CONFIG` or `InMemoryKeyValueStorage(text)`. `FileKeyValueStorage` reads JSON only.
+- The token issuer and subject must match the values that you gave to Commander. The token audience must contain `https://` followed by your Keeper host, exactly as Commander prints it, for example `https://keepersecurity.eu`.
+- A config that Commander makes for vault-session access is for Commander. It does not work with this SDK.
+
+```python
+from keeper_secrets_manager_core import SecretsManager
+from keeper_secrets_manager_core.storage import FileKeyValueStorage
+
+# The path that Commander prints after 'Config saved to:'
+config = FileKeyValueStorage('/path/to/federated-ksm-config.json')
+
+# get_provider_token is your own function. It returns a token from your identity provider.
+secrets_manager = SecretsManager(config=config, oidc_token=get_provider_token)
+records = secrets_manager.get_secrets()
+```
+
+The SDK looks for the token in this order. It does this again for each request attempt, so a rotated token works without a restart.
+
+1. The `oidc_token` option: a string, or a function that returns a string. The SDK calls the function for each attempt. An async function is an error. If your function raises an error, the SDK raises `KeeperOidcError` with the class name of your error. It does not chain your error, because its message can hold the token or a path.
+2. The file named by `KSM_OIDC_TOKEN_FILE`. The file must be a regular file of at most 16384 bytes, including the line end. It holds the token as UTF-8 text. A FIFO or a process substitution such as `<(cmd)` does not work.
+3. `KSM_OIDC_TOKEN`.
+
+A blank variable counts as not set. When `KSM_OIDC_TOKEN_FILE` is set but the SDK cannot use the file, the SDK does not use `KSM_OIDC_TOKEN`. Prefer the function or the file over a string. A string stays in the client for the life of the process.
+
+In Kubernetes, use a projected service account token with the audience from Commander. Mount it in the application container, and set `KSM_OIDC_TOKEN_FILE` to its path. Give the config to the pod in a Secret, for example the base64 config in `KSM_CONFIG`:
+
+```yaml
+containers:
+  - name: app
+    env:
+      - name: KSM_OIDC_TOKEN_FILE
+        value: /var/run/secrets/keeper/token
+      - name: KSM_CONFIG          # the base64 config (--config-init b64)
+        valueFrom:
+          secretKeyRef:
+            name: ksm-config
+            key: config
+    volumeMounts:
+      - name: ksm-token
+        mountPath: /var/run/secrets/keeper
+        readOnly: true
+volumes:
+  - name: ksm-token
+    projected:
+      sources:
+        - serviceAccountToken:
+            path: token
+            audience: https://keepersecurity.com   # the Token Audience from Commander
+            expirationSeconds: 3600
+```
+
+The application then calls `SecretsManager()` with no config. The SDK reads `KSM_CONFIG` and `KSM_OIDC_TOKEN_FILE`.
+
+In GitHub Actions, give the job the `id-token: write` permission. Then pass a function that gets the token from GitHub:
+
+```python
+import os
+import requests
+
+def get_github_token():
+    response = requests.get(
+        os.environ['ACTIONS_ID_TOKEN_REQUEST_URL'],
+        params={'audience': 'https://keepersecurity.com'},  # the Token Audience from Commander
+        headers={'Authorization': 'bearer ' + os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']},
+        timeout=30)
+    response.raise_for_status()
+    return response.json()['value']
+
+secrets_manager = SecretsManager(config=config, oidc_token=get_github_token)
+```
+
+Other rules:
+
+- The SDK never binds a federated config, and it never writes a token into the config. A one-time token with a federated config is an error.
+- The SDK uses `KSM_HOSTNAME` first, then the hostname in the config, then the `hostname` option. The SDK needs one of them. The token audience must match this host.
+- The `authType` must be `oauth` in lowercase, with no spaces. The SDK refuses a variant such as `OAuth`.
+- A config from Commander has no `serverPublicKeyId`. So the first request can get a key rotation reply, which costs one extra request. The SDK saves the new id in the config. A config can be read-only, for example a mounted Kubernetes Secret. Then the SDK keeps the id in memory for that client and shows one warning. The client still works. A config from `KSM_CONFIG` also keeps the id in memory only. Create the client one time and use it again, because a new client repeats the key rotation. The SDK does the same for a `server_public_key` or `server_public_key_id` option that it cannot save.
+- If Commander warned `Unable to resolve the public key of the app owner`, the config has no `appOwnerPublicKey`. Reads work, but creating records in classic shared folders and uploading files fail.
+- The SDK ignores `oidc_token` for a config that is not federated, and shows a warning.
+- A custom post function (`custom_post_function`) must get the `Authorization` header from `encrypted_payload_and_signature.authorization_header()`. A federated payload has no signature.
+
+Errors:
+
+- A config or token problem raises `KeeperOidcError`, and the SDK does not send the request that failed. A create can send a read request before the error. `KeeperOidcError` is a subclass of `KeeperError` and of `ValueError`. Import it from `keeper_secrets_manager_core.exceptions`. A token error names the token source. No message holds the token or the token file path.
+- If the server refuses the token, the SDK raises `KeeperError` with `result_code`, `status_code`, and `additional_info`. The message has this form: `The server rejected the OIDC request (HTTP 403, access_denied): Token is invalid. The SDK sent the token from KSM_OIDC_TOKEN_FILE`, and a hint follows when the SDK knows one.
+- The server message `Token is invalid` covers every token check. Check the issuer, the subject, the audience, and the expiry of the token. With `Unable to verify token`, the server could not get the signing keys from your identity provider.
+
 ## Change Log
 
 ### 18.1.0
+* KSM-1912 - Added federated (OIDC) client authentication. A config with `"authType": "oauth"` sends a token from your identity provider in place of a signature. The token comes from the new `oidc_token` option, the file named by `KSM_OIDC_TOKEN_FILE`, or `KSM_OIDC_TOKEN`. A read-only federated config works. Config and token errors raise the new `KeeperOidcError`. Added `EncryptedPayload.authorization_header()` for custom post functions. See "Federated (OIDC) clients" above.
+* KSM-1912 - Fixed config issues. On Linux and macOS, the warning that the config file mode is too open now shows one time for each file. Before, it showed for each read. A base64 config with line breaks or a line end now loads. Config text that the SDK cannot parse raises `KeeperError` in place of a `TypeError`.
+* KSM-1912 - The SDK now trims `KSM_HOSTNAME`, the hostname in the config, and the `hostname` option. A blank value counts as not set, and so does a value that is not a string. A region key such as `eu` also works in lowercase. A host name that contains `http`, such as `myhttp.example.com`, now works. A one-time token with no server prefix, or a blank one, needs the `hostname` option. If it is not set, the SDK raises `ValueError`.
+* KSM-1069 - Fixed the server key-rotation retry path looping without a limit. The SDK now retries at most 3 times. With a custom server public key (IL5 deployments), the SDK raises `KeeperError` at the first key-rotation reply. It does not switch to a standard key.
 
 ### 18.0.0
 * **Breaking**: The minimum Python version is now 3.10 (KSM-1214). The `urllib3` fix for CVE-2026-44432 needs Python 3.10. Python 3.9 users stay on 17.3.0, and pip selects that version automatically.

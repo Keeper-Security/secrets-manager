@@ -20,26 +20,50 @@ from keeper_secrets_manager_core.keeper_globals import keeper_servers, logger_na
 from keeper_secrets_manager_core.storage import KeyValueStorage
 
 
+def server_setting(value):
+    """The server setting without the white space around it.
+
+    A blank value counts as not set. A value that is not a string also counts as not set.
+    """
+    if not isinstance(value, str):
+        return None
+    return value.strip() or None
+
+
+def first_server(code_server, config_store: KeyValueStorage):
+    """The first server setting that is set, or None. This does not use the US server.
+
+    The order is KSM_HOSTNAME, then the config, then the hostname option.
+    """
+    return (server_setting(os.getenv('KSM_HOSTNAME'))
+            or server_setting(config_store.get(ConfigKeys.KEY_HOSTNAME))
+            or server_setting(code_server))
+
+
+def has_server(code_server, config_store: KeyValueStorage):
+    """True when KSM_HOSTNAME, the config, or the hostname option gives a server.
+
+    If none of them gives a server, get_server uses the US server.
+    """
+    return first_server(code_server, config_store) is not None
+
+
 def get_server(code_server, config_store: KeyValueStorage):
 
-    env_server = os.getenv('KSM_HOSTNAME')
+    return server_host(first_server(code_server, config_store) or keeper_servers.get('US'))
 
-    if env_server:
-        server_to_use = env_server
-    elif config_store.get(ConfigKeys.KEY_HOSTNAME):
-        server_to_use = config_store.get(ConfigKeys.KEY_HOSTNAME)
-    elif code_server:
-        server_to_use = code_server
-    else:
-        server_to_use = keeper_servers.get('US')
 
-    if server_to_use in keeper_servers:
-        # Server key was supplied
-        server_to_return = keeper_servers.get(server_to_use)
+def server_host(server_to_use):
+    """The host name for one server setting: a server key such as 'EU', a host name, or a URL."""
+
+    if server_to_use.upper() in keeper_servers:
+        # Server key was supplied, for example 'EU' or 'eu'
+        server_to_return = keeper_servers.get(server_to_use.upper())
     else:
         # Looks like an URL
         # Un-parsing URL to get only domain:
-        if 'http' not in server_to_use:
+        # A host name can hold "http", for example myhttp.example.com
+        if not server_to_use.lower().startswith(('http://', 'https://')):
             server_to_use = 'https://%s' % server_to_use
 
         server_to_return = urlparse(server_to_use).netloc

@@ -120,9 +120,21 @@ class CompleteTransactionPayload:
 
 class EncryptedPayload:
 
-    def __init__(self, encrypted_payload, signature):
+    def __init__(self, encrypted_payload, signature, authorization=None):
         self.encrypted_payload = encrypted_payload
         self.signature = signature
+        self.authorization = authorization
+
+    def authorization_header(self):
+        """The value of the Authorization header for this payload.
+
+        A federated (OIDC) client has no signature: its header is ``EncryptedBearer <base64>``. Any
+        other client gets ``Signature <base64>``. A custom post function must use this method.
+        """
+        if self.authorization:
+            return self.authorization
+        from keeper_secrets_manager_core.utils import bytes_to_base64
+        return 'Signature %s' % bytes_to_base64(self.signature)
 
 
 class KSMHttpResponse:

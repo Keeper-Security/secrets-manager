@@ -55,3 +55,20 @@ class KeeperInvalidURLError(KeeperError, requests.exceptions.InvalidURL):
     """
 
     pass
+
+
+class KeeperOidcError(KeeperError, ValueError):
+    """A federated (OIDC) client has a configuration or token problem. The SDK does not send the request.
+
+    The SDK raises it in the constructor, before a request, and when it makes a create or upload payload.
+    A create can send a read request before the error. It is also a ValueError, the type of the other
+    constructor checks. A token error names the token source. No message contains the token, the token
+    file path, or the file content.
+
+    :ivar token_source: The token source that failed, for example ``KSM_OIDC_TOKEN_FILE``. None for a
+        configuration error.
+    """
+
+    def __init__(self, message, *, token_source=None):
+        super().__init__(message)
+        self.token_source = token_source

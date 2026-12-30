@@ -31,7 +31,7 @@ def get_client_version(hardcode=False):
     """
     # Default version for hardcode mode or when all detection methods fail
     version_major = "18"
-    version_minor_default = "0"
+    version_minor_default = "1"
     version_revision_default = "0"
     version = "{}.{}.{}".format(version_major, version_minor_default, version_revision_default)
 
@@ -108,3 +108,7 @@ keeper_servers = {
 # request, so the counter only clears after 10s of silence).
 MAX_THROTTLE_RETRIES = 5
 BASE_THROTTLE_DELAY_SEC = 11  # 1s safety margin over the backend's 10s memcached TTL
+
+# Key-rotation retry. One legitimate rotation resolves the mismatch; this only
+# needs to tolerate a small amount of slack, not act as a real retry budget.
+MAX_KEY_ROTATION_RETRIES = 3
