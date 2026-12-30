@@ -46,7 +46,7 @@ module KeeperSecretsManager
         when 'file'
           notation_results_file(record, parameter, record_token)
         when 'field', 'custom_field'
-          notation_results_field(record, parameter, index1, index2, parsed[2])
+          notation_results_field(record, selector, parameter, index1, index2, parsed[2])
         else
           raise NotationError, "Invalid selector: #{selector}"
         end
@@ -122,11 +122,10 @@ module KeeperSecretsManager
       end
 
       # Unlike handle_field_selector: no first-element shortcut when no index is given.
-      def notation_results_field(record, parameter, index1, index2, parsed_section)
+      def notation_results_field(record, selector, parameter, index1, index2, parsed_section)
         raise NotationError, 'Missing required parameter for field' unless parameter
 
-        field = record.get_field(parameter)
-        raise NotationError, "Field '#{parameter}' not found" unless field
+        field = find_notation_field(record, selector, parameter)
 
         values = field['value'] || []
         idx    = parse_index(index1)
@@ -209,10 +208,7 @@ module KeeperSecretsManager
       def handle_field_selector(record, selector, parameter, index1, index2, parsed_section)
         raise NotationError, 'Missing required parameter for field' unless parameter
 
-        # Get field (works for both standard and custom fields)
-        field = record.get_field(parameter)
-
-        raise NotationError, "Field '#{parameter}' not found" unless field
+        field = find_notation_field(record, selector, parameter)
 
         # Get field values
         values = field['value'] || []
@@ -267,6 +263,25 @@ module KeeperSecretsManager
         else
           raise NotationError, 'Cannot extract property from non-object value'
         end
+      end
+
+      # Find the one field that a field or custom_field selector names.
+      # The field selector searches only the standard fields.
+      # The custom_field selector searches only the custom fields.
+      # A field matches when its type or its label is equal to the parameter.
+      # No match or more than one match raises NotationError.
+      def find_notation_field(record, selector, parameter)
+        list = selector.downcase == 'custom_field' ? record.custom : record.fields
+        list = [] unless list.is_a?(Array)
+
+        matches = list.select do |f|
+          f.is_a?(Hash) && (f['type'] == parameter || f['label'] == parameter)
+        end
+
+        raise NotationError, "Field '#{parameter}' not found" if matches.empty?
+        raise NotationError, "Multiple fields match '#{parameter}'" if matches.size > 1
+
+        matches.first
       end
 
       # Parse index value
