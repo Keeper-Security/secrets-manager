@@ -37,6 +37,14 @@ jobs:
         run: |
           bundle exec rspec spec/
 
+  # This job runs test.ruby.yml from the same commit: the Linux checks and the native Windows checks.
+  # A called workflow gets the github context of this run, so its checkouts use the same commit.
+  test-ruby-sdk-all-platforms:
+    name: Test Ruby SDK on Linux and Windows
+    uses: ./.github/workflows/test.ruby.yml
+    permissions:
+      contents: read
+
   generate-sbom:
     name: Generate SBOM
     needs: test-ruby-sdk
@@ -100,7 +108,7 @@ jobs:
   publish-rubygems:
     name: Publish Ruby SDK to RubyGems
     environment: prod
-    needs: [test-ruby-sdk, generate-sbom]
+    needs: [test-ruby-sdk, test-ruby-sdk-all-platforms, generate-sbom]
     if: ${{ github.event.inputs.publish == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15

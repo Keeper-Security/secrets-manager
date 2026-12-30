@@ -552,7 +552,7 @@ module KeeperSecretsManager
     class UpdateOptions
       attr_accessor :transaction_type, :links_to_remove
 
-      def initialize(transaction_type: 'general', links_to_remove: nil)
+      def initialize(transaction_type: nil, links_to_remove: nil)
         @transaction_type = transaction_type
         @links_to_remove = links_to_remove || []
       end

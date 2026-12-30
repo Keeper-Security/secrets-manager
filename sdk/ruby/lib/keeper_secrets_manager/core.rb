@@ -395,53 +395,74 @@ module KeeperSecretsManager
         create_secret_with_options(create_options, record_data)
       end
 
-      # Update existing secret with UpdateOptions
+      # Update a record. Set a transaction type to stage the update.
       def update_secret_with_options(record, update_options = nil)
         # Handle both record object and hash
         if record.is_a?(Dto::KeeperRecord)
           record_uid = record.uid
           record_data = record.to_h
+          record_key = record.record_key
+          revision = record.revision
         else
           record_uid = record['uid'] || record[:uid]
-          record_data = record
+          record_key = record['record_key'] || record[:record_key]
+          revision = record['revision'] || record[:revision]
+          record_data = hash_record_data(record)
         end
 
         raise ArgumentError, 'Record UID is required' unless record_uid
 
-        # Get existing record to get the key
-        existing = get_secrets([record_uid]).first
-        raise RecordNotFoundError, "Record #{record_uid} not found" unless existing
+        revision = update_revision(revision, record_uid)
 
-        # Get record key for encryption
-        record_key = existing.record_key
-        raise Error, "Record key not available for #{record_uid}" unless record_key
+        # Send the revision of the given record, not the current revision on the server.
+        # The backend refuses an old revision ("out of sync"). An update from an old copy
+        # then cannot replace newer changes. Read the record again only when the given
+        # record has no record key or no revision (nil or 0). If it has no revision, send
+        # the current revision, as earlier versions did.
+        no_revision = revision.nil? || revision.zero?
+        if record_key.nil? || no_revision
+          existing = get_secrets([record_uid]).first
+          raise RecordNotFoundError, "Record #{record_uid} not found" unless existing
+
+          record_key ||= existing.record_key
+          raise Error, "Record key not available for #{record_uid}" unless record_key
+
+          revision = existing.revision if no_revision
+        end
 
         # Prepare payload (handles UpdateOptions internally)
         payload = prepare_update_payload(
           record_uid: record_uid,
           record_data: record_data,
           record_key: record_key,
-          revision: existing.revision,
+          revision: revision,
           update_options: update_options
         )
 
-        # Send request
+        # post_query raises an error when the backend refuses the update
         post_query('update_secret', payload)
       end
 
-      # Update existing secret (convenience wrapper)
-      def update_secret(record, transaction_type: 'general')
-        update_options = Dto::UpdateOptions.new(transaction_type: transaction_type)
-        update_secret_with_options(record, update_options)
-
-        uid = record.is_a?(Dto::KeeperRecord) ? record.uid : (record['uid'] || record[:uid])
-        complete_transaction(uid) if uid
+      # Update a record. The server applies the update immediately.
+      # To stage an update, call save or update_secret_with_options with a
+      # transaction type. Then call complete_transaction.
+      def update_secret(record)
+        update_secret_with_options(record)
 
         if record.is_a?(Dto::KeeperRecord)
           updated_record = get_secrets([record.uid]).first
-          if updated_record
+          # Copy the new revision only if the server copy has the data of this update.
+          # Compare the JSON data, not the Ruby objects.
+          # For example, JSON turns symbol keys into strings.
+          # If another client changed the record after this update, keep the old revision.
+          # The next update from this object then gets "out of sync".
+          sent = JSON.parse(Utils.dict_to_json(record.to_h))
+          stored = updated_record.data['data'] if updated_record && updated_record.data.is_a?(Hash)
+          if updated_record && stored == sent
             record.revision = updated_record.revision
             @logger&.debug("update_secret: updated local revision to #{record.revision}")
+          else
+            @logger&.debug("update_secret: kept local revision #{record.revision}")
           end
         end
 
@@ -456,13 +477,20 @@ module KeeperSecretsManager
           revision    = record.revision
         else
           record_uid  = record['uid'] || record[:uid]
-          record_data = record
+          record_data = hash_record_data(record)
           record_key  = record['record_key'] || record[:record_key]
-          revision    = record['revision']   || record[:revision] || 0
+          revision    = record['revision']   || record[:revision]
         end
 
         raise ArgumentError, 'Record UID is required' unless record_uid
+
+        revision = update_revision(revision, record_uid)
         raise Error, "Record key not available for #{record_uid} - record must be obtained via get_secrets" unless record_key
+
+        # save does not read the record, so a hash must carry the revision from get_secrets.
+        if !record.is_a?(Dto::KeeperRecord) && (revision.nil? || revision.zero?)
+          raise ArgumentError, "Record #{record_uid} needs a revision. Read the record with get_secrets first."
+        end
 
         payload = prepare_update_payload(
           record_uid:     record_uid,
@@ -481,8 +509,8 @@ module KeeperSecretsManager
         save_with_options(record, update_options)
       end
 
-      # Complete transaction - commit or rollback
-      # Used after update_secret with transaction_type to finalize PAM rotation
+      # Finalize or roll back a staged update. Call this after save or
+      # update_secret_with_options with a transaction type.
       def complete_transaction(record_uid, rollback: false)
         @logger.debug("Completing transaction for record #{record_uid}, rollback: #{rollback}")
 
@@ -902,6 +930,23 @@ module KeeperSecretsManager
           'size' => file_data['size'] || decrypted_content.bytesize,
           'data' => decrypted_content
         }
+      end
+
+      # Return decrypted file bytes. Pass the owner record UID to limit the lookup.
+      def get_file_data(file_uid, record_uid: nil)
+        raise ArgumentError, 'File UID is required' unless file_uid.is_a?(String) && !file_uid.empty?
+        if !record_uid.nil? && (!record_uid.is_a?(String) || record_uid.empty?)
+          raise ArgumentError, 'Record UID must be a non-empty String'
+        end
+
+        get_secrets(record_uid).each do |record|
+          next if record_uid && record.uid != record_uid
+
+          file = record.files.find { |entry| entry['fileUid'] == file_uid }
+          return download_file(file)['data'] if file
+        end
+
+        raise Error, "File not found: #{file_uid}"
       end
 
       # Download file thumbnail
@@ -1494,10 +1539,7 @@ module KeeperSecretsManager
         payload.client_version = KeeperGlobals.client_version
 
         # Client ID should be URL-safe base64
-        client_id_str = @config.get_string(ConfigKeys::KEY_CLIENT_ID)
-        payload.client_id = client_id_str
-
-        @logger.debug("Client ID for payload: #{client_id_str}")
+        payload.client_id = @config.get_string(ConfigKeys::KEY_CLIENT_ID)
 
         # Public key is sent during initial binding only
 
@@ -1579,12 +1621,18 @@ module KeeperSecretsManager
           oidc_token, oidc_source = federated ? resolve_oidc_token : nil
 
           # Encrypt and sign payload
-          encrypted_payload = encrypt_and_sign_payload(config, transmission_key, payload, oidc_token: oidc_token)
+          payload_json = payload.to_json
+          encrypted_payload = encrypt_and_sign_payload(config, transmission_key, payload, payload_json,
+                                                       oidc_token: oidc_token)
 
           # Make request
           # Use custom post function for read-only operations (get_secret, get_folders)
           # This enables caching for disaster recovery
-          response = if @custom_post_function && (path == 'get_secret' || path == 'get_folders')
+          response = if @custom_post_function.equal?(CachingPostFunction) && path == 'get_secret'
+                       CachingPostFunction.call(url, transmission_key, encrypted_payload, @verify_ssl_certs,
+                                                app_key: config.get_bytes(ConfigKeys::KEY_APP_KEY),
+                                                request_json: payload_json)
+                     elsif @custom_post_function && (path == 'get_secret' || path == 'get_folders')
                        @custom_post_function.call(url, transmission_key, encrypted_payload, @verify_ssl_certs)
                      else
                        post_function(url, transmission_key, encrypted_payload)
@@ -1687,10 +1735,7 @@ module KeeperSecretsManager
       end
 
       # Encrypt and sign payload
-      def encrypt_and_sign_payload(config, transmission_key, payload, oidc_token: nil)
-        # Convert payload to JSON
-        payload_json = payload.to_json
-
+      def encrypt_and_sign_payload(config, transmission_key, payload, payload_json = payload.to_json, oidc_token: nil)
         # Log the field names and the size only, never the values
         fields = payload.respond_to?(:to_h) ? payload.to_h.keys : []
         @logger.debug("Payload fields: #{fields.join(', ')} (#{payload_json.bytesize} bytes)")
@@ -1970,6 +2015,26 @@ module KeeperSecretsManager
         end
       end
 
+      # Keys of a hash record that are not record data. The SDK reads them for the update
+      # and keeps them out of the encrypted JSON, as KeeperRecord#to_h does.
+      HASH_RECORD_META_KEYS = %w[uid revision record_key].freeze
+      private_constant :HASH_RECORD_META_KEYS
+
+      def hash_record_data(record)
+        record.reject { |k, _| HASH_RECORD_META_KEYS.include?(k.to_s) }
+      end
+
+      # The backend compares the revision as a number. Accept an Integer of 0 or more, or a
+      # String of digits such as "7". Raise for any other value, so that a bad revision does
+      # not change into the current revision on the server.
+      def update_revision(revision, record_uid)
+        return nil if revision.nil?
+        return revision if revision.is_a?(Integer) && !revision.negative?
+        return revision.to_i if revision.is_a?(String) && revision.match?(/\A\d+\z/)
+
+        raise ArgumentError, "Record #{record_uid} has a revision that is not a whole number of 0 or more"
+      end
+
       # Other helper methods...
       def prepare_update_payload(record_uid:, record_data:, record_key:, revision:, update_options: nil)
         payload = Dto::UpdatePayload.new
@@ -1979,7 +2044,6 @@ module KeeperSecretsManager
         payload.revision = revision
 
         if update_options
-          # nil clears UpdatePayload's 'general' default (BasePayload#to_h skips nil fields).
           payload.transaction_type = update_options.transaction_type
 
           # Handle links_to_remove
@@ -1996,7 +2060,6 @@ module KeeperSecretsManager
             end
           end
         end
-        # When update_options is nil: UpdatePayload keeps its default 'general' from #initialize.
 
         # Encrypt record data
         json_data = Utils.dict_to_json(record_data)

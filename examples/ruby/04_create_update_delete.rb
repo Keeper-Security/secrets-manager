@@ -86,9 +86,10 @@ begin
       transaction_type: 'rotation'
     )
 
+    # A transaction type stages the update. Finalize it, or the record stays staged.
     secrets_manager.update_secret_with_options(secret, update_options)
-    puts '✓ Password rotated with transaction tracking'
-    puts "  New password: #{new_password[0..5]}..." # Show first 6 chars only
+    secrets_manager.complete_transaction(record_uid)
+    puts '✓ Staged the password rotation and finalized it'
 
   rescue StandardError => e
     puts "✗ Error: #{e.message}"
@@ -108,7 +109,6 @@ begin
 
       if file_uids_to_remove.any?
         update_options = KeeperSecretsManager::Dto::UpdateOptions.new(
-          transaction_type: 'general',
           links_to_remove: file_uids_to_remove
         )
 
@@ -125,22 +125,26 @@ begin
     puts "✗ Error: #{e.message}"
   end
 
-  # 3.7. Non-finalizing save
-  puts "\n3.7. Non-finalizing save..."
+  # 3.7. save() with and without a transaction type
+  puts "\n3.7. Save with and without a transaction type..."
   begin
     secret = secrets_manager.get_secrets([record_uid]).first
     secret.notes = "Saved without finalizing on #{Time.now}"
 
-    # save() posts the update but does not call complete_transaction
+    # save() without a transaction type applies the update immediately
     secrets_manager.save(secret)
-    puts '✓ Saved without completing a transaction'
+    puts '✓ Saved; the update applies immediately'
 
     # Re-fetch before second save; the object is stale after the first save
     secret = secrets_manager.get_secrets([record_uid]).first
-    # save() with transaction_type starts a PAM rotation; caller must finalize separately
+    # save() with transaction_type stages the update; the caller finalizes or rolls it back
     secret.notes = "Staged rotation on #{Time.now}"
     secrets_manager.save(secret, transaction_type: 'rotation')
-    puts '✓ Staged rotation — call complete_transaction(uid) to finalize'
+    puts '✓ Staged rotation'
+
+    # Roll back the staged update
+    secrets_manager.complete_transaction(record_uid, rollback: true)
+    puts '✓ Rolled back the staged rotation'
   rescue StandardError => e
     puts "✗ Error: #{e.message}"
   end

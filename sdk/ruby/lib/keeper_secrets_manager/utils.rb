@@ -77,67 +77,99 @@ module KeeperSecretsManager
         generate_random_bytes(16)
       end
 
-      # Generate a cryptographically secure random password
+      # Generate a cryptographically secure random password.
       #
-      # @param length [Integer] Total password length (default: 64)
-      # @param lowercase [Integer] Minimum number of lowercase letters (default: 0)
-      # @param uppercase [Integer] Minimum number of uppercase letters (default: 0)
-      # @param digits [Integer] Minimum number of digit characters (default: 0)
-      # @param special_characters [Integer] Minimum number of special characters (default: 0)
-      # @return [String] Generated password
-      # @raise [ArgumentError] If parameters are invalid or minimums exceed length
+      # A positive count sets a minimum. A negative count sets an exact count.
+      # A zero count excludes the group. If all four counts are zero, use all
+      # groups that contain characters. Omit a count or use nil to allow the
+      # group without a minimum. The default does not guarantee a character
+      # from each group.
       #
-      # @example Generate a default 64-character password
+      # If all counts are zero or negative and the required characters do not
+      # fill the password, treat negative counts as minimums.
+      # The password can be longer than length if the counts require it.
+      # Raise an error if no allowed character can fill the remaining length.
+      #
+      # Check the custom special character set only when the generator uses
+      # it. Remove duplicate entries. Reject ASCII letters and digits, control
+      # characters, Unicode default ignorable characters, and whitespace other
+      # than ASCII space.
+      #
+      # @param length [Integer] Positive minimum password length (default: 32)
+      # @param lowercase [Integer, nil] Lowercase letter count
+      # @param uppercase [Integer, nil] Uppercase letter count
+      # @param digits [Integer, nil] Digit count
+      # @param special_characters [Integer, nil] Special character count
+      # @param special_characterset [String] Custom special character set that Ruby can convert to UTF-8
+      # @return [String] Generated password in UTF-8
+      # @raise [ArgumentError] If an argument is invalid
+      #
+      # @example Generate a 32-character password
       #   password = KeeperSecretsManager::Utils.generate_password
-      #   # => "Xk9$mP2...64 chars total"
       #
-      # @example Generate a 32-character password with specific requirements
+      # @example Use no digits and at least two special characters from a custom set
       #   password = KeeperSecretsManager::Utils.generate_password(
-      #     length: 32,
-      #     lowercase: 2,
-      #     uppercase: 2,
-      #     digits: 2,
-      #     special_characters: 2
+      #     length: 40,
+      #     digits: 0,
+      #     special_characters: 2,
+      #     special_characterset: '!?'
       #   )
-      #   # => "aB12$...32 chars with at least 2 of each type"
       #
-      # @example Use with record update
+      # @example Set and save a record password
       #   record = secrets_manager.get_secrets(['RECORD_UID']).first
       #   record.password = KeeperSecretsManager::Utils.generate_password(length: 20)
       #   secrets_manager.update_secret(record)
-      def generate_password(length: 64, lowercase: 0, uppercase: 0, digits: 0, special_characters: 0)
-        # Validate inputs
-        raise ArgumentError, 'Length must be positive' if length <= 0
-        raise ArgumentError, 'Character counts must be non-negative' if [lowercase, uppercase, digits, special_characters].any?(&:negative?)
+      def generate_password(length: 32, lowercase: nil, uppercase: nil, digits: nil, special_characters: nil,
+                            special_characterset: '"!@#$%()+;<>=?[]{}^.,')
+        raise ArgumentError, 'Length must be an integer' unless length.is_a?(Integer)
+        raise ArgumentError, 'Length must be positive' unless length.positive?
 
-        total_minimums = lowercase + uppercase + digits + special_characters
-        raise ArgumentError, "Sum of character minimums (#{total_minimums}) cannot exceed password length (#{length})" if total_minimums > length
-
-        # Character sets
-        lowercase_chars = 'abcdefghijklmnopqrstuvwxyz'
-        uppercase_chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'
-        digit_chars = '0123456789'
-        special_chars = '!@#$%^&*()_+-=[]{}|;:,.<>?'
-
-        # Build password character array
-        password_chars = []
-
-        # Add minimum required characters from each category
-        lowercase.times { password_chars << lowercase_chars[SecureRandom.random_number(lowercase_chars.length)] }
-        uppercase.times { password_chars << uppercase_chars[SecureRandom.random_number(uppercase_chars.length)] }
-        digits.times { password_chars << digit_chars[SecureRandom.random_number(digit_chars.length)] }
-        special_characters.times { password_chars << special_chars[SecureRandom.random_number(special_chars.length)] }
-
-        # Fill remaining length with random characters from all categories
-        remaining = length - total_minimums
-        all_chars = lowercase_chars + uppercase_chars + digit_chars + special_chars
-
-        remaining.times do
-          password_chars << all_chars[SecureRandom.random_number(all_chars.length)]
+        counts = [lowercase, uppercase, digits, special_characters]
+        unless counts.all? { |count| count.nil? || count.is_a?(Integer) }
+          raise ArgumentError, 'Character counts must be integers or nil'
+        end
+        unless special_characterset.is_a?(String)
+          raise ArgumentError, 'Special character set must be a string'
         end
 
-        # Shuffle using Fisher-Yates algorithm with SecureRandom for cryptographic security
-        # This ensures minimum characters aren't clustered at the beginning
+        required_counts = counts.map { |count| count&.abs || 0 }
+        remaining = length - required_counts.sum
+        all_zero = counts.all?(0)
+        all_exact = counts.all? { |count| count && count <= 0 }
+        fill_groups = counts.map do |count|
+          all_zero || count.nil? || count.positive? || (all_exact && count.negative?)
+        end
+
+        special_count = required_counts.last
+        special_chars = if special_count.positive? || (remaining.positive? && fill_groups.last)
+                          password_special_chars(special_characterset)
+                        else
+                          []
+                        end
+        if special_count.positive? && special_chars.empty?
+          raise ArgumentError, 'Special character set cannot be empty with a nonzero count'
+        end
+
+        groups = [
+          'abcdefghijklmnopqrstuvwxyz'.chars,
+          'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.chars,
+          '0123456789'.chars,
+          special_chars
+        ]
+        draws = required_counts.zip(groups)
+        if remaining.positive?
+          fill_chars = groups.zip(fill_groups).flat_map { |chars, allowed| allowed ? chars : [] }
+          if fill_chars.empty?
+            raise ArgumentError, 'No character set is available to fill the requested length'
+          end
+
+          draws << [remaining, fill_chars]
+        end
+        password_chars = draws.flat_map do |count, chars|
+          Array.new(count) { chars[SecureRandom.random_number(chars.length)] }
+        end
+
+        # Shuffle the characters with Fisher-Yates and SecureRandom.
         (password_chars.length - 1).downto(1) do |i|
           j = SecureRandom.random_number(i + 1)
           password_chars[i], password_chars[j] = password_chars[j], password_chars[i]
@@ -266,6 +298,23 @@ module KeeperSecretsManager
           sleep(delay)
           retry
         end
+      end
+
+      private
+
+      def password_special_chars(charset)
+        utf8 = charset.encode(Encoding::UTF_8)
+        # Conversion can skip the byte check when the input already uses UTF-8.
+        unless utf8.valid_encoding?
+          raise ArgumentError, 'Special character set contains invalid UTF-8'
+        end
+        if utf8.match?(/[A-Za-z0-9\p{Cc}\p{Default_Ignorable_Code_Point}]|(?! )\p{White_Space}/u)
+          raise ArgumentError, 'Special character set contains a character that is not allowed'
+        end
+
+        utf8.chars.uniq
+      rescue EncodingError
+        raise ArgumentError, 'Special character set cannot be converted to UTF-8'
       end
     end
   end

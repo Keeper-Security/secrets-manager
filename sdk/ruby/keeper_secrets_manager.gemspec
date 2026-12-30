@@ -27,6 +27,8 @@ Gem::Specification.new do |spec|
   spec.executables   = spec.files.grep(%r{\Aexe/}) { |f| File.basename(f) }
   spec.require_paths = ['lib']
 
+  spec.add_runtime_dependency 'base32', '~> 0.3'
+
   # base64 and logger were default gems through Ruby 3.x; Ruby 4.0 unbundled them.
   # Both are maintained by the Ruby core team — declaring them makes the implicit explicit.
   spec.add_runtime_dependency 'base64'

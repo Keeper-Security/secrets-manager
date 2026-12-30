@@ -18,12 +18,12 @@ Comprehensive offline test using mock infrastructure - tests all SDK functionali
 - Runs completely offline without config.base64
 
 **Requirements:**
-- None! Runs in complete isolation
+- Run `bundle install` from `sdk/ruby`. You do not need `config.base64`.
 
 **Usage:**
 ```bash
 export KEEPER_MOCK_MODE=true
-ruby -I lib test/integration/test_offline_mock.rb
+bundle exec ruby -I lib test/integration/test_offline_mock.rb
 ```
 
 #### 2. `full_crud_test.rb`
@@ -191,7 +191,7 @@ Quick API connectivity test to verify basic operations.
 ```bash
 # Run comprehensive offline mock test
 export KEEPER_MOCK_MODE=true
-ruby -I lib test/integration/test_offline_mock.rb
+bundle exec ruby -I lib test/integration/test_offline_mock.rb
 ```
 
 ### Online (With API Access)

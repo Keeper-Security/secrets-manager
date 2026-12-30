@@ -109,7 +109,7 @@ puts '4. Document both testing modes in README'
 
 # Test the offline mock
 puts "\nTesting offline mock functionality..."
-system('KEEPER_MOCK_MODE=true ruby -I lib test/integration/test_offline_mock.rb > /dev/null 2>&1')
+system('KEEPER_MOCK_MODE=true bundle exec ruby -I lib test/integration/test_offline_mock.rb > /dev/null 2>&1')
 if $?.success?
   puts '✅ Offline mock test passes!'
 else

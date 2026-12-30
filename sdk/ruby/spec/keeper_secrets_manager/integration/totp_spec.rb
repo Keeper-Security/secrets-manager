@@ -1,19 +1,7 @@
 require 'spec_helper'
 
-# Skip TOTP tests if base32 gem is not available
-begin
-  require 'keeper_secrets_manager/totp'
-  TOTP_AVAILABLE = true
-rescue LoadError
-  TOTP_AVAILABLE = false
-end
-
 RSpec.describe 'TOTP support', :integration do
-  # TOTP is pure logic - no API calls needed
-  # Tests the KeeperSecretsManager::TOTP module
-
-  if TOTP_AVAILABLE
-    describe KeeperSecretsManager::TOTP do
+  describe KeeperSecretsManager::TOTP do
     let(:test_secret) { 'JBSWY3DPEHPK3PXP' }
 
     describe '.generate_code' do
@@ -361,12 +349,6 @@ RSpec.describe 'TOTP support', :integration do
 
         expect(code).to match(/^\d{6}$/)
       end
-    end
-  end
-  else
-    # TOTP not available - add placeholder test
-    it 'requires base32 gem for TOTP support' do
-      skip 'Install base32 gem to enable TOTP tests: gem install base32'
     end
   end
 end
