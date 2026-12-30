@@ -77,6 +77,14 @@ module KeeperSecretsManager
           begin
             proxy_uri = URI.parse(@proxy_url)
             raise ArgumentError, invalid_proxy_message unless proxy_uri.is_a?(URI::HTTP) && !proxy_uri.host.to_s.empty?
+
+            # An unescaped / ? or # in the user name or password ends the authority early, so the
+            # parser reads part of the credential as the host and port. The real @ then lands in the
+            # path, query or fragment, so reject an @ there. A port outside 1 to 65535 is also
+            # rejected, because it can be the start of a password when the host is missing.
+            after_host = [proxy_uri.path, proxy_uri.query, proxy_uri.fragment].join
+            bad_port = !(1..65_535).cover?(proxy_uri.port)
+            raise ArgumentError, invalid_proxy_message if after_host.include?('@') || bad_port
           rescue URI::InvalidURIError
             raise ArgumentError, invalid_proxy_message, cause: nil
           end
