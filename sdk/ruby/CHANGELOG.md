@@ -28,6 +28,7 @@
 - **KSM-1046**: `get_folders` now works as the first call on a newly bound application. After the bind reply it sends one more request, so a write right after that first call (for example `create_secret` in a classic folder) succeeds.
 - **KSM-2013**: The Ruby SDK now requires `base32` (`~> 0.3`), even if you do not use TOTP. RubyGems and Bundler install it with the SDK.
 - **KSM-1390**: An offline `get_secrets` call uses the cache only for the same server, client, and request. The SDK uses the cache after a connection error or a timeout before it receives an HTTP status. It also uses the cache when the proxy in `http_proxy` answers the `CONNECT` request with 502, 503, or 504. It no longer uses the cache after a TLS error, a protocol error, or another error reply from the proxy.
+- **KSM-1278**: The SDK now decodes a percent-encoded user name and password in `proxy_url`, `HTTPS_PROXY` or `https_proxy` before it sends them to the proxy. For example, `http://svc:p%40ss%2Fword@proxy.corp:8080` now sends the password `p@ss/word`. Earlier versions sent the encoded text, so the proxy refused the credentials. A literal `%` in the proxy user name or password must now be written as `%25`.
 
 ### Security
 - **KSM-1964**: `inspect` on `SecretsManager` and on the storage classes no longer prints the application key, the private key or the proxy credentials. `SecretsManager#inspect` now shows the hostname only, and a storage object shows its class name only. Values that reach irb, test failure messages or a log line through `inspect` no longer carry key material.

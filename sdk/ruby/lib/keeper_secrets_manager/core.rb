@@ -1617,13 +1617,15 @@ module KeeperSecretsManager
           proxy_uri = URI(@proxy_url)
 
           # Create HTTP client with proxy
+          # The URL holds the user name and password percent-encoded. Decode them before use.
+          # decoded_user and decoded_password keep a literal "+", and return nil when the part is missing.
           http = Net::HTTP.new(
             uri.host,
             uri.port,
             proxy_uri.host,
             proxy_uri.port,
-            proxy_uri.user,
-            proxy_uri.password
+            proxy_uri.decoded_user,
+            proxy_uri.decoded_password
           )
 
           @logger.debug("Using HTTP proxy: #{proxy_uri.host}:#{proxy_uri.port}")
