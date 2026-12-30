@@ -59,6 +59,6 @@ jobs:
           python -m pip install -r requirements.txt
           python -m pip install pytest setuptools
           python -m pip install -e .
-      - name: Run the cache tests
+      - name: Run the cache and federated tests
         run: |
-          python -m pytest tests/cache_test.py -v -rs
+          python -m pytest tests/cache_test.py tests/federated_test.py -v -rs

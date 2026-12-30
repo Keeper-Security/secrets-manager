@@ -182,13 +182,25 @@ class InMemoryKeyValueStorage(KeyValueStorage):
 
         elif isinstance(config, str):
 
-            if InMemoryKeyValueStorage.is_base64(config):
+            text_size = len(config)
+            # A base64 config can have line breaks or a line end, for example from a file or a
+            # tool that wraps lines. JSON text never passes this check, because it has braces.
+            compact = ''.join(config.split())
+            if InMemoryKeyValueStorage.is_base64(compact):
                 # Decode if config json was provided as base64 string
-                config = utils.base64_to_string(config)
+                try:
+                    config = utils.base64_to_string(compact)
+                except (exceptions.KeeperError, UnicodeDecodeError):
+                    config = None
 
-            config = json_to_dict(config)
-            if not config:
-                raise exceptions.KeeperError("Could not load config data. Json text size: %s" % str(len(config)))
+            # The message never contains the config text: it holds keys
+            try:
+                config = json_to_dict(config) if config is not None else None
+            except (ValueError, RecursionError):
+                # Text that is nested too deep, or a number with too many digits
+                config = None
+            if not config or not isinstance(config, dict):
+                raise exceptions.KeeperError("Could not load config data. Json text size: %s" % str(text_size))
 
         for key in config:
             self.config[ConfigKeys.get_enum(key)] = config[key]

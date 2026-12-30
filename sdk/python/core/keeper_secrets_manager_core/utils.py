@@ -678,6 +678,11 @@ def populate_windows_localized_admin_names_win32api():
                         localized_admins.append(line.strip())
 
 
+# The config files that already got the "too open" warning in this process. The SDK reads the config
+# many times for each call, so the warning shows one time for each file.
+_config_mode_warned = set()
+
+
 def check_config_mode(file, color_mod=None, logger=None) -> bool:
     """Check for correct permissions on file
 
@@ -767,10 +772,13 @@ def check_config_mode(file, color_mod=None, logger=None) -> bool:
                     if mode[-2:] == "00":
                         retval = True
                     else:
-                        print("The config file mode, {}, is too open. "
-                            "It is recommended to execute 'chmod 0600 {}' to remove group and user "
-                            "access. To disable this warning, set the environment variable "
-                            "'KSM_CONFIG_SKIP_MODE_WARNING' to 'TRUE'.".format(mode[-4:], file), file=sys.stderr)
+                        warned_key = os.path.abspath(file)
+                        if warned_key not in _config_mode_warned:
+                            _config_mode_warned.add(warned_key)
+                            print("The config file mode, {}, is too open. "
+                                "It is recommended to execute 'chmod 0600 {}' to remove group and user "
+                                "access. To disable this warning, set the environment variable "
+                                "'KSM_CONFIG_SKIP_MODE_WARNING' to 'TRUE'.".format(mode[-4:], file), file=sys.stderr)
                         retval = False
     except (FileNotFoundError, PermissionError):
         raise

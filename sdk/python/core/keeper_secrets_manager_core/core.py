@@ -11,6 +11,7 @@
 
 import errno
 import hmac
+import inspect
 import json
 import logging
 import os
@@ -20,6 +21,7 @@ import requests
 import stat
 import sys
 import time
+import warnings
 from base64 import urlsafe_b64decode
 from http import HTTPStatus
 from typing import List, Tuple, Optional
@@ -35,10 +37,10 @@ from keeper_secrets_manager_core.dto.payload import GetPayload, \
     EncryptedPayload, KSMHttpResponse, CreatePayload, FileUploadPayload, \
     DeletePayload, CreateFolderPayload, UpdateFolderPayload, \
     DeleteFolderPayload, CreateOptions, QueryOptions
-from keeper_secrets_manager_core.exceptions import KeeperError, KeeperThrottleError
+from keeper_secrets_manager_core.exceptions import KeeperError, KeeperOidcError, KeeperThrottleError
 from keeper_secrets_manager_core.keeper_globals import keeper_public_keys, \
     keeper_secrets_manager_sdk_client_id, logger_name, keeper_servers, \
-    MAX_THROTTLE_RETRIES, BASE_THROTTLE_DELAY_SEC
+    MAX_THROTTLE_RETRIES, BASE_THROTTLE_DELAY_SEC, MAX_KEY_ROTATION_RETRIES
 from keeper_secrets_manager_core.storage import FileKeyValueStorage, \
     KeyValueStorage, InMemoryKeyValueStorage
 from keeper_secrets_manager_core.utils import base64_to_bytes, dict_to_json, \
@@ -60,79 +62,203 @@ _FOLDER_DELETE_NOT_FOUND = ("Folder [{}] is either not associated with this devi
                             " or doesn't exist")
 
 AUTH_TYPE_OAUTH = 'oauth'
-# Federated token sources, the same names as the other KSM SDKs (JavaScript, Go, .NET, Java, Ruby, Rust).
+# The token sources of a federated (OIDC) client, the same names as in the other KSM SDKs.
 OIDC_TOKEN_FILE_ENV = 'KSM_OIDC_TOKEN_FILE'
 OIDC_TOKEN_ENV = 'KSM_OIDC_TOKEN'
-# Earlier names, still read when the KSM_OIDC_* variable is not set.
-FEDERATED_TOKEN_FILE_ENV = 'KSM_FEDERATED_TOKEN_FILE'
-FEDERATED_TOKEN_ENV = 'KSM_FEDERATED_TOKEN'
 
 
-# A federated token is a signed JWT in compact form (three base64url parts joined by dots), at most
+# An OIDC token is a signed JWT in compact form (three base64url parts joined by dots), at most
 # this long, whatever its source. A token file larger than this is refused before it is read, so a
 # wrong path (a device, a FIFO, a large file) can't fill memory or block a request.
 OIDC_TOKEN_MAX_LENGTH = 16384
 OIDC_TOKEN_RULE = 'three base64url parts, at most %d characters' % OIDC_TOKEN_MAX_LENGTH
-_OIDC_TOKEN_SHAPE = re.compile(r'^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$')
+_OIDC_TOKEN_SHAPE = re.compile(r'[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+')
+# Text in a server reply that looks like a JWT. The SDK removes it from a rejection, in case the server
+# echoes the token. One form starts with "eyI" or "eyJ", the base64url form of a JSON object. The other
+# form is three base64url parts with dots between them. Its first two parts have 16 or more characters,
+# so a host name with shorter labels stays. A host name with two long labels in a row goes too. Its last
+# part can hold dots, so a token after a dotted word goes too. A match does not start after a letter, so
+# a word such as "keyIdentifier" stays.
+_OIDC_TOKEN_ECHO = re.compile(r'(?:(?<![A-Za-z])ey[IJ][A-Za-z0-9_.-]{8,}'
+                              r'|(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_.-]{8,})')
+
+_OIDC_SOURCE_OPTION = 'the oidc_token option'
+_OIDC_SOURCE_CALLABLE = 'the oidc_token callable'
+_OIDC_AUTH_TYPE_MISTYPED = "The authType in the configuration must be 'oauth' in lowercase, with no spaces"
+_OIDC_ONE_TIME_TOKEN = 'This configuration holds an OIDC client, which does not use a one-time token'
+_OIDC_NO_TOKEN_SOURCE = ('No OIDC token source is configured: pass the oidc_token option, or set {} or {}'
+                         .format(OIDC_TOKEN_FILE_ENV, OIDC_TOKEN_ENV))
+_OIDC_NO_HOSTNAME = ('The OIDC configuration is missing hostname: add it to the configuration, pass hostname,'
+                     ' or set KSM_HOSTNAME')
+# Commander also makes a federated config for vault-session access. That config has no appKey.
+_OIDC_NO_APP_KEY = ('The OIDC configuration is missing appKey. A config that Commander makes for'
+                    ' vault-session access is for Commander, not for this SDK')
+_OIDC_OWNER_KEY_WARNING = ('The OIDC configuration has no appOwnerPublicKey. Reads work, but creating records'
+                           ' in classic shared folders and uploading files will fail.')
+_OIDC_OWNER_KEY_MISSING = ('The OIDC configuration has no appOwnerPublicKey. The SDK needs it to create a'
+                           ' record in a classic shared folder or to upload a file.')
+_OIDC_TOKEN_IGNORED = ("An OIDC token option is set, but the configuration is not a federated (authType"
+                       " 'oauth') configuration. The SDK ignores the token and signs requests.")
+_UNSAVED_CONFIG_WARNING = {
+    ConfigKeys.KEY_SERVER_PUBLIC_KEY_ID: 'Could not save the serverPublicKeyId to the configuration.'
+                                         ' The SDK keeps the id in memory only.',
+    ConfigKeys.KEY_SERVER_PUBLIC_KEY: 'Could not save the serverPublicKey to the configuration.'
+                                      ' The SDK keeps the key in memory only.',
+}
+# Hints for the server messages of a refused OIDC request, the same as in the other KSM SDKs
+_OIDC_ADMIN_HINT = 'Check the federated client settings with your Keeper administrator'
+_OIDC_HINTS = {
+    'Token is invalid':
+        "Check the token's issuer, subject, audience (https://<Keeper host>) and expiry against the federated client",
+    'Unable to verify token':
+        "Keeper could not fetch the issuer's signing keys (OIDC discovery or JWKS URI) over public HTTPS",
+    'Federated authentication is not available': 'Federated authentication is not enabled on this Keeper server',
+    'Federated authentication is only allowed for general clients': _OIDC_ADMIN_HINT,
+    'Secrets Manager access is not allowed for this client': _OIDC_ADMIN_HINT,
+    'Vault session is not available for this client': _OIDC_ADMIN_HINT,
+}
+_OIDC_HEADER_SIZE_HINT = ("A 400 reply without a Keeper error code can mean the request headers are too large;"
+                          " check the OIDC token's size")
 
 
 def _is_oidc_token_shape(token):
-    return len(token) <= OIDC_TOKEN_MAX_LENGTH and _OIDC_TOKEN_SHAPE.match(token) is not None
+    return len(token) <= OIDC_TOKEN_MAX_LENGTH and _OIDC_TOKEN_SHAPE.fullmatch(token) is not None
 
 
-def _read_oidc_token_file(path, env_name):
-    """The text of the token file named by env_name. Errors name the variable, never the path or the content."""
-    def error(problem):
-        return KeeperError('The OIDC token file named by {} {}'.format(env_name, problem))
+def _is_oidc_config(config):
+    """True for a federated (OIDC) client config. Only the exact authType 'oauth' counts.
 
+    A case or space variant of 'oauth' raises KeeperOidcError, so the SDK never signs a request for a
+    mistyped federated config.
+    """
+    auth_type = config.get(ConfigKeys.KEY_AUTH_TYPE)
+    if auth_type == AUTH_TYPE_OAUTH:
+        return True
+    if isinstance(auth_type, str) and auth_type.strip().lower() == AUTH_TYPE_OAUTH:
+        raise KeeperOidcError(_OIDC_AUTH_TYPE_MISTYPED)
+    return False
+
+
+def _is_existing_oidc_config(config):
+    """_is_oidc_config for the constructor, before it parses a one-time token.
+
+    A read through FileKeyValueStorage makes a missing file and rewrites a blank file. A token error must
+    not change the file. So for a plain config file, this check reads the file directly first. A file that
+    is missing, cannot be read, or is blank is not federated. A storage of another kind gets a full read.
+    A storage does not have to be a KeyValueStorage. The check needs only its get method.
+    """
+    storage_type = type(config)
+    if (getattr(storage_type, 'read_storage', None) is FileKeyValueStorage.read_storage
+            and getattr(storage_type, 'get', None) is FileKeyValueStorage.get):
+        try:
+            with open(config.default_config_file_location, 'rb') as fh:
+                # The same blank test as read_storage, which strips the text after the read
+                if not fh.read().decode('utf-8', errors='replace').strip():
+                    return False
+        except OSError:
+            return False
+    return _is_oidc_config(config)
+
+
+_PACKAGE = __name__.rpartition('.')[0] or __name__
+
+
+def _in_package(module_name):
+    return isinstance(module_name, str) and (module_name == _PACKAGE or module_name.startswith(_PACKAGE + '.'))
+
+
+def _caller_stacklevel():
+    """The warnings.warn stacklevel for a warning from the function that calls this function.
+
+    The level points to the first frame outside of this package, so the warning shows the line of the
+    application. The check uses module names only, so it does not use the file system.
+    """
+    level = 1
+    frame = sys._getframe(1)
+    try:
+        while frame is not None and _in_package(frame.f_globals.get('__name__')):
+            frame = frame.f_back
+            level += 1
+    finally:
+        frame = None
+    return level
+
+
+def _env_value(name):
+    """The value of the environment variable without the white space around it. A blank value counts as not set."""
+    return (os.environ.get(name) or '').strip()
+
+
+def _is_blank(value):
+    return value is None or not str(value).strip()
+
+
+def _scrub_oidc_echo(text):
+    return _OIDC_TOKEN_ECHO.sub('[removed]', text)
+
+
+def _token_file_os_problem(error_number):
+    # Fixed texts only: the system message of an OSError holds the path.
+    if error_number in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+        return 'does not exist'
+    if error_number in (errno.EACCES, errno.EPERM):
+        return 'cannot be read: permission denied'
+    return 'cannot be read'
+
+
+def _read_oidc_token_file(path):
+    """The text of the token file. Errors name KSM_OIDC_TOKEN_FILE, never the path or the content.
+
+    The function raises the error after it closes the file and outside of an except block. So the error
+    has no chained OSError, which holds the path. The function clears the read data first, so no traceback
+    frame holds it.
+    """
+    problem = None
+    text = data = chunk = None
     fd = None
     try:
         # os.stat follows symlinks, so a projected Kubernetes token (a symlink) still works. A FIFO
         # or a device fails this check and is never opened.
         st = os.stat(path)
         if not stat.S_ISREG(st.st_mode):
-            raise error('is not a regular file')
-        if st.st_size > OIDC_TOKEN_MAX_LENGTH:
-            raise error('is larger than {} bytes'.format(OIDC_TOKEN_MAX_LENGTH))
-        # The path can change after os.stat: O_NONBLOCK keeps the open from waiting on a FIFO, and
-        # fstat checks the file that is open.
-        fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_BINARY', 0))
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise error('is not a regular file')
-        # Read at most one byte past the limit, so a file that grew after os.stat fails too.
-        data = b''
-        while len(data) <= OIDC_TOKEN_MAX_LENGTH:
-            chunk = os.read(fd, OIDC_TOKEN_MAX_LENGTH + 1 - len(data))
-            if not chunk:
-                break
-            data += chunk
-        if len(data) > OIDC_TOKEN_MAX_LENGTH:
-            raise error('is larger than {} bytes'.format(OIDC_TOKEN_MAX_LENGTH))
-        try:
-            return data.decode('utf-8')
-        except UnicodeDecodeError:
-            raise error('is not UTF-8 text') from None
-    except KeeperError:
-        raise
+            problem = 'is not a regular file'
+        elif st.st_size > OIDC_TOKEN_MAX_LENGTH:
+            problem = 'is larger than {} bytes'.format(OIDC_TOKEN_MAX_LENGTH)
+        else:
+            # The path can change after os.stat. O_NONBLOCK keeps the open from waiting on a FIFO. fstat
+            # checks the file that is open.
+            fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_BINARY', 0))
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                problem = 'is not a regular file'
+            else:
+                # Read at most one byte past the limit, so a file that grew after os.stat fails too.
+                data = b''
+                while len(data) <= OIDC_TOKEN_MAX_LENGTH:
+                    chunk = os.read(fd, OIDC_TOKEN_MAX_LENGTH + 1 - len(data))
+                    if not chunk:
+                        break
+                    data += chunk
+                if len(data) > OIDC_TOKEN_MAX_LENGTH:
+                    problem = 'is larger than {} bytes'.format(OIDC_TOKEN_MAX_LENGTH)
+                else:
+                    try:
+                        text = data.decode('utf-8')
+                    except UnicodeDecodeError:
+                        problem = 'is not UTF-8 text'
     except OSError as e:
-        # Only the error code, such as ENOENT: the path and the system message stay out.
-        code = errno.errorcode.get(e.errno) if e.errno else None
-        raise error('could not be read ({})'.format(code) if code else 'could not be read') from None
+        problem = _token_file_os_problem(e.errno)
     finally:
         if fd is not None:
             try:
                 os.close(fd)
             except OSError:
                 pass
-
-
-def _env_first(*names):
-    """The first of the environment variables that is set, as (name, value), or (None, None)"""
-    for name in names:
-        value = os.environ.get(name)
-        if value:
-            return name, value
-    return None, None
+    data = chunk = None
+    if problem is not None:
+        text = path = None
+        raise KeeperOidcError('The file named by {} {}'.format(OIDC_TOKEN_FILE_ENV, problem),
+                              token_source=OIDC_TOKEN_FILE_ENV)
+    return text
 
 
 def find_secrets_by_title(record_title, records):
@@ -181,21 +307,21 @@ class SecretsManager:
                  proxy_url=None,
                  server_public_key=None,
                  server_public_key_id=None,
-                 federated_token=None,
                  oidc_token=None,
                  ):
         """Construct a SecretsManager client.
 
-        Federated clients: a config with ``"authType": "oauth"`` has no private key. Every request carries a
-        token from the client's identity provider instead.
+        Federated (OIDC) clients: a config with ``"authType": "oauth"`` has no private key. Every request
+        carries a token from the client's identity provider instead. The SDK never binds such a config
+        and never writes a token into it.
 
-        :param oidc_token: The federated token (JWT) for a federated config, or a callable that returns
-            one. A callable is called for every request, so it can return a fresh token. If omitted,
-            the token is read from the file in ``KSM_OIDC_TOKEN_FILE`` (re-read on every request, for
-            rotated tokens such as Kubernetes projected tokens) or from ``KSM_OIDC_TOKEN``. These are the
-            same names as in the other KSM SDKs. The earlier names ``KSM_FEDERATED_TOKEN_FILE`` and
-            ``KSM_FEDERATED_TOKEN`` are still read when the ``KSM_OIDC_*`` variable is not set.
-        :param federated_token: The earlier name of ``oidc_token``. Pass one or the other, not both.
+        :param oidc_token: The OIDC token (a signed JWT) for a federated config, or a callable that
+            returns one. The SDK calls a callable for each request attempt, so it can return a fresh
+            token. If omitted, the SDK reads the token from the file named by ``KSM_OIDC_TOKEN_FILE``
+            (again for each attempt, so a rotated token such as a Kubernetes projected token works), or
+            else from ``KSM_OIDC_TOKEN``. A blank variable counts as not set. When
+            ``KSM_OIDC_TOKEN_FILE`` is set but the SDK cannot use the file, it does not use
+            ``KSM_OIDC_TOKEN``. The SDK ignores this option for a config that is not federated.
 
         Custom-server-key parameters (KSM-932) — both optional, intended for
         isolated deployments where the server public key is not shipped with
@@ -211,6 +337,9 @@ class SecretsManager:
             ``serverPublicKeyId``. If omitted, an existing value in config
             is preserved.
 
+        A federated config can fail to save these values, for example a read-only file. Then the SDK keeps
+        each value in memory for this client and shows one warning for each value.
+
         Precedence when multiple provisioning paths supply a custom key:
         programmatic params (this constructor) > one-time-token segments
         > pre-existing config file values.
@@ -223,38 +352,58 @@ class SecretsManager:
 
         self.token = None
         self.hostname = None
+        self.oidc_token = oidc_token
+        # No frame of a constructor error keeps the token
+        oidc_token = None
+
+        # Init the log, create a logger for the core. The first config read can log.
+        self._init_logger(log_level=log_level)
+        self.logger = logging.getLogger(logger_name)
 
         # If the config is not defined and the KSM_CONFIG env var exists, get the config from the env var.
-        if config is None and os.environ.get("KSM_CONFIG") is not None:
+        config_from_env = config is None and os.environ.get("KSM_CONFIG") is not None
+        if config_from_env:
             config = InMemoryKeyValueStorage(os.environ.get("KSM_CONFIG"))
-        elif token:
+        elif config is None:
+            # This reads nothing yet. KSM_CONFIG_FILE can name a federated config.
+            config = FileKeyValueStorage()
+
+        # The constructor checks a federated config before it parses a token and before it writes to the
+        # config. A mistyped authType fails here too, before a one-time token can bind the config.
+        federated = _is_existing_oidc_config(config)
+        if federated:
+            # Any token that is not blank fails here, so a federated config never gets the IL5 key
+            # material of a token
+            self._check_oidc_config(config, token, hostname)
+        elif token and not config_from_env:
 
             token = token.strip()
             token_parts = token.split(":")
 
             if len(token_parts) == 1:
-                if not hostname:
-                    raise ValueError('The hostname must be present in the token or provided as a parameter')
-
                 self.token = token
-                self.hostname = hostname
+                self.hostname = self._one_time_token_hostname(hostname)
             else:
-                token_host = keeper_servers.get(token_parts[0].upper())
+                prefix = token_parts[0].strip()
+                token_host = keeper_servers.get(prefix.upper())
 
                 if token_host:
                     # meaning that token contained abbreviation:
                     #   ex. 'US:ONE_TIME_TOKEN'
                     self.hostname = token_host
-                else:
+                elif prefix:
                     # meaning that token contained url prefix:
                     #   ex. ksm.company.com:ONE_TIME_TOKEN
-                    self.hostname = token_parts[0]
+                    self.hostname = prefix
+                else:
+                    # A blank prefix counts as not set, as for a token without a prefix
+                    self.hostname = self._one_time_token_hostname(hostname)
 
                 self.token = token_parts[1]
 
                 # Layer 2: IL5 OTT carries embedded key material as extra segments
                 # Format: IL5:[clientKey]:[keyId]:[serverPublicKeyBase64]
-                if token_parts[0].upper() == 'IL5' and len(token_parts) > 2:
+                if prefix.upper() == 'IL5' and len(token_parts) > 2:
                     if len(token_parts) != 4:
                         raise ValueError(
                             "Malformed IL5 one-time token: expected exactly 4 segments "
@@ -270,10 +419,6 @@ class SecretsManager:
                     self._il5_key_id = token_parts[2]
                     self._il5_server_public_key = token_parts[3]
 
-        # Init the log, create a logger for the core.
-        self._init_logger(log_level=log_level)
-        self.logger = logging.getLogger(logger_name)
-
         # Accept the env var KSM_SKIP_VERIFY. Modules like 'requests' already use it.
         self.verify_ssl_certs = verify_ssl_certs
         if os.environ.get("KSM_SKIP_VERIFY") is not None:
@@ -282,14 +427,22 @@ class SecretsManager:
 
         self.custom_post_function = custom_post_function
 
-        if config is None:
-            config = FileKeyValueStorage()
+        self.config: KeyValueStorage = config
+        # Config values that a federated config could not save, for example into a read-only file. The key
+        # is the config key. The value is (the stored value at that time, the value in use).
+        self._unsaved_config = {}
+        self._warnings_given = set()
+
+        if federated:
+            # A federated client never binds, so nothing from a token goes into its config. The hostname
+            # option applies only when KSM_HOSTNAME and the config have no hostname.
+            self.hostname = helpers.server_setting(hostname)
 
         # If the server or client key are set in the args, make sure they makes it's way into the config. They
         # will override what is already in the config if they exist.
         if self.token is not None:
             config.set(ConfigKeys.KEY_CLIENT_KEY, self.token)
-        if self.hostname is not None:
+        if self.hostname is not None and not federated:
             config.set(ConfigKeys.KEY_HOSTNAME, self.hostname)
 
         # Layer 2: IL5 OTT with embedded key material — write before key ID validation runs
@@ -299,12 +452,16 @@ class SecretsManager:
 
         # Layer 3: programmatic injection — takes precedence over config file, written before validation
         if server_public_key:
-            config.set(ConfigKeys.KEY_SERVER_PUBLIC_KEY, server_public_key)
+            self._set_config_value(ConfigKeys.KEY_SERVER_PUBLIC_KEY, server_public_key, federated)
         if server_public_key_id:
-            config.set(ConfigKeys.KEY_SERVER_PUBLIC_KEY_ID, server_public_key_id)
+            self._set_config_value(ConfigKeys.KEY_SERVER_PUBLIC_KEY_ID, server_public_key_id, federated)
 
-        # Make sure our public key id is set and pointing an existing key.
-        if config.get(ConfigKeys.KEY_SERVER_PUBLIC_KEY_ID) is None:
+        # Make sure our public key id is set and pointing an existing key. A federated config can be
+        # read-only, for example a mounted Kubernetes Secret. So the SDK does not write the default into
+        # it. It picks the key id for each request (see _transmission_key_settings).
+        if federated:
+            pass
+        elif config.get(ConfigKeys.KEY_SERVER_PUBLIC_KEY_ID) is None:
             self.logger.debug("Setting public key id to the default: {}".format(SecretsManager.default_key_id))
             config.set(ConfigKeys.KEY_SERVER_PUBLIC_KEY_ID, SecretsManager.default_key_id)
         elif config.get(ConfigKeys.KEY_SERVER_PUBLIC_KEY_ID) not in keeper_public_keys:
@@ -314,15 +471,90 @@ class SecretsManager:
                     SecretsManager.default_key_id))
                 config.set(ConfigKeys.KEY_SERVER_PUBLIC_KEY_ID, SecretsManager.default_key_id)
 
-        self.config: KeyValueStorage = config
-
         self.proxy_url = proxy_url or None
 
-        if oidc_token is not None and federated_token is not None:
-            raise ValueError("Pass oidc_token or federated_token (its earlier name), not both")
-        self.federated_token = oidc_token if oidc_token is not None else federated_token
-
         self._init()
+
+    @staticmethod
+    def _one_time_token_hostname(hostname):
+        """The hostname option for a one-time token that does not give a server.
+
+        The SDK uses the rule of get_server. A blank value or a value that is not a string counts as not set.
+        """
+        host = helpers.server_setting(hostname)
+        if host is None:
+            raise ValueError('The hostname must be present in the token or provided as a parameter')
+        return host
+
+    def _check_oidc_config(self, config, token, hostname):
+        """Check a federated config before the constructor parses a token, writes, or binds. Raises KeeperOidcError."""
+        # The SDK refuses any token that is not blank, also a prefix such as 'US:' alone
+        if token is not None and not _is_blank(token):
+            raise KeeperOidcError(_OIDC_ONE_TIME_TOKEN)
+        if _is_blank(config.get(ConfigKeys.KEY_CLIENT_ID)):
+            raise KeeperOidcError('The OIDC configuration is missing clientId')
+        if _is_blank(config.get(ConfigKeys.KEY_APP_KEY)):
+            raise KeeperOidcError(_OIDC_NO_APP_KEY)
+        # Without a hostname, the SDK would send the token to the default (US) server
+        if not helpers.has_server(hostname, config):
+            raise KeeperOidcError(_OIDC_NO_HOSTNAME)
+        if self.oidc_token is None and not _env_value(OIDC_TOKEN_FILE_ENV) and not _env_value(OIDC_TOKEN_ENV):
+            raise KeeperOidcError(_OIDC_NO_TOKEN_SOURCE)
+
+    def _warn_once(self, key, message):
+        """Show the warning one time for this client. The SDK logger is off by default, so this uses warnings.
+
+        The warning shows the line of the application that called the SDK.
+        """
+        if key in self._warnings_given:
+            return
+        self._warnings_given.add(key)
+        warnings.warn(message, UserWarning, stacklevel=_caller_stacklevel())
+
+    def _config_value(self, key):
+        """The config value in use: a value that the SDK could not save wins while the stored value stays the same"""
+        stored = self.config.get(key)
+        unsaved = self._unsaved_config.get(key)
+        if unsaved is not None and unsaved[0] == stored:
+            return unsaved[1]
+        return stored
+
+    def _set_config_value(self, key, value, federated):
+        """Save a server key setting. A federated config keeps the value in memory if the save fails.
+
+        A config that is not federated fails with the save error, as before.
+        """
+        if not federated:
+            self.config.set(key, value)
+            return
+        stored = self.config.get(key)
+        if stored == value:
+            self._unsaved_config.pop(key, None)
+            return
+        saved = True
+        try:
+            self.config.set(key, value)
+        except Exception:
+            saved = False
+        if saved:
+            self._unsaved_config.pop(key, None)
+            return
+        # The SDK does not show the save error, because its message holds the config path. The SDK warns
+        # after the except block. So a filter that makes the warning an error does not chain the save error.
+        self._unsaved_config[key] = (stored, value)
+        self._warn_once(('unsaved', key), _UNSAVED_CONFIG_WARNING[key])
+
+    def _transmission_key_settings(self, federated):
+        """The server key id and the custom server key (or None) for the next request"""
+        key_id = self._config_value(ConfigKeys.KEY_SERVER_PUBLIC_KEY_ID)
+        custom_key = self._config_value(ConfigKeys.KEY_SERVER_PUBLIC_KEY)
+        if key_id is not None:
+            key_id = str(key_id)
+        # A federated config can have no key id or an id that this SDK does not know. The SDK does not
+        # change the config for this: it uses the default, and the server answers with the id it wants.
+        if federated and (_is_blank(key_id) or (key_id not in keeper_public_keys and not custom_key)):
+            key_id = SecretsManager.default_key_id
+        return key_id, custom_key
 
     @staticmethod
     def _init_logger(log_level=None):
@@ -365,21 +597,14 @@ class SecretsManager:
         client_id = self.config.get(ConfigKeys.KEY_CLIENT_ID)
 
         if self.is_federated():
-            # a federated client never binds: the config already has the client id and the app key,
-            # and the federated token takes the place of the private key
-            if self.token:
-                raise ValueError("A federated (OAuth) config can't be used with a One Time Token")
-            for key in (ConfigKeys.KEY_CLIENT_ID, ConfigKeys.KEY_APP_KEY):
-                if not self.config.get(key):
-                    raise ValueError("Federated (OAuth) config is missing \"{}\"".format(key.value))
-            if not (self.federated_token
-                    or _env_first(OIDC_TOKEN_FILE_ENV, FEDERATED_TOKEN_FILE_ENV)[0]
-                    or _env_first(OIDC_TOKEN_ENV, FEDERATED_TOKEN_ENV)[0]):
-                raise ValueError("Federated (OAuth) config needs a federated token: pass oidc_token,"
-                                 " or set {} or {}".format(OIDC_TOKEN_FILE_ENV, OIDC_TOKEN_ENV))
-            if not self.config.get(ConfigKeys.KEY_OWNER_PUBLIC_KEY):
-                self.logger.warning("Federated config has no appOwnerPublicKey: records can be read, but not created")
+            # A federated client never binds. The config already has the client id and the app key. The
+            # OIDC token takes the place of the private key. The constructor checked the config.
+            if _is_blank(self.config.get(ConfigKeys.KEY_OWNER_PUBLIC_KEY)):
+                self._warn_once('owner-key', _OIDC_OWNER_KEY_WARNING)
             return
+
+        if self.oidc_token is not None:
+            self._warn_once('token-ignored', _OIDC_TOKEN_IGNORED)
 
         unbound_token = False
         if self.token:
@@ -432,33 +657,89 @@ class SecretsManager:
                 self.config.set(ConfigKeys.KEY_PRIVATE_KEY, bytes_to_base64(private_key_der))
 
     def is_federated(self):
-        """True for a federated client config, which authenticates with a federated token instead of a key pair"""
-        return self.config.get(ConfigKeys.KEY_AUTH_TYPE) == AUTH_TYPE_OAUTH
+        """True for a federated (OIDC) client config, which sends an OIDC token instead of a signature.
+
+        Raises KeeperOidcError when the authType is a case or space variant of 'oauth'.
+        """
+        return _is_oidc_config(self.config)
 
     def get_federated_token(self):
-        """The federated token of a federated client, read fresh for every request"""
-        source = 'oidc_token'
-        file_env, token_file = _env_first(OIDC_TOKEN_FILE_ENV, FEDERATED_TOKEN_FILE_ENV)
-        if callable(self.federated_token):
-            token = self.federated_token()
-        elif self.federated_token:
-            token = self.federated_token
-        elif token_file:
-            # Name the variable, not the path, in errors
-            source = file_env
-            token = _read_oidc_token_file(token_file, file_env)
+        """The OIDC token of a federated client, from its source as it is now. Raises KeeperOidcError."""
+        return self._resolve_oidc_token()[0]
+
+    def _resolve_oidc_token(self):
+        """The OIDC token for one request attempt and the name of its source, as (token, source).
+
+        The order is: the oidc_token option (a string, or a callable that the SDK calls), then the file
+        named by KSM_OIDC_TOKEN_FILE, then KSM_OIDC_TOKEN. When KSM_OIDC_TOKEN_FILE is set but the file
+        cannot be used, the SDK does not use KSM_OIDC_TOKEN. Errors name the source, never the token.
+        """
+        option = self.oidc_token
+        if option is not None:
+            if callable(option):
+                source = _OIDC_SOURCE_CALLABLE
+                failure = None
+                try:
+                    value = option()
+                except Exception as e:
+                    failure = type(e).__name__
+                option = None
+                if failure is not None:
+                    # The class name only, and no chained error: the message of the error can hold a path or
+                    # the token. The SDK raises outside of the except block, as for a token file.
+                    raise KeeperOidcError('Getting the OIDC token from {} failed ({})'.format(source, failure),
+                                          token_source=source)
+                if inspect.isawaitable(value):
+                    if inspect.iscoroutine(value):
+                        value.close()
+                    value = None
+                    raise KeeperOidcError('The oidc_token callable returned an awaitable. The SDK does not'
+                                          ' await it: pass a function that returns the token as a string',
+                                          token_source=source)
+                if not isinstance(value, str):
+                    # A value that is not a string (bytes, for example) can still hold the token
+                    value = None
+                    raise KeeperOidcError('The oidc_token callable did not return a string', token_source=source)
+            elif isinstance(option, str):
+                source = _OIDC_SOURCE_OPTION
+                value = option
+            else:
+                option = None
+                raise KeeperOidcError('The oidc_token option is not a string or a callable',
+                                      token_source=_OIDC_SOURCE_OPTION)
+            option = None
+        elif _env_value(OIDC_TOKEN_FILE_ENV):
+            source = OIDC_TOKEN_FILE_ENV
+            value = _read_oidc_token_file(_env_value(OIDC_TOKEN_FILE_ENV))
+        elif _env_value(OIDC_TOKEN_ENV):
+            source = OIDC_TOKEN_ENV
+            value = os.environ.get(OIDC_TOKEN_ENV)
         else:
-            source, token = _env_first(OIDC_TOKEN_ENV, FEDERATED_TOKEN_ENV)
-            source = source or OIDC_TOKEN_ENV
-        if token is not None and not isinstance(token, str):
-            raise KeeperError("The federated token from {} is not a string".format(source))
-        token = (token or '').strip()
+            raise KeeperOidcError(_OIDC_NO_TOKEN_SOURCE)
+        token = value.strip()
+        value = None
         if not token:
-            raise KeeperError("The federated token from {} is empty".format(source))
+            raise KeeperOidcError('The OIDC token from {} is empty'.format(source), token_source=source)
         # Checked for every source, before anything is sent. The message never quotes the token.
         if not _is_oidc_token_shape(token):
-            raise KeeperError("The federated token from {} is not a signed JWT ({})".format(source, OIDC_TOKEN_RULE))
-        return token
+            token = None
+            raise KeeperOidcError('The OIDC token from {} is not a signed JWT ({})'.format(source, OIDC_TOKEN_RULE),
+                                  token_source=source)
+        return token, source
+
+    def _encrypt_payload(self, transmission_key, payload, federated):
+        """Encrypt the payload, then sign it or add the OIDC token. Returns (EncryptedPayload, token source).
+
+        The token source is None for a client that is not federated. The token goes straight into
+        encrypt_and_sign_payload, so no frame of _post_query holds the plain token.
+        """
+        if not federated:
+            return self.encrypt_and_sign_payload(self.config, transmission_key, payload), None
+        token, source = self._resolve_oidc_token()
+        try:
+            return self.encrypt_and_sign_payload(self.config, transmission_key, payload, token), source
+        finally:
+            token = None
 
     def load_secret_key(self):
 
@@ -525,29 +806,40 @@ class SecretsManager:
     def encrypt_and_sign_payload(storage, transmission_key, payload, federated_token=None):
         """Encrypts the payload with the transmission key, then signs it with the client's private key.
 
-        With ``federated_token`` (federated client) nothing is signed: the token is encrypted with the same
-        transmission key and sent as ``Authorization: EncryptedBearer``. Keeper rejects a plain Bearer.
+        With ``federated_token`` (the OIDC token of a federated client) nothing is signed: the token is
+        encrypted with the same transmission key and sent as ``Authorization: EncryptedBearer``. Keeper
+        rejects a plain Bearer. Use ``EncryptedPayload.authorization_header()`` to get the header value.
         """
 
-        if not (
-                isinstance(payload, GetPayload) or
-                isinstance(payload, UpdatePayload) or
-                isinstance(payload, CreatePayload) or
-                isinstance(payload, FileUploadPayload) or
-                isinstance(payload, CompleteTransactionPayload) or
-                isinstance(payload, DeletePayload) or
-                isinstance(payload, CreateFolderPayload) or
-                isinstance(payload, UpdateFolderPayload) or
-                isinstance(payload, DeleteFolderPayload)):
-            raise Exception('Unknown payload type "%s"' % payload.__class__.__name__)
+        try:
+            if not (
+                    isinstance(payload, GetPayload) or
+                    isinstance(payload, UpdatePayload) or
+                    isinstance(payload, CreatePayload) or
+                    isinstance(payload, FileUploadPayload) or
+                    isinstance(payload, CompleteTransactionPayload) or
+                    isinstance(payload, DeletePayload) or
+                    isinstance(payload, CreateFolderPayload) or
+                    isinstance(payload, UpdateFolderPayload) or
+                    isinstance(payload, DeleteFolderPayload)):
+                raise Exception('Unknown payload type "%s"' % payload.__class__.__name__)
 
-        payload_json_str = dict_to_json(payload.__dict__)
-        payload_bytes = utils.string_to_bytes(payload_json_str)
+            payload_json_str = dict_to_json(payload.__dict__)
+            payload_bytes = utils.string_to_bytes(payload_json_str)
 
-        encrypted_payload = CryptoUtils.encrypt_aes(payload_bytes, transmission_key.key)
+            encrypted_payload = CryptoUtils.encrypt_aes(payload_bytes, transmission_key.key)
+        except BaseException:
+            # This frame does not keep the plain token if the payload step fails
+            federated_token = None
+            raise
 
         if federated_token:
-            encrypted_token = CryptoUtils.encrypt_aes(utils.string_to_bytes(federated_token), transmission_key.key)
+            try:
+                encrypted_token = CryptoUtils.encrypt_aes(utils.string_to_bytes(federated_token),
+                                                          transmission_key.key)
+            finally:
+                # This frame does not keep the plain token if the encryption fails
+                federated_token = None
             return EncryptedPayload(
                 encrypted_payload,
                 None,
@@ -610,6 +902,8 @@ class SecretsManager:
         owner_public_key = storage.get(ConfigKeys.KEY_OWNER_PUBLIC_KEY)
 
         if not owner_public_key:
+            if _is_oidc_config(storage):
+                raise KeeperOidcError(_OIDC_OWNER_KEY_MISSING)
             raise KeeperError('Unable to create record - owner key is missing.'
                               ' Looks like application was created using'
                               ' out of date client (Web Vault or Commander)')
@@ -738,6 +1032,8 @@ class SecretsManager:
         owner_public_key = storage.get(ConfigKeys.KEY_OWNER_PUBLIC_KEY)
 
         if not owner_public_key:
+            if _is_oidc_config(storage):
+                raise KeeperOidcError(_OIDC_OWNER_KEY_MISSING)
             raise KeeperError('Unable to upload file - owner key is missing. Looks like application was created '
                               'using out date client (Web Vault or Commander)')
 
@@ -889,20 +1185,27 @@ class SecretsManager:
 
     def _post_query(self, path, payload):
 
-        keeper_server = helpers.get_server(self.hostname, self.config)
+        # Read for each request, so a config file that changes takes effect on the next request
+        federated = self.is_federated()
+        # A federated client checks the hostname for each request too. Without a hostname, the URL gets
+        # the default (US) server. KSM_HOSTNAME and the config can change after the constructor. The SDK
+        # reads the server setting one time, so the check and the URL use the same value.
+        server_to_use = helpers.first_server(self.hostname, self.config)
+        if federated and server_to_use is None:
+            raise KeeperOidcError(_OIDC_NO_HOSTNAME)
+        keeper_server = helpers.server_host(server_to_use or keeper_servers.get('US'))
         url = "https://%s/api/rest/sm/v1/%s" % (keeper_server, path)
 
         throttle_attempt = 0
+        key_rotation_attempt = 0
 
         while True:
 
-            transmission_key_id = self.config.get(ConfigKeys.KEY_SERVER_PUBLIC_KEY_ID)
-            custom_key = self.config.get(ConfigKeys.KEY_SERVER_PUBLIC_KEY)
+            transmission_key_id, custom_key = self._transmission_key_settings(federated)
             transmission_key = self.generate_transmission_key(transmission_key_id, custom_key)
-            # federated: the token is re-read and re-encrypted for every attempt
-            federated_token = self.get_federated_token() if self.is_federated() else None
-            encrypted_payload_and_signature = self.encrypt_and_sign_payload(self.config, transmission_key, payload,
-                                                                            federated_token)
+            # A federated client resolves and encrypts the OIDC token again for every attempt
+            encrypted_payload_and_signature, token_source = self._encrypt_payload(transmission_key, payload,
+                                                                                  federated)
 
             if self.custom_post_function and path == 'get_secret':
                 ksm_rs = self.custom_post_function(url, transmission_key, encrypted_payload_and_signature, self.verify_ssl_certs, self.proxy_url)
@@ -933,6 +1236,34 @@ class SecretsManager:
                     throttle_attempt += 1
                     continue
 
+            # Key-rotation guard. A custom server public key (IL5) must never be silently
+            # replaced by a standard key; raise immediately. For standard key rotation, bound
+            # the retry count so a persistently misbehaving backend cannot loop indefinitely.
+            key_id = self._parse_key_rotation(ksm_rs.http_response)
+            if key_id is not None:
+                if custom_key:
+                    raise KeeperError(
+                        "Server rejected the custom server public key (id %s); "
+                        "suggested key id %s is incompatible with this deployment. "
+                        "Update the KSM configuration with a valid server public key."
+                        % (transmission_key_id, key_id))
+                if key_rotation_attempt >= MAX_KEY_ROTATION_RETRIES:
+                    raise KeeperError(
+                        "Server key rotation exhausted %d retries; "
+                        "suggested key id %s was not accepted"
+                        % (MAX_KEY_ROTATION_RETRIES, key_id))
+                if str(key_id) not in keeper_public_keys:
+                    raise ValueError("The public key at {} does not exist in the SDK".format(key_id))
+                # A federated config keeps the new id in memory if it cannot save it
+                self._set_config_value(ConfigKeys.KEY_SERVER_PUBLIC_KEY_ID, str(key_id), federated)
+                self.logger.info("Key rotation: switching to public key %s (attempt %d/%d)"
+                                 % (key_id, key_rotation_attempt + 1, MAX_KEY_ROTATION_RETRIES))
+                key_rotation_attempt += 1
+                continue
+
+            if federated:
+                self._raise_oidc_rejection(ksm_rs.http_response, token_source)
+
             # Handle the error. Handling will throw an exception if it doesn't want us to retry.
             self.handler_http_error(ksm_rs.http_response)
 
@@ -949,8 +1280,7 @@ class SecretsManager:
             'Content-Length': str(len(encrypted_payload_and_signature.encrypted_payload)),
             'PublicKeyId': str(transmission_key.publicKeyId),
             'TransmissionKey': bytes_to_base64(transmission_key.encryptedKey),
-            'Authorization': getattr(encrypted_payload_and_signature, 'authorization', None)
-            or 'Signature %s' % bytes_to_base64(encrypted_payload_and_signature.signature)
+            'Authorization': SecretsManager._authorization_header(encrypted_payload_and_signature)
         }
 
         with guard_invalid_url():
@@ -1007,7 +1337,8 @@ class SecretsManager:
             response_dict = utils.json_to_dict(http_response.text)
         except Exception:
             return None
-        if not response_dict:
+        # JSON that is not an object (a list, for example) is not a throttle reply
+        if not isinstance(response_dict, dict):
             return None
         if response_dict.get('result_code', response_dict.get('error')) != 'throttled':
             return None
@@ -1016,6 +1347,84 @@ class SecretsManager:
         except (TypeError, ValueError):
             retry_after = 0.0
         return max(retry_after, 0.0)
+
+    @staticmethod
+    def _parse_key_rotation(http_response):
+        """If the response requests a public-key rotation, return the suggested key_id, else None.
+
+        Key-rotation responses carry {"error": "key", "key_id": N} (or "result_code": "key").
+        Returns None for any non-key-rotation response (including non-JSON bodies).
+        """
+        try:
+            response_dict = utils.json_to_dict(http_response.text)
+        except Exception:
+            return None
+        if not isinstance(response_dict, dict):
+            return None
+        if response_dict.get('result_code', response_dict.get('error')) != 'key':
+            return None
+        return response_dict.get('key_id')
+
+    @staticmethod
+    def _authorization_header(encrypted_payload_and_signature):
+        # A payload object of a custom post function can be a different class
+        if hasattr(encrypted_payload_and_signature, 'authorization_header'):
+            return encrypted_payload_and_signature.authorization_header()
+        return getattr(encrypted_payload_and_signature, 'authorization', None) \
+            or 'Signature %s' % bytes_to_base64(encrypted_payload_and_signature.signature)
+
+    def _raise_oidc_rejection(self, rs, token_source):
+        """Raise the error for a federated request that the server refused (not a throttle or a key rotation).
+
+        The text names the token source, never the token. The SDK does not log the raw reply. The server can
+        echo the token. So the SDK removes text that looks like a JWT from the code, the message, and a text
+        additional_info. It drops an additional_info that is not text or a number.
+        """
+        status = rs.status_code
+        try:
+            body = json.loads(rs.text) if rs.text else None
+        except (ValueError, RecursionError):
+            body = None
+        if not isinstance(body, dict):
+            body = {}
+
+        def server_text(value, limit):
+            if value is None or isinstance(value, (dict, list)):
+                return ''
+            return _scrub_oidc_echo(str(value)).strip()[:limit].rstrip()
+
+        def without_period(text):
+            return text[:-1] if text.endswith('.') else text
+
+        code = server_text(body.get('result_code', body.get('error')), 100)
+        message = without_period(server_text(body.get('message'), 300))
+        additional_info = body.get('additional_info')
+        body = None
+        if isinstance(additional_info, str):
+            additional_info = _scrub_oidc_echo(additional_info)
+        elif not isinstance(additional_info, (int, float)):
+            # The scrub does not reach the values in a dict or a list
+            additional_info = None
+        if code == 'invalid_client_version':
+            self.logger.error("Client version {} was not registered in the backend".format(
+                keeper_secrets_manager_sdk_client_id))
+        # Some refusals have their reason only in additional_info
+        detail = message or without_period(server_text(additional_info, 300))
+        if code == 'key' and not detail:
+            # A key reply with no key id, the same reason as for a signed client
+            detail = 'The public key is blank from the server'
+
+        text = 'The server rejected the OIDC request (HTTP {}, {})'.format(status, code or 'no error code')
+        if detail:
+            text += ': ' + detail
+        text += '. The SDK sent the token from ' + token_source
+        hint = _OIDC_HINTS.get(message)
+        if hint is None and status == 400 and not code:
+            hint = _OIDC_HEADER_SIZE_HINT
+        if hint:
+            text += '. ' + hint
+        self.logger.error(text)
+        raise KeeperError(text, result_code=code or None, status_code=status, additional_info=additional_info)
 
     @staticmethod
     def _throttle_delay(attempt, retry_after=0.0):
@@ -1038,7 +1447,8 @@ class SecretsManager:
         try:
             # Decode the JSON content, throw exception if not JSON
             response_dict = utils.json_to_dict(rs.text)
-            if response_dict is None:
+            # JSON that is not an object (a list, for example) goes to the HTTPError at the end too
+            if not isinstance(response_dict, dict):
                 raise json.JSONDecodeError("Not JSON", "NONE", 0)
 
             # Try to get the error from result_code, then from error.
@@ -1057,11 +1467,17 @@ class SecretsManager:
                 if key_id is None:
                     raise ValueError("The public key is blank from the server")
 
-                custom_key = self.config.get(ConfigKeys.KEY_SERVER_PUBLIC_KEY)
-                if str(key_id) not in keeper_public_keys and not custom_key:
+                # The same rules as the key-rotation guard in _post_query, for a direct call
+                if self._config_value(ConfigKeys.KEY_SERVER_PUBLIC_KEY):
+                    raise KeeperError(
+                        "Server rejected the custom server public key (id %s); "
+                        "suggested key id %s is incompatible with this deployment. "
+                        "Update the KSM configuration with a valid server public key."
+                        % (self._config_value(ConfigKeys.KEY_SERVER_PUBLIC_KEY_ID), key_id))
+                if str(key_id) not in keeper_public_keys:
                     raise ValueError("The public key at {} does not exist in the SDK".format(key_id))
 
-                self.config.set(ConfigKeys.KEY_SERVER_PUBLIC_KEY_ID, str(key_id))
+                self._set_config_value(ConfigKeys.KEY_SERVER_PUBLIC_KEY_ID, str(key_id), self.is_federated())
 
                 # This is not an error, it's info. Make it so the 'finally' display info about the
                 # key change.
