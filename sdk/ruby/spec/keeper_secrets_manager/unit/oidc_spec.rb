@@ -252,9 +252,10 @@ RSpec.describe 'Federated (OIDC) client authentication' do
       cfg, app_key = oidc_config
       token = fake_jwt('writes')
       manager, server = oidc_client(cfg, app_key, oidc_token: token)
-      server.records(2) # update_secret_with_options reads the record again
-      server.empty
-      server.empty
+      # Answer by path, so the test does not depend on how many reads an update makes.
+      server.rule = lambda do |tk, rq|
+        rq.path.end_with?('/get_secret') ? [200, server.encrypt_reply(server.records_reply, tk)] : [200, '']
+      end
 
       record = manager.get_secrets.first
       record.notes = 'changed'
@@ -265,7 +266,9 @@ RSpec.describe 'Federated (OIDC) client authentication' do
                                          { 'type' => 'login', 'title' => 'new', 'fields' => [] },
                                          folders: [folder])
 
-      expect(server.requests.map { |r| r.path.split('/').last }).to eq(%w[get_secret get_secret update_secret create_secret])
+      paths = server.requests.map { |r| r.path.split('/').last }
+      expect(paths.first).to eq('get_secret')
+      expect(paths.reject { |path| path == 'get_secret' }).to eq(%w[update_secret create_secret])
       server.requests.each do |rq|
         expect(rq.token).to eq(token)
         expect(rq.body).not_to have_key('publicKey')
