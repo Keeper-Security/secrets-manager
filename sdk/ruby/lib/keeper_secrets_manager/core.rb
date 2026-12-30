@@ -218,7 +218,7 @@ module KeeperSecretsManager
 
         # Decrypt folders - need to handle them in order for shared folder keys
         folders = []
-        response_folders = response_dict['folders'] || []
+        response_folders = object_entries(response_dict['folders'] || [], 'folder')
 
         response_folders.each do |encrypted_folder|
           folder_uid = encrypted_folder['folderUid']
@@ -1137,7 +1137,7 @@ module KeeperSecretsManager
         # Decrypt records
         records = []
         if response_dict['records']
-          response_dict['records'].each do |encrypted_record|
+          object_entries(response_dict['records'], 'record').each do |encrypted_record|
             record = decrypt_record(encrypted_record, app_key)
             records << record
           rescue StandardError => e
@@ -1147,7 +1147,7 @@ module KeeperSecretsManager
 
         # Decrypt folders - need to handle them in order for shared folder keys
         folders = []
-        response_folders = response_dict['folders'] || []
+        response_folders = object_entries(response_dict['folders'] || [], 'folder')
 
         # First pass - decrypt folders in order
         response_folders.each do |encrypted_folder|
@@ -1178,12 +1178,29 @@ module KeeperSecretsManager
       # comes from the raw entry. A legacy shared folder entry has data null. The records of a folder are the same
       # objects as the ones in the response record list, so marking them here marks both.
       def mark_drive_entries(response_folders, folders)
-        drive_uids = response_folders.select { |f| f['data'] && !f['data'].empty? }.map { |f| f['folderUid'] }
+        drive_uids = response_folders.select { |f| f['data'].is_a?(String) && !f['data'].empty? }.map { |f| f['folderUid'] }
         folders.each do |folder|
           next unless drive_uids.include?(folder.uid)
 
           folder.is_drive = true
           folder.records.each { |r| r.is_drive = true }
+        end
+      end
+
+      # Returns the entries of a reply list that are JSON objects. The decrypt code and its rescue lines read
+      # every entry as a Hash, so an entry such as null, a String, or a number is skipped here. The log line
+      # names the kind of entry only, never its content. A list that is not a JSON array is skipped as a whole.
+      def object_entries(entries, kind)
+        unless entries.is_a?(Array)
+          @logger&.error("Skipped a #{kind} list that is not a JSON array")
+          return []
+        end
+
+        entries.select do |entry|
+          next true if entry.is_a?(Hash)
+
+          @logger&.error("Skipped a #{kind} entry that is not a JSON object")
+          false
         end
       end
 
@@ -1203,7 +1220,7 @@ module KeeperSecretsManager
         # Decrypt files if present
         decrypted_files = []
         if encrypted_record['files']
-          encrypted_record['files'].each do |file|
+          object_entries(encrypted_record['files'], 'file').each do |file|
             # Decrypt file key with record key
             file_key_encrypted = Utils.base64_to_bytes(file['fileKey'])
             file_key = Crypto.decrypt_aes_gcm(file_key_encrypted, record_key)
@@ -1363,7 +1380,7 @@ module KeeperSecretsManager
         # Decrypt records in this folder
         folder_records = []
         if encrypted_folder['records']
-          encrypted_folder['records'].each do |encrypted_record|
+          object_entries(encrypted_folder['records'], 'record').each do |encrypted_record|
             # Decrypt the record using folder key
             record = decrypt_record(encrypted_record, folder_key)
 
