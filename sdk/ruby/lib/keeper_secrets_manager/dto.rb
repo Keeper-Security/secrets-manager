@@ -101,13 +101,20 @@ module KeeperSecretsManager
         # Ensure value is an array
         value = [value] unless value.is_a?(Array)
 
-        # Find existing field in both arrays
-        existing = @fields.find { |f| f['type'] == type || (label && f['label'] == label) }
-        existing ||= @custom.find { |f| f['type'] == type || (label && f['label'] == label) }
+        # Find existing field in both arrays. With a label, match only by label,
+        # so a field of the same type with a different label stays unchanged.
+        # A field found by label keeps its own type. An empty label counts as
+        # no label, so it cannot match an unlabeled field of another type.
+        label = nil if label.is_a?(String) && label.empty?
+        matcher = if label
+                    ->(f) { f['label'] == label }
+                  else
+                    ->(f) { f['type'] == type }
+                  end
+        existing = @fields.find(&matcher) || @custom.find(&matcher)
 
         if existing
           existing['value'] = value
-          existing['label'] = label if label
         else
           new_field = { 'type' => type, 'value' => value }
           new_field['label'] = label if label
