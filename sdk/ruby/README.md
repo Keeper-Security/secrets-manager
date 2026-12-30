@@ -17,6 +17,7 @@ For more information see our official documentation page https://docs.keeper.io/
 - KSM-1046 - `get_folders` now works as the first call on a newly bound application. After the bind reply it sends one more request, so a write right after that first call (for example `create_secret` in a classic folder) succeeds.
 - KSM-2016 - **BREAKING**: `update_secret` no longer accepts `transaction_type:` and no longer calls `complete_transaction`. See [Update transactions](#update-transactions).
 - KSM-2017 - **BREAKING**: `Utils.generate_password` defaults to `length: 32`, a count of `0` now excludes that group, and counts above `length` no longer raise. The default special characters change, so pass `special_characterset:` for a custom set or `length: 64` for the old default length.
+- KSM-2027 - **BREAKING**: In notation, `field` searches only the standard fields, and `custom_field` only the custom fields. A notation that matches more than one field raises `NotationError`.
 - KSM-2111 - **BREAKING**: The disk cache now uses a private directory. See [Disaster recovery cache](#disaster-recovery-cache).
 - KSM-1350 - **BREAKING**: The disk cache uses a new format. See [Disaster recovery cache](#disaster-recovery-cache).
 - KSM-1390 - Offline `get_secrets` requires a matching cache entry. See [Disaster recovery cache](#disaster-recovery-cache).
