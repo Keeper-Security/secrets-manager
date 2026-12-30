@@ -375,31 +375,45 @@ module KeeperSecretsManager
         if record.is_a?(Dto::KeeperRecord)
           record_uid = record.uid
           record_data = record.to_h
+          record_key = record.record_key
+          revision = record.revision
         else
           record_uid = record['uid'] || record[:uid]
-          record_data = record
+          record_key = record['record_key'] || record[:record_key]
+          revision = record['revision'] || record[:revision]
+          record_data = hash_record_data(record)
         end
 
         raise ArgumentError, 'Record UID is required' unless record_uid
 
-        # Get existing record to get the key
-        existing = get_secrets([record_uid]).first
-        raise RecordNotFoundError, "Record #{record_uid} not found" unless existing
+        revision = update_revision(revision, record_uid)
 
-        # Get record key for encryption
-        record_key = existing.record_key
-        raise Error, "Record key not available for #{record_uid}" unless record_key
+        # Send the revision of the given record, not the current revision on the server.
+        # The backend refuses an old revision ("out of sync"). An update from an old copy
+        # then cannot replace newer changes. Read the record again only when the given
+        # record has no record key or no revision (nil or 0). If it has no revision, send
+        # the current revision, as earlier versions did.
+        no_revision = revision.nil? || revision.zero?
+        if record_key.nil? || no_revision
+          existing = get_secrets([record_uid]).first
+          raise RecordNotFoundError, "Record #{record_uid} not found" unless existing
+
+          record_key ||= existing.record_key
+          raise Error, "Record key not available for #{record_uid}" unless record_key
+
+          revision = existing.revision if no_revision
+        end
 
         # Prepare payload (handles UpdateOptions internally)
         payload = prepare_update_payload(
           record_uid: record_uid,
           record_data: record_data,
           record_key: record_key,
-          revision: existing.revision,
+          revision: revision,
           update_options: update_options
         )
 
-        # Send request
+        # post_query raises an error when the backend refuses the update
         post_query('update_secret', payload)
       end
 
@@ -411,9 +425,18 @@ module KeeperSecretsManager
 
         if record.is_a?(Dto::KeeperRecord)
           updated_record = get_secrets([record.uid]).first
-          if updated_record
+          # Copy the new revision only if the server copy has the data of this update.
+          # Compare the JSON data, not the Ruby objects.
+          # For example, JSON turns symbol keys into strings.
+          # If another client changed the record after this update, keep the old revision.
+          # The next update from this object then gets "out of sync".
+          sent = JSON.parse(Utils.dict_to_json(record.to_h))
+          stored = updated_record.data['data'] if updated_record && updated_record.data.is_a?(Hash)
+          if updated_record && stored == sent
             record.revision = updated_record.revision
             @logger&.debug("update_secret: updated local revision to #{record.revision}")
+          else
+            @logger&.debug("update_secret: kept local revision #{record.revision}")
           end
         end
 
@@ -428,13 +451,20 @@ module KeeperSecretsManager
           revision    = record.revision
         else
           record_uid  = record['uid'] || record[:uid]
-          record_data = record
+          record_data = hash_record_data(record)
           record_key  = record['record_key'] || record[:record_key]
-          revision    = record['revision']   || record[:revision] || 0
+          revision    = record['revision']   || record[:revision]
         end
 
         raise ArgumentError, 'Record UID is required' unless record_uid
+
+        revision = update_revision(revision, record_uid)
         raise Error, "Record key not available for #{record_uid} - record must be obtained via get_secrets" unless record_key
+
+        # save does not read the record, so a hash must carry the revision from get_secrets.
+        if !record.is_a?(Dto::KeeperRecord) && (revision.nil? || revision.zero?)
+          raise ArgumentError, "Record #{record_uid} needs a revision. Read the record with get_secrets first."
+        end
 
         payload = prepare_update_payload(
           record_uid:     record_uid,
@@ -1807,6 +1837,26 @@ module KeeperSecretsManager
                   "Failed to load private key: #{e.message} (got #{private_key_bytes.bytesize} bytes)"
           end
         end
+      end
+
+      # Keys of a hash record that are not record data. The SDK reads them for the update
+      # and keeps them out of the encrypted JSON, as KeeperRecord#to_h does.
+      HASH_RECORD_META_KEYS = %w[uid revision record_key].freeze
+      private_constant :HASH_RECORD_META_KEYS
+
+      def hash_record_data(record)
+        record.reject { |k, _| HASH_RECORD_META_KEYS.include?(k.to_s) }
+      end
+
+      # The backend compares the revision as a number. Accept an Integer of 0 or more, or a
+      # String of digits such as "7". Raise for any other value, so that a bad revision does
+      # not change into the current revision on the server.
+      def update_revision(revision, record_uid)
+        return nil if revision.nil?
+        return revision if revision.is_a?(Integer) && !revision.negative?
+        return revision.to_i if revision.is_a?(String) && revision.match?(/\A\d+\z/)
+
+        raise ArgumentError, "Record #{record_uid} has a revision that is not a whole number of 0 or more"
       end
 
       # Other helper methods...
