@@ -10,11 +10,19 @@ module KeeperSecretsManager
       attr_reader :config, :hostname, :verify_ssl_certs
 
       NOTATION_PREFIX = 'keeper'.freeze
+
+      # Do not remove or widen this. The default inspect prints @config (the
+      # app key and private key) and @proxy_url (with its credentials).
+      def inspect
+        "#<#{self.class.name} hostname=#{@hostname.inspect}>"
+      end
       DEFAULT_KEY_ID = '7'.freeze
 
-      # Throttle retry (KSM-876 / KSM-883). The backend throttles HTTP 403 {"error":"throttled"}
+      # Throttle retry. The backend throttles with HTTP 429 (or HTTP 403) and {"error":"throttled"}
       # per clientId+endpoint (100 requests / 10s window; memcached TTL 10s that resets on every
       # request, so the counter only clears after 10s of silence).
+      # Per request, the 5 waits total 341s to 426.25s with no retry_after, and 880s to 1100s when
+      # each reply has retry_after of 176 or more. No deadline bounds a call.
       MAX_THROTTLE_RETRIES = 5
       BASE_THROTTLE_DELAY_SEC = 11  # 1s safety margin over the backend's 10s memcached TTL
       MAX_THROTTLE_DELAY_SEC = 176  # cap on server-supplied retry_after (BASE * 2**4)
@@ -25,9 +33,15 @@ module KeeperSecretsManager
         'cardRef' => %w[paymentCard text pinCode addressRef]
       }.freeze
 
+      # The SDK does not write to an NSF (Keeper Drive) folder; the texts match the other SDKs.
+      DRIVE_FOLDER_CREATE_REFUSED =
+        'Unable to create folder - the SDK cannot create a folder in an NSF (Keeper Drive) folder.'.freeze
+      DRIVE_FOLDER_UPDATE_REFUSED =
+        'Unable to update folder - the SDK cannot update an NSF (Keeper Drive) folder.'.freeze
+
       def initialize(options = {})
         # Check Ruby version
-        raise Error, 'KSM SDK requires Ruby 3.1 or greater' if RUBY_VERSION < '3.1'
+        raise Error, 'KSM SDK requires Ruby 3.3 or greater' if Gem::Version.new(RUBY_VERSION) < Gem::Version.new('3.3')
 
         # Check AES-GCM support
         begin
@@ -55,15 +69,16 @@ module KeeperSecretsManager
         # Priority: explicit proxy_url parameter > HTTPS_PROXY env var > no proxy
         @proxy_url = options[:proxy_url] || ENV['HTTPS_PROXY'] || ENV['https_proxy']
 
+        # The URL can carry user:password, and URI::InvalidURIError echoes the whole
+        # string, so no error, error cause or log line below may include @proxy_url or e.message.
         if @proxy_url
+          invalid_proxy_message =
+            'Invalid proxy_url: must be a valid http or https URL with a host (e.g., http://proxy.example.com:8080)'
           begin
             proxy_uri = URI.parse(@proxy_url)
-            unless proxy_uri.is_a?(URI::HTTP) && !proxy_uri.host.to_s.empty?
-              raise ArgumentError,
-                    "Invalid proxy_url '#{@proxy_url}': must be a valid http or https URL with a host (e.g., http://proxy.example.com:8080)"
-            end
-          rescue URI::InvalidURIError => e
-            raise ArgumentError, "Invalid proxy_url '#{@proxy_url}': #{e.message}"
+            raise ArgumentError, invalid_proxy_message unless proxy_uri.is_a?(URI::HTTP) && !proxy_uri.host.to_s.empty?
+          rescue URI::InvalidURIError
+            raise ArgumentError, invalid_proxy_message, cause: nil
           end
         end
 
@@ -71,7 +86,7 @@ module KeeperSecretsManager
         @logger = options[:logger] || Logger.new(STDOUT)
         @logger.level = options[:log_level] || Logger::WARN
 
-        @logger.debug("Proxy configuration: #{@proxy_url ? @proxy_url : 'none'}") if @proxy_url
+        @logger.debug("Proxy configuration: #{proxy_uri.scheme}://#{proxy_uri.host}:#{proxy_uri.port}") if @proxy_url
 
         # Handle configuration
         config = options[:config]
@@ -154,19 +169,39 @@ module KeeperSecretsManager
         full_response ? records_resp : (records_resp.records || [])
       end
 
-      # Get all folders
-      def get_folders
-        fetch_and_decrypt_folders
+      # Get all folders. Today the get_folders endpoint does not list an NSF (Keeper Drive) folder, so this list marks
+      # none as NSF. The write guards do not rely on that: delete_folder and update_folder act only on a folder that
+      # has a parent. With include_nsf: true the SDK also sends one unfiltered get_secret request and adds each NSF
+      # folder it returns with is_drive true. An NSF folder entry has no parent. That request downloads every record
+      # the application can access, and it fails when the application holds more records than the server limit.
+      def get_folders(include_nsf: false)
+        folders = fetch_and_decrypt_folders
+        return folders unless include_nsf
+
+        # A UID in both lists keeps the get_secret copy, because only that copy has is_drive set.
+        drive_folders = get_secrets(full_response: true).folders.select(&:is_drive).uniq(&:uid)
+        folders.reject { |f| drive_folders.any? { |d| d.uid == f.uid } } + drive_folders
       end
 
       # Fetch and decrypt folders from dedicated endpoint
       def fetch_and_decrypt_folders
-        # Prepare payload for get_folders endpoint (no filters)
-        payload = prepare_get_payload(nil)
+        response_dict = request_folders
 
-        # Make request to get_folders endpoint
-        response_json = post_query('get_folders', payload)
-        response_dict = JSON.parse(response_json)
+        if response_dict['encryptedAppKey']
+          encrypted_app_key = Utils.url_safe_str_to_bytes(response_dict['encryptedAppKey'])
+          client_key = Utils.url_safe_str_to_bytes(@config.get_string(ConfigKeys::KEY_CLIENT_KEY))
+          app_key = Crypto.decrypt_aes_gcm(encrypted_app_key, client_key)
+          @config.save_bytes(ConfigKeys::KEY_APP_KEY, app_key)
+          @config.delete(ConfigKeys::KEY_CLIENT_KEY)
+          if response_dict['appOwnerPublicKey']
+            app_owner_public_key_bytes = Utils.url_safe_str_to_bytes(response_dict['appOwnerPublicKey'])
+            @config.save_bytes(ConfigKeys::KEY_OWNER_PUBLIC_KEY, app_owner_public_key_bytes)
+          end
+
+          # The bind reply is not the folder list. A second request finishes the bind on the
+          # server, so a write right after the first get_folders call works (same as get_secrets).
+          response_dict = request_folders
+        end
 
         # Get app key for decryption
         app_key_str = @config.get_string(ConfigKeys::KEY_APP_KEY)
@@ -190,8 +225,9 @@ module KeeperSecretsManager
           folder_parent = encrypted_folder['parent']
 
           # Decrypt folder key based on whether it has a parent
+          use_gcm = false
           if !folder_parent || folder_parent.empty?
-            # Root folder - decrypt with app key
+            # Root folder - decrypt with app key (always GCM; data stays CBC below)
             folder_key_encrypted = Utils.base64_to_bytes(encrypted_folder['folderKey'])
             folder_key = Crypto.decrypt_aes_gcm(folder_key_encrypted, app_key)
           else
@@ -202,16 +238,38 @@ module KeeperSecretsManager
               next
             end
             folder_key_encrypted = Utils.base64_to_bytes(encrypted_folder['folderKey'])
-            folder_key = Crypto.decrypt_aes_cbc(folder_key_encrypted, shared_folder_key)
+            # GCM-wrapped subfolder keys are 60 bytes (12-byte nonce + 32-byte key + 16-byte tag);
+            # legacy CBC-wrapped keys are 64 bytes (16-byte IV + 48-byte padded ciphertext) - always
+            # unambiguous, mirrors the dispatch already landed in the other KSM SDKs (KSM-1043/1058/1061).
+            if folder_key_encrypted.bytesize == 60
+              use_gcm = true
+              folder_key = Crypto.decrypt_aes_gcm(folder_key_encrypted, shared_folder_key)
+            else
+              folder_key = Crypto.decrypt_aes_cbc(folder_key_encrypted, shared_folder_key)
+            end
           end
 
-          # Decrypt folder data if present
           folder_name = ''
+          folder_data = nil
           if encrypted_folder['data'] && !encrypted_folder['data'].empty?
             data_encrypted = Utils.base64_to_bytes(encrypted_folder['data'])
-            data_json = Crypto.decrypt_aes_cbc(data_encrypted, folder_key)
-            data = JSON.parse(data_json)
-            folder_name = data['name'] || ''
+            root = !folder_parent || folder_parent.empty?
+            if root
+              data_json, use_gcm = decrypt_root_folder_data(data_encrypted, folder_key)
+              unless data_json
+                @logger.error("Cannot read the data of folder #{folder_uid}")
+                next
+              end
+            else
+              data_json = use_gcm ? Crypto.decrypt_aes_gcm(data_encrypted, folder_key) : Crypto.decrypt_aes_cbc(data_encrypted, folder_key)
+            end
+            begin
+              data = JSON.parse(data_json)
+              folder_name = data['name'] || ''
+              folder_data = data
+            rescue StandardError
+              raise unless root && use_gcm
+            end
           end
 
           # Create folder object
@@ -220,12 +278,16 @@ module KeeperSecretsManager
             'name' => folder_name,
             'folderKey' => folder_key,
             'parent' => folder_parent,
-            'records' => []
+            'records' => [],
+            'useGcm' => use_gcm,
+            'data' => folder_data
           )
 
           folders << folder
         rescue StandardError => e
-          @logger.error("Failed to decrypt folder #{encrypted_folder['folderUid']}: #{e.message}")
+          # Log the class and UID only. JSON::ParserError#message quotes the decrypted text it failed to parse.
+          # The same applies to every decrypt rescue below. Do not add e.message back.
+          @logger.error("Failed to decrypt folder #{encrypted_folder['folderUid']}: #{e.class}")
         end
 
         folders
@@ -248,6 +310,13 @@ module KeeperSecretsManager
         folders ||= get_folders
 
         folder = folders.find { |f| f.uid == create_options.folder_uid }
+        # An NSF record is wrapped with the key of the folder that holds it, the subfolder when one is given.
+        # A classic subfolder record stays wrapped with the shared folder key.
+        subfolder_uid = create_options.subfolder_uid.to_s
+        if folder&.is_drive && !subfolder_uid.empty?
+          folder = folders.find { |f| f.uid == subfolder_uid && f.is_drive } || find_drive_folder(create_options)
+        end
+        folder ||= find_drive_folder(create_options)
         raise Error, "Folder #{create_options.folder_uid} not found or not accessible" unless folder
 
         folder_key = folder.folder_key
@@ -258,9 +327,13 @@ module KeeperSecretsManager
 
         record = record_data.is_a?(Dto::KeeperRecord) ? record_data.to_h : record_data
 
-        encrypted_data = Crypto.encrypt_aes_gcm(Utils.dict_to_json(record), record_key)
+        record_json = Utils.dict_to_json(record)
+        record_json = Utils.pad_aes_gcm(record_json) if folder.is_drive
+        encrypted_data = Crypto.encrypt_aes_gcm(record_json, record_key)
 
-        payload = prepare_create_payload(
+        payload_builder = folder.is_drive ? :prepare_drive_create_payload : :prepare_create_payload
+        payload = send(
+          payload_builder,
           record_uid:    record_uid,
           record_key:    record_key,
           folder_uid:    create_options.folder_uid,
@@ -271,6 +344,18 @@ module KeeperSecretsManager
 
         post_query('create_secret', payload)
         record_uid
+      end
+
+      # get_folders does not list an NSF (Keeper Drive) folder today, so a target that it does not list gets one get_secret
+      # lookup. The server lists an NSF folder only when the folder filter names it. A custom post function, such as
+      # a cache, gets the unfiltered request, as get_secrets sends it. The folder that holds the record decides the
+      # payload and the key: the subfolder when one is given, else the folder.
+      def find_drive_folder(create_options)
+        uids = [create_options.folder_uid, create_options.subfolder_uid].compact.reject(&:empty?)
+        response = get_secrets_with_options(Dto::QueryOptions.new(folders: @custom_post_function ? nil : uids),
+                                            full_response: true)
+        target_uid = uids.last
+        response.folders.find { |f| f.is_drive && f.uid == target_uid }
       end
 
       def create_secret(record_data, options = nil)
@@ -284,53 +369,74 @@ module KeeperSecretsManager
         create_secret_with_options(create_options, record_data)
       end
 
-      # Update existing secret with UpdateOptions
+      # Update a record. Set a transaction type to stage the update.
       def update_secret_with_options(record, update_options = nil)
         # Handle both record object and hash
         if record.is_a?(Dto::KeeperRecord)
           record_uid = record.uid
           record_data = record.to_h
+          record_key = record.record_key
+          revision = record.revision
         else
           record_uid = record['uid'] || record[:uid]
-          record_data = record
+          record_key = record['record_key'] || record[:record_key]
+          revision = record['revision'] || record[:revision]
+          record_data = hash_record_data(record)
         end
 
         raise ArgumentError, 'Record UID is required' unless record_uid
 
-        # Get existing record to get the key
-        existing = get_secrets([record_uid]).first
-        raise RecordNotFoundError, "Record #{record_uid} not found" unless existing
+        revision = update_revision(revision, record_uid)
 
-        # Get record key for encryption
-        record_key = existing.record_key
-        raise Error, "Record key not available for #{record_uid}" unless record_key
+        # Send the revision of the given record, not the current revision on the server.
+        # The backend refuses an old revision ("out of sync"). An update from an old copy
+        # then cannot replace newer changes. Read the record again only when the given
+        # record has no record key or no revision (nil or 0). If it has no revision, send
+        # the current revision, as earlier versions did.
+        no_revision = revision.nil? || revision.zero?
+        if record_key.nil? || no_revision
+          existing = get_secrets([record_uid]).first
+          raise RecordNotFoundError, "Record #{record_uid} not found" unless existing
+
+          record_key ||= existing.record_key
+          raise Error, "Record key not available for #{record_uid}" unless record_key
+
+          revision = existing.revision if no_revision
+        end
 
         # Prepare payload (handles UpdateOptions internally)
         payload = prepare_update_payload(
           record_uid: record_uid,
           record_data: record_data,
           record_key: record_key,
-          revision: existing.revision,
+          revision: revision,
           update_options: update_options
         )
 
-        # Send request
+        # post_query raises an error when the backend refuses the update
         post_query('update_secret', payload)
       end
 
-      # Update existing secret (convenience wrapper)
-      def update_secret(record, transaction_type: 'general')
-        update_options = Dto::UpdateOptions.new(transaction_type: transaction_type)
-        update_secret_with_options(record, update_options)
-
-        uid = record.is_a?(Dto::KeeperRecord) ? record.uid : (record['uid'] || record[:uid])
-        complete_transaction(uid) if uid
+      # Update a record. The server applies the update immediately.
+      # To stage an update, call save or update_secret_with_options with a
+      # transaction type. Then call complete_transaction.
+      def update_secret(record)
+        update_secret_with_options(record)
 
         if record.is_a?(Dto::KeeperRecord)
           updated_record = get_secrets([record.uid]).first
-          if updated_record
+          # Copy the new revision only if the server copy has the data of this update.
+          # Compare the JSON data, not the Ruby objects.
+          # For example, JSON turns symbol keys into strings.
+          # If another client changed the record after this update, keep the old revision.
+          # The next update from this object then gets "out of sync".
+          sent = JSON.parse(Utils.dict_to_json(record.to_h))
+          stored = updated_record.data['data'] if updated_record && updated_record.data.is_a?(Hash)
+          if updated_record && stored == sent
             record.revision = updated_record.revision
             @logger&.debug("update_secret: updated local revision to #{record.revision}")
+          else
+            @logger&.debug("update_secret: kept local revision #{record.revision}")
           end
         end
 
@@ -345,13 +451,20 @@ module KeeperSecretsManager
           revision    = record.revision
         else
           record_uid  = record['uid'] || record[:uid]
-          record_data = record
+          record_data = hash_record_data(record)
           record_key  = record['record_key'] || record[:record_key]
-          revision    = record['revision']   || record[:revision] || 0
+          revision    = record['revision']   || record[:revision]
         end
 
         raise ArgumentError, 'Record UID is required' unless record_uid
+
+        revision = update_revision(revision, record_uid)
         raise Error, "Record key not available for #{record_uid} - record must be obtained via get_secrets" unless record_key
+
+        # save does not read the record, so a hash must carry the revision from get_secrets.
+        if !record.is_a?(Dto::KeeperRecord) && (revision.nil? || revision.zero?)
+          raise ArgumentError, "Record #{record_uid} needs a revision. Read the record with get_secrets first."
+        end
 
         payload = prepare_update_payload(
           record_uid:     record_uid,
@@ -370,8 +483,8 @@ module KeeperSecretsManager
         save_with_options(record, update_options)
       end
 
-      # Complete transaction - commit or rollback
-      # Used after update_secret with transaction_type to finalize PAM rotation
+      # Finalize or roll back a staged update. Call this after save or
+      # update_secret_with_options with a transaction type.
       def complete_transaction(record_uid, rollback: false)
         @logger.debug("Completing transaction for record #{record_uid}, rollback: #{rollback}")
 
@@ -472,16 +585,18 @@ module KeeperSecretsManager
         []
       end
 
-      # Create folder
-      def create_folder(folder_name, parent_uid: nil)
+      # Create folder. Only get_folders(include_nsf: true) lists an NSF folder, so pass that result as
+      # folders: to get the NSF refusal; any other list reports an NSF parent as not found. Both send no request.
+      def create_folder(folder_name, parent_uid: nil, folders: nil)
         raise ArgumentError, 'parent_uid is required to create a folder' unless parent_uid
 
         # Get folders to find parent's shared folder key
-        folders = get_folders
+        folders ||= get_folders
 
         # Find parent folder
         parent_folder = folders.find { |f| f.uid == parent_uid }
         raise Error, "Parent folder #{parent_uid} not found" unless parent_folder
+        raise Error, DRIVE_FOLDER_CREATE_REFUSED if parent_folder.is_drive
 
         # Determine if parent is a shared folder root (no parent_uid)
         is_shared_root = parent_folder.parent_uid.nil? || parent_folder.parent_uid.empty?
@@ -523,13 +638,14 @@ module KeeperSecretsManager
           'name' => folder_name
         }
 
-        # Encrypt folder data with NEW folder's key using AES-CBC
+        # Classic subfolders stay AES-CBC (key wrap and data) until the CBC sunset. Do not switch
+        # this to AES-GCM: Ruby 17.x, Python and Commander cannot read a classic subfolder whose
+        # key is GCM-wrapped, so the folder disappears from their listings.
         encrypted_data = Crypto.encrypt_aes_cbc(
           Utils.dict_to_json(folder_data),
           folder_key
         )
 
-        # Encrypt folder key with SHARED folder's key using AES-CBC
         encrypted_folder_key = Crypto.encrypt_aes_cbc(folder_key, shared_folder_key)
 
         # Prepare payload
@@ -545,26 +661,29 @@ module KeeperSecretsManager
         folder_uid
       end
 
-      # Update folder
-      def update_folder(folder_uid, folder_name)
-        # Get folders to find the folder's key
-        folders = get_folders
+      # Update folder. Pass get_folders(include_nsf: true) as folders: to get the NSF refusal; any other list
+      # reports an NSF folder as not found. Both send no request. The refusal stays before the refresh below.
+      def update_folder(folder_uid, folder_name, folders: nil)
+        folders ||= get_folders
         folder = folders.find { |f| f.uid == folder_uid }
         raise Error, "Folder #{folder_uid} not found" unless folder
+        raise Error, DRIVE_FOLDER_UPDATE_REFUSED if folder.is_drive
+        # A folder without a parent is a shared folder or an NSF folder that the listing did not mark. The SDK
+        # renames subfolders only, and does not trust the listing to leave out an NSF folder.
+        raise Error, "Folder #{folder_uid} is not a subfolder of a shared folder" if folder.parent_uid.to_s.empty?
 
-        folder_key = folder.folder_key
-        raise Error, "Folder key missing for #{folder_uid}" unless folder_key
+        folder = find_folder_for_update(folder_uid) unless folder.folder_key && folder.data.is_a?(Hash)
 
-        # Prepare folder data
-        folder_data = {
-          'name' => folder_name
-        }
+        # update_folder replaces the whole encrypted blob on the vault, so every other field
+        # (color, unknown fields) must travel with the new name. Do not build this from the name alone.
+        folder_data = folder.data.merge('name' => folder_name)
 
-        # Encrypt folder data with folder's key using AES-CBC
-        encrypted_data = Crypto.encrypt_aes_cbc(
-          Utils.dict_to_json(folder_data),
-          folder_key
-        )
+        # Use the same cipher the folder was created with (KSM-1062)
+        encrypted_data = if folder.use_gcm
+                           Crypto.encrypt_aes_gcm(Utils.dict_to_json(folder_data), folder.folder_key)
+                         else
+                           Crypto.encrypt_aes_cbc(Utils.dict_to_json(folder_data), folder.folder_key)
+                         end
 
         payload = prepare_update_folder_payload(
           folder_uid: folder_uid,
@@ -575,21 +694,56 @@ module KeeperSecretsManager
         true
       end
 
-      # Delete folders
+      # Reads the folder for a rename. When its data is missing, reads the vault once more before
+      # giving up, so a rename never sends a name alone. Errors name the UID only.
+      def find_folder_for_update(folder_uid)
+        2.times do
+          folder = get_folders.find { |f| f.uid == folder_uid }
+          raise Error, "Folder #{folder_uid} not found" unless folder
+          raise Error, "Folder key missing for #{folder_uid}" unless folder.folder_key
+          return folder if folder.data.is_a?(Hash)
+        end
+        raise Error, "Folder data missing for #{folder_uid}"
+      end
+      private :find_folder_for_update
+
+      # Delete folders. The SDK sends only a UID that get_folders lists as a subfolder (it has a parent), once.
+      # A listed folder without a parent gets a local access_denied item: it is a shared folder, or an NSF folder
+      # that the server listed, and a delete of an NSF folder trashes its subtree for every member. Any other UID
+      # gets a local doesnt_exist item. Server results are matched by folderUid.
       def delete_folder(folder_uids, force: false)
         folder_uids = [folder_uids] if folder_uids.is_a?(String)
+        parents = folder_uids.empty? ? {} : get_folders.to_h { |f| [f.uid, f.parent_uid.to_s] }
+        sendable = folder_uids.uniq.reject { |uid| parents.fetch(uid, '').empty? }
 
-        payload = prepare_delete_folder_payload(folder_uids, force)
-        response = post_query('delete_folder', payload)
+        server_items = sendable.empty? && !folder_uids.empty? ? [] : post_delete_folder(sendable, force)
+        server_by_uid = server_items.to_h { |item| [item['folderUid'], item] }
+        results = folder_uids.map do |uid|
+          next server_by_uid[uid] if sendable.include?(uid) && server_by_uid[uid]
 
-        result = JSON.parse(response)
-        folders = result['folders'] || []
-        folders.each do |f|
+          local_delete_item(uid, parents.key?(uid))
+        end
+        results.each do |f|
           next if f['responseCode'] == 'ok'
+
           @logger.error("Failed to delete folder #{f['folderUid']}: #{f['responseCode']} #{f['errorMessage']}")
         end
-        folders
+        results
       end
+
+      # The result for a UID that delete_folder does not send. The text names the UID only.
+      def local_delete_item(uid, listed)
+        if listed
+          { 'folderUid' => uid, 'responseCode' => 'access_denied',
+            'errorMessage' => "Folder [#{uid}] is not a subfolder of a shared folder, so the SDK sends no delete " \
+                              'request for it' }
+        else
+          { 'folderUid' => uid, 'responseCode' => 'doesnt_exist',
+            'errorMessage' => "Folder [#{uid}] is either not associated with this device, has already been " \
+                              "deleted, or doesn't exist" }
+        end
+      end
+      private :local_delete_item
 
       # Get folder hierarchy manager
       def folder_manager
@@ -752,6 +906,23 @@ module KeeperSecretsManager
         }
       end
 
+      # Return decrypted file bytes. Pass the owner record UID to limit the lookup.
+      def get_file_data(file_uid, record_uid: nil)
+        raise ArgumentError, 'File UID is required' unless file_uid.is_a?(String) && !file_uid.empty?
+        if !record_uid.nil? && (!record_uid.is_a?(String) || record_uid.empty?)
+          raise ArgumentError, 'Record UID must be a non-empty String'
+        end
+
+        get_secrets(record_uid).each do |record|
+          next if record_uid && record.uid != record_uid
+
+          file = record.files.find { |entry| entry['fileUid'] == file_uid }
+          return download_file(file)['data'] if file
+        end
+
+        raise Error, "File not found: #{file_uid}"
+      end
+
       # Download file thumbnail
       def download_thumbnail(file_data)
         if file_data.is_a?(Dto::KeeperFile)
@@ -779,43 +950,11 @@ module KeeperSecretsManager
         }
       end
 
-      # Get file metadata from server
-      def get_file_data(file_uid)
-        payload = prepare_get_payload(nil)
-        payload.file_uids = [file_uid]
-
-        response = post_query('get_files', payload)
-        response_dict = JSON.parse(response)
-
-        if response_dict['files'] && !response_dict['files'].empty?
-          file_data = response_dict['files'].first
-
-          # Decrypt file metadata
-          # Get app key for decryption
-          app_key_str = @config.get_string(ConfigKeys::KEY_APP_KEY)
-          if app_key_str && !app_key_str.empty?
-            app_key = Utils.base64_to_bytes(app_key_str)
-          else
-            # Decrypt app key with client key
-            app_key_encrypted = Utils.base64_to_bytes(@config.get_string(ConfigKeys::KEY_ENCRYPTED_APP_KEY))
-            client_key = get_client_key
-            app_key = Crypto.decrypt_aes_gcm(app_key_encrypted, client_key)
-          end
-
-          encrypted_data = Utils.base64_to_bytes(file_data['data'])
-          decrypted_json = Crypto.decrypt_aes_gcm(encrypted_data, app_key)
-
-          JSON.parse(decrypted_json).merge('fileKey' => file_data['fileKey'])
-        else
-          raise Error, "File not found: #{file_uid}"
-        end
-      end
-
       # Download encrypted file from URL
       def download_encrypted_file(url)
         uri = URI(url)
 
-        @logger.debug("Downloading file from URL: #{url}")
+        @logger.debug("Downloading file from #{uri.scheme}://#{uri.host}#{uri.path}")
 
         request = Net::HTTP::Get.new(uri)
 
@@ -1002,7 +1141,7 @@ module KeeperSecretsManager
             record = decrypt_record(encrypted_record, app_key)
             records << record
           rescue StandardError => e
-            @logger.error("Failed to decrypt record: #{e.message}")
+            @logger.error("Failed to decrypt record #{encrypted_record['recordUid']}: #{e.class}")
           end
         end
 
@@ -1019,8 +1158,10 @@ module KeeperSecretsManager
             records.concat(folder.records) if folder.records && !folder.records.empty?
           end
         rescue StandardError => e
-          @logger.error("Failed to decrypt folder: #{e.message}")
+          @logger.error("Failed to decrypt folder #{encrypted_folder['folderUid']}: #{e.class}")
         end
+
+        mark_drive_entries(response_folders, folders)
 
         # Build response
         response = Dto::SecretsManagerResponse.new(
@@ -1031,6 +1172,19 @@ module KeeperSecretsManager
 
         response.just_bound = just_bound if response.respond_to?(:just_bound=)
         response
+      end
+
+      # Only an NSF (Keeper Drive) folder entry has "data", also when the SDK cannot decrypt it, so the mark
+      # comes from the raw entry. A legacy shared folder entry has data null. The records of a folder are the same
+      # objects as the ones in the response record list, so marking them here marks both.
+      def mark_drive_entries(response_folders, folders)
+        drive_uids = response_folders.select { |f| f['data'] && !f['data'].empty? }.map { |f| f['folderUid'] }
+        folders.each do |folder|
+          next unless drive_uids.include?(folder.uid)
+
+          folder.is_drive = true
+          folder.records.each { |r| r.is_drive = true }
+        end
       end
 
       # Decrypt record
@@ -1078,7 +1232,7 @@ module KeeperSecretsManager
 
             decrypted_files << decrypted_file
           rescue StandardError => e
-            @logger&.error("Failed to decrypt file #{file['fileUid']}: #{e.message}")
+            @logger&.error("Failed to decrypt file #{file['fileUid']}: #{e.class}")
           end
         end
 
@@ -1171,23 +1325,34 @@ module KeeperSecretsManager
         # Get folder name - either from encrypted data or direct field
         folder_name = ''
         folder_type = nil
+        root_gcm = false
 
         # Check if there's a direct name field (unencrypted)
         if encrypted_folder['name']
           folder_name = encrypted_folder['name']
-          @logger.debug("Using direct name field for folder #{folder_uid}: #{folder_name}")
+          @logger.debug("Using direct name field for folder #{folder_uid}")
         elsif encrypted_folder['data'] && !encrypted_folder['data'].empty?
           # Decrypt folder data if present
           begin
             data_encrypted = Utils.base64_to_bytes(encrypted_folder['data'])
-            # Folder data always uses CBC
-            data_json = Crypto.decrypt_aes_cbc(data_encrypted, folder_key)
-            data = JSON.parse(data_json)
+            if folder_parent.nil? || folder_parent.empty?
+              data_json, root_gcm = decrypt_root_folder_data(data_encrypted, folder_key)
+              raise DecryptionError, 'Folder data is neither AES-GCM nor AES-CBC' unless data_json
+            else
+              data_json = Crypto.decrypt_aes_cbc(data_encrypted, folder_key)
+            end
+            begin
+              data = JSON.parse(data_json)
+            rescue StandardError
+              raise unless root_gcm
+
+              data = {}
+            end
             folder_name = data['name'] || ''
             folder_type = data['folderType']
-            @logger.debug("Successfully decrypted folder #{folder_uid}: #{folder_name}")
+            @logger.debug("Successfully decrypted folder #{folder_uid}")
           rescue StandardError => e
-            @logger.error("Failed to decrypt folder data for #{folder_uid}: #{e.class} - #{e.message}")
+            @logger.error("Failed to decrypt folder data for #{folder_uid}: #{e.class}")
             @logger.debug("Backtrace: #{e.backtrace.first(3).join("\n")}")
           end
         else
@@ -1206,7 +1371,8 @@ module KeeperSecretsManager
             record.folder_uid = folder_uid if record
             folder_records << record if record
           rescue StandardError => e
-            @logger.error("Failed to decrypt record in folder #{folder_uid}: #{e.message}")
+            record_uid = encrypted_record['recordUid']
+            @logger.error("Failed to decrypt record #{record_uid} in folder #{folder_uid}: #{e.class}")
           end
         end
 
@@ -1217,8 +1383,33 @@ module KeeperSecretsManager
           'folderType' => folder_type,
           'folderKey' => folder_key,
           'parent' => folder_parent,
-          'records' => folder_records
+          'records' => folder_records,
+          'useGcm' => root_gcm
         )
+      end
+
+      # A root folder's data is AES-GCM for an NSF folder and AES-CBC for a classic one. Try GCM first,
+      # then CBC. Do not pick the cipher from the data length. The server pads an NSF name with zero bytes
+      # up to 255, and a GCM tag or a CBC block can end in 0x00, so trimming the zeros can cut real bytes.
+      # A GCM tag check passes only at the true length. Real data ends in more than GCM_TAG_LENGTH zero
+      # bytes only if the whole tag is zero, so try each length from the trimmed value up to
+      # GCM_TAG_LENGTH bytes more. Returns [json, use_gcm], or nil when neither cipher reads the data.
+      def decrypt_root_folder_data(data, folder_key)
+        trimmed = data.bytesize
+        trimmed -= 1 while trimmed.positive? && data.getbyte(trimmed - 1).zero?
+        last = [data.bytesize, trimmed + Crypto::GCM_TAG_LENGTH].min
+        (trimmed..last).each do |length|
+          return [Crypto.decrypt_aes_gcm(data.byteslice(0, length), folder_key), true]
+        rescue StandardError
+          next
+        end
+        [Crypto.decrypt_aes_cbc(data, folder_key), false]
+      rescue StandardError
+        nil
+      end
+
+      def request_folders
+        JSON.parse(post_query('get_folders', prepare_get_payload(nil)))
       end
 
       # Prepare get payload
@@ -1227,10 +1418,7 @@ module KeeperSecretsManager
         payload.client_version = KeeperGlobals.client_version
 
         # Client ID should be URL-safe base64
-        client_id_str = @config.get_string(ConfigKeys::KEY_CLIENT_ID)
-        payload.client_id = client_id_str
-
-        @logger.debug("Client ID for payload: #{client_id_str}")
+        payload.client_id = @config.get_string(ConfigKeys::KEY_CLIENT_ID)
 
         # Public key is sent during initial binding only
 
@@ -1272,6 +1460,20 @@ module KeeperSecretsManager
         payload
       end
 
+      # NSF (Keeper Drive) record: the server keeps the record key wrapped with the key of the folder that holds the
+      # record (AES-GCM, 60 bytes). The owner-key copy and the folderKey field of the classic payload are not sent.
+      def prepare_drive_create_payload(record_uid:, record_key:, folder_uid:, folder_key:, data:, subfolder_uid: nil)
+        payload = Dto::CreatePayload.new
+        payload.client_version = KeeperGlobals.client_version
+        payload.client_id = @config.get_string(ConfigKeys::KEY_CLIENT_ID)
+        payload.record_uid = record_uid
+        payload.record_key = Utils.bytes_to_base64(Crypto.encrypt_aes_gcm(record_key, folder_key))
+        payload.folder_uid = folder_uid
+        payload.sub_folder_uid = subfolder_uid
+        payload.data = Utils.bytes_to_base64(data)
+        payload
+      end
+
       # Other payload preparation methods...
 
       # Post query to API
@@ -1289,12 +1491,17 @@ module KeeperSecretsManager
           transmission_key = generate_transmission_key(key_id, custom_public_key)
 
           # Encrypt and sign payload
-          encrypted_payload = encrypt_and_sign_payload(config, transmission_key, payload)
+          payload_json = payload.to_json
+          encrypted_payload = encrypt_and_sign_payload(config, transmission_key, payload, payload_json)
 
           # Make request
           # Use custom post function for read-only operations (get_secret, get_folders)
           # This enables caching for disaster recovery
-          response = if @custom_post_function && (path == 'get_secret' || path == 'get_folders')
+          response = if @custom_post_function.equal?(CachingPostFunction) && path == 'get_secret'
+                       CachingPostFunction.call(url, transmission_key, encrypted_payload, @verify_ssl_certs,
+                                                app_key: config.get_bytes(ConfigKeys::KEY_APP_KEY),
+                                                request_json: payload_json)
+                     elsif @custom_post_function && (path == 'get_secret' || path == 'get_folders')
                        @custom_post_function.call(url, transmission_key, encrypted_payload, @verify_ssl_certs)
                      else
                        post_function(url, transmission_key, encrypted_payload)
@@ -1309,11 +1516,12 @@ module KeeperSecretsManager
               return response.data
             end
           else
-            # Throttle retry with exponential backoff + jitter (KSM-876 / KSM-883). Checked before
-            # handle_http_error (which still drives key-rotation retry), and gated on the 403 status
-            # so a non-403 response carrying a {"error":"throttled"} body is not retried.
+            # Throttle retry with exponential backoff + jitter. Checked before handle_http_error
+            # (which still drives key-rotation retry). The backend answers 429; 403 stays accepted
+            # because a second rate limiter may still use it. Do not narrow this to one status.
+            # Any other status carrying a {"error":"throttled"} body is not retried.
             retry_after = parse_throttle(response)
-            if response.status_code == 403 && !retry_after.nil?
+            if [429, 403].include?(response.status_code) && !retry_after.nil?
               if throttle_attempt >= MAX_THROTTLE_RETRIES
                 raise ThrottledError.new('throttled',
                                          "Request throttled by Keeper backend; exhausted #{MAX_THROTTLE_RETRIES} retries")
@@ -1343,11 +1551,10 @@ module KeeperSecretsManager
         end
 
         @logger.debug("Using server public key ID: #{key_id}")
-        @logger.debug("Server public key string: #{server_public_key_str[0..20]}...")
 
         # Generate random key
         key = Crypto.generate_encryption_key_bytes
-        @logger.debug("Generated transmission key: #{Utils.bytes_to_base64(key)[0..20]}...")
+        @logger.debug('Generated transmission key')
 
         # Encrypt key with server public key
         server_public_key = Utils.url_safe_str_to_bytes(server_public_key_str)
@@ -1364,11 +1571,10 @@ module KeeperSecretsManager
       end
 
       # Encrypt and sign payload
-      def encrypt_and_sign_payload(config, transmission_key, payload)
-        # Convert payload to JSON
-        payload_json = payload.to_json
-
-        @logger.debug("Payload: #{payload_json}")
+      def encrypt_and_sign_payload(config, transmission_key, payload, payload_json = payload.to_json)
+        # Log the field names and the size only, never the values
+        fields = payload.respond_to?(:to_h) ? payload.to_h.keys : []
+        @logger.debug("Payload fields: #{fields.join(', ')} (#{payload_json.bytesize} bytes)")
 
         # Encrypt payload
         encrypted_payload = Crypto.encrypt_aes_gcm(payload_json, transmission_key.key)
@@ -1464,9 +1670,7 @@ module KeeperSecretsManager
 
         @logger.debug("POST URL: #{url}")
         @logger.debug("PublicKeyId header: #{transmission_key.public_key_id}")
-        @logger.debug("TransmissionKey header: #{Utils.bytes_to_base64(transmission_key.encrypted_key)[0..50]}...")
-        @logger.debug("TransmissionKey full base64 length: #{Utils.bytes_to_base64(transmission_key.encrypted_key).length}")
-        @logger.debug("Signature header: #{Utils.bytes_to_base64(encrypted_payload.signature)[0..50]}...")
+        @logger.debug("TransmissionKey header length: #{Utils.bytes_to_base64(transmission_key.encrypted_key).length} base64 characters")
         @logger.debug("Request body length: #{encrypted_payload.encrypted_payload.bytesize} bytes")
 
         request = Net::HTTP::Post.new(uri)
@@ -1561,7 +1765,9 @@ module KeeperSecretsManager
       # Backoff delay (seconds) for a 0-based attempt: retry_after when > 0, otherwise exponential
       # backoff (BASE_THROTTLE_DELAY_SEC * 2**attempt -> 11, 22, 44, 88, 176s). A 0 to +25% jitter
       # is applied (one-sided so delay is always >= floor, preventing a retry before the backend's
-      # 10s memcached window expires).
+      # 10s memcached window expires). rand(0.0..0.25) includes 0.25, so the longest wait is 220s.
+      # The 5 waits total 341s to 426.25s, or 880s to 1100s when each retry_after is 176 or more.
+      # No deadline bounds a call.
       def throttle_delay(attempt, retry_after = 0)
         base = retry_after.to_f.positive? ? retry_after.to_f : BASE_THROTTLE_DELAY_SEC * (2**attempt)
         base = MAX_THROTTLE_DELAY_SEC if base > MAX_THROTTLE_DELAY_SEC
@@ -1633,6 +1839,26 @@ module KeeperSecretsManager
         end
       end
 
+      # Keys of a hash record that are not record data. The SDK reads them for the update
+      # and keeps them out of the encrypted JSON, as KeeperRecord#to_h does.
+      HASH_RECORD_META_KEYS = %w[uid revision record_key].freeze
+      private_constant :HASH_RECORD_META_KEYS
+
+      def hash_record_data(record)
+        record.reject { |k, _| HASH_RECORD_META_KEYS.include?(k.to_s) }
+      end
+
+      # The backend compares the revision as a number. Accept an Integer of 0 or more, or a
+      # String of digits such as "7". Raise for any other value, so that a bad revision does
+      # not change into the current revision on the server.
+      def update_revision(revision, record_uid)
+        return nil if revision.nil?
+        return revision if revision.is_a?(Integer) && !revision.negative?
+        return revision.to_i if revision.is_a?(String) && revision.match?(/\A\d+\z/)
+
+        raise ArgumentError, "Record #{record_uid} has a revision that is not a whole number of 0 or more"
+      end
+
       # Other helper methods...
       def prepare_update_payload(record_uid:, record_data:, record_key:, revision:, update_options: nil)
         payload = Dto::UpdatePayload.new
@@ -1642,7 +1868,6 @@ module KeeperSecretsManager
         payload.revision = revision
 
         if update_options
-          # nil clears UpdatePayload's 'general' default (BasePayload#to_h skips nil fields).
           payload.transaction_type = update_options.transaction_type
 
           # Handle links_to_remove
@@ -1659,7 +1884,6 @@ module KeeperSecretsManager
             end
           end
         end
-        # When update_options is nil: UpdatePayload keeps its default 'general' from #initialize.
 
         # Encrypt record data
         json_data = Utils.dict_to_json(record_data)
@@ -1707,6 +1931,11 @@ module KeeperSecretsManager
         payload.folder_uid = folder_uid
         payload.data = Utils.bytes_to_url_safe_str(data)
         payload
+      end
+
+      def post_delete_folder(folder_uids, force)
+        response = post_query('delete_folder', prepare_delete_folder_payload(folder_uids, force))
+        JSON.parse(response)['folders'] || []
       end
 
       def prepare_delete_folder_payload(folder_uids, force)

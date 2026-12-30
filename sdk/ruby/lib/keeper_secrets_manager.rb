@@ -12,14 +12,7 @@ require 'keeper_secrets_manager/notation_enhancements'
 require 'keeper_secrets_manager/cache'
 require 'keeper_secrets_manager/core'
 require 'keeper_secrets_manager/folder_manager'
-
-# Optional TOTP support (only load if base32 gem is available)
-begin
-  require 'keeper_secrets_manager/totp'
-rescue LoadError => e
-  # TOTP support not available without base32 gem
-  # This is optional functionality
-end
+require 'keeper_secrets_manager/totp'
 
 module KeeperSecretsManager
   # Main entry point for the SDK

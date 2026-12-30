@@ -192,8 +192,9 @@ RSpec.describe KeeperSecretsManager::Dto::KeeperRecordLink do
   end
 
   it 'detects encrypted data by content, not by path naming' do
-    key = random_key
-    ciphertext = KeeperSecretsManager::Crypto.encrypt_aes_gcm('some secret bytes', key)
+    # Fixed key and IV: a random IV starts with "{" or "[" about 0.8% of the time, and
+    # has_encrypted_data? deliberately reports such data as JSON (same as Python).
+    ciphertext = encrypt_gcm_with_iv('some secret bytes', "\x01" * 32, "\x01" * 12)
     enc = raw_link(Base64.strict_encode64(ciphertext))
     expect(enc.has_encrypted_data?).to be true
 

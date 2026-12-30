@@ -489,10 +489,10 @@ RSpec.describe KeeperSecretsManager::Dto do
   end
 
   describe KeeperSecretsManager::Dto::UpdateOptions do
-    it 'creates options with default transaction_type' do
+    it 'leaves the transaction type unset by default' do
       options = described_class.new
 
-      expect(options.transaction_type).to eq('general')
+      expect(options.transaction_type).to be_nil
       expect(options.links_to_remove).to eq([])
     end
 

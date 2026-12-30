@@ -59,11 +59,6 @@ module KeeperSecretsManager
     # Update record payload
     class UpdatePayload < BasePayload
       attr_accessor :record_uid, :data, :revision, :transaction_type, :links2_remove
-
-      def initialize
-        super()
-        @transaction_type = 'general'
-      end
     end
 
     # Delete records payload
