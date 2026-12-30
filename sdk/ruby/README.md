@@ -20,6 +20,7 @@ For more information see our official documentation page https://docs.keeper.io/
 - KSM-2111 - **BREAKING**: The disk cache now uses a private directory. See [Disaster recovery cache](#disaster-recovery-cache).
 - KSM-1350 - **BREAKING**: The disk cache uses a new format. See [Disaster recovery cache](#disaster-recovery-cache).
 - KSM-1390 - Offline `get_secrets` requires a matching cache entry. See [Disaster recovery cache](#disaster-recovery-cache).
+- KSM-2167 - **BREAKING**: A notation with a record UID resolves only to the record with that UID. If no record with that UID is shared to the application, the notation raises `NotationError` and does not search the record titles. A title for which `Utils.valid_uid?` returns true no longer resolves by title.
 - KSM-2121 - **BREAKING**: On native Windows, the disk cache is in a private folder in the user profile. On native Windows, a `KSM_CACHE_DIR` value that is not blank turns off the disk cache. See [Native Windows](#native-windows).
 - KSM-2018 - **BREAKING**: `update_secret_with_options` and `update_secret` send the revision of the given record. An update from an old copy of a record raises `ServerError` ("out of sync"). See [Update transactions](#update-transactions).
 

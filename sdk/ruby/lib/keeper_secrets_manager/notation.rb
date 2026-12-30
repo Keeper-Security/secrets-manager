@@ -22,11 +22,7 @@ module KeeperSecretsManager
         raise NotationError, 'Invalid notation: missing record' unless record_token
         raise NotationError, 'Invalid notation: missing selector' unless selector
 
-        records = @secrets_manager.get_secrets([record_token])
-        if records.empty?
-          all     = @secrets_manager.get_secrets
-          records = all.select { |r| r.title == record_token }
-        end
+        records = find_notation_records(record_token)
         records = records.uniq { |r| r.uid } if records.size > 1
         raise NotationError, "Multiple records match '#{record_token}'" if records.size > 1
         raise NotationError, "No records match '#{record_token}'"       if records.empty?
@@ -76,13 +72,7 @@ module KeeperSecretsManager
         raise NotationError, 'Invalid notation: missing selector' unless selector
 
         # Get record
-        records = @secrets_manager.get_secrets([record_token])
-
-        # If not found by UID, try by title
-        if records.empty?
-          all_records = @secrets_manager.get_secrets
-          records = all_records.select { |r| r.title == record_token }
-        end
+        records = find_notation_records(record_token)
 
         # Remove duplicate UIDs - shortcuts/linked records both shared to same KSM App
         records = records.uniq { |r| r.uid } if records.size > 1
@@ -116,6 +106,18 @@ module KeeperSecretsManager
       end
 
       private
+
+      # Find the records that a notation record token names.
+      # The UID lookup keeps only the records whose UID equals the token.
+      # A token that is a valid record UID never falls back to a title match.
+      # Any other token falls back to the records whose title equals the token.
+      def find_notation_records(record_token)
+        records = @secrets_manager.get_secrets([record_token]).select { |r| r.uid == record_token }
+        return records unless records.empty?
+        return [] if KeeperSecretsManager::Utils.valid_uid?(record_token)
+
+        @secrets_manager.get_secrets.select { |r| r.title == record_token }
+      end
 
       def value_to_string(v)
         v.is_a?(String) ? v : v.to_json
