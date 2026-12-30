@@ -403,13 +403,11 @@ module KeeperSecretsManager
         post_query('update_secret', payload)
       end
 
-      # Update existing secret (convenience wrapper)
-      def update_secret(record, transaction_type: 'general')
-        update_options = Dto::UpdateOptions.new(transaction_type: transaction_type)
-        update_secret_with_options(record, update_options)
-
-        uid = record.is_a?(Dto::KeeperRecord) ? record.uid : (record['uid'] || record[:uid])
-        complete_transaction(uid) if uid
+      # Update a record. The server applies the update immediately.
+      # To stage an update, call save or update_secret_with_options with a
+      # transaction type. Then call complete_transaction.
+      def update_secret(record)
+        update_secret_with_options(record)
 
         if record.is_a?(Dto::KeeperRecord)
           updated_record = get_secrets([record.uid]).first
@@ -455,8 +453,8 @@ module KeeperSecretsManager
         save_with_options(record, update_options)
       end
 
-      # Complete transaction - commit or rollback
-      # Used after update_secret with transaction_type to finalize PAM rotation
+      # Finalize or roll back a staged update. Call this after save or
+      # update_secret_with_options with a transaction type.
       def complete_transaction(record_uid, rollback: false)
         @logger.debug("Completing transaction for record #{record_uid}, rollback: #{rollback}")
 

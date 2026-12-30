@@ -774,18 +774,79 @@ RSpec.describe KeeperSecretsManager::Core::SecretsManager do
       manager.update_secret(record)
     end
 
-    it 'stages a general transaction before it finalizes the update' do
-      expect(manager).to receive(:update_secret_with_options)
-        .with(record, have_attributes(transaction_type: 'general')).ordered
-      expect(manager).to receive(:complete_transaction).with('test-uid-1094').ordered
+    it 'sends a direct update with no update options' do
+      expect(manager).to receive(:update_secret_with_options).with(record)
       manager.update_secret(record)
     end
 
-    it 'calls complete_transaction when record is a plain hash' do
-      hash_record = { 'uid' => 'hash-uid-1095' }
-      allow(manager).to receive(:update_secret_with_options)
-      expect(manager).to receive(:complete_transaction).with('hash-uid-1095')
-      manager.update_secret(hash_record)
+    it 'does not call complete_transaction' do
+      manager.update_secret(record)
+      expect(manager.update_secret({ 'uid' => 'hash-uid-1095' })).to be true
+      expect(manager).not_to have_received(:complete_transaction)
+    end
+
+    it 'rejects a transaction_type keyword' do
+      expect { manager.update_secret(record, transaction_type: 'rotation') }
+        .to raise_error(ArgumentError, /wrong number of arguments/)
+      expect(manager).not_to have_received(:update_secret_with_options)
+    end
+  end
+
+  describe 'requests for plain and staged updates' do
+    let(:manager) { described_class.new(config: mock_config) }
+    let(:record_key) { KeeperSecretsManager::Crypto.generate_encryption_key_bytes }
+    let(:record) do
+      r = KeeperSecretsManager::Dto::KeeperRecord.new(
+        'recordUid' => 'wire-uid-001',
+        'data' => { 'title' => 'Wire', 'type' => 'login', 'fields' => [], 'custom' => [] },
+        'revision' => 7
+      )
+      r.instance_variable_set(:@record_key, record_key)
+      r.define_singleton_method(:record_key) { @record_key }
+      r
+    end
+    let(:paths) { [] }
+    let(:payloads) { [] }
+
+    before do
+      allow(manager).to receive(:get_secrets).with(['wire-uid-001']).and_return([record])
+      allow(manager).to receive(:post_query) do |path, payload|
+        paths << path
+        payloads << payload.to_h
+        ''
+      end
+    end
+
+    it 'update_secret posts only update_secret, with no transactionType' do
+      expect(manager.update_secret(record)).to be true
+      expect(paths).to eq(['update_secret'])
+      expect(payloads.first).not_to have_key('transactionType')
+      expect(paths).not_to include('finalize_secret_update', 'rollback_secret_update')
+    end
+
+    it 'update_secret_with_options with a type stages only' do
+      options = KeeperSecretsManager::Dto::UpdateOptions.new(transaction_type: 'rotation')
+      manager.update_secret_with_options(record, options)
+      expect(paths).to eq(['update_secret'])
+      expect(payloads.first['transactionType']).to eq('rotation')
+    end
+
+    it 'save with a type stages only' do
+      expect(manager.save(record, transaction_type: 'rotation')).to be true
+      expect(paths).to eq(['update_secret'])
+      expect(payloads.first['transactionType']).to eq('rotation')
+    end
+
+    it 'complete_transaction finalizes a staged update when the caller asks' do
+      manager.save(record, transaction_type: 'rotation')
+      manager.complete_transaction(record.uid)
+      expect(paths).to eq(%w[update_secret finalize_secret_update])
+    end
+
+    it 'complete_transaction with rollback: true rolls back a staged update' do
+      manager.save(record, transaction_type: 'rotation')
+      expect(manager.complete_transaction(record.uid, rollback: true)).to be true
+      expect(paths).to eq(%w[update_secret rollback_secret_update])
     end
   end
 
